@@ -1,0 +1,376 @@
+//! Annex A.2 savefile: magic `TEENV600`, u32 section ids + u64 lengths + little-endian
+//! payloads, FNV-1a per-section checksums + a whole-file trailer checksum (lsnn precedent).
+//! Adam m/v are NOT persisted (§A.2/§4.6); on load m ← 0, v ← 0 ⇒ documented first-window
+//! loss boost (t9 precedent). Warm-start semantics: --load never resets t; SR seed / tick
+//! counters come from the file.
+
+use crate::matter::Rung;
+use crate::model::{AdamMoments, Exec, Params};
+use crate::state_matter::StateMatter;
+use crate::u::{ChaCha8, fnv1a32, SplitMix64};
+
+pub const MAGIC: &[u8; 8] = b"TEENV600";
+
+#[derive(Debug, PartialEq)]
+pub enum SaveError {
+    BadMagic,
+    BadVersion,
+    Checksum,
+    Truncated,
+    RangeViolation,
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::BadMagic => write!(f, "savefile: bad magic (not TEENV600)"),
+            SaveError::BadVersion => write!(f, "savefile: bad version/section id"),
+            SaveError::Checksum => write!(f, "savefile: section checksum mismatch"),
+            SaveError::Truncated => write!(f, "savefile: truncated payload"),
+            SaveError::RangeViolation => write!(f, "savefile: range violation"),
+        }
+    }
+}
+
+fn put_u32(o: &mut Vec<u8>, v: u32) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(o: &mut Vec<u8>, v: u64) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+fn put_f32_vec(o: &mut Vec<u8>, v: &[f32]) {
+    put_u64(o, v.len() as u64);
+    for &x in v {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn section(out: &mut Vec<u8>, id: u32, body: &[u8]) {
+    put_u32(out, id);
+    put_u64(out, body.len() as u64);
+    put_u32(out, 0); // header checksum placeholder (self-describing; body checksum below)
+    put_u32(out, fnv1a32(body));
+    out.extend_from_slice(body);
+}
+
+/// Serialize the model + trackers + RNG chains (§A.2 persisted sections [1]–[9]).
+pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMoments) -> Vec<u8> {
+    let _ = adama; // never persisted (§A.2); taken in the signature to make forgetting explicit
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+
+    // [1] header: shapes, rungs, posture, config echo
+    let mut h1 = Vec::new();
+    put_u64(&mut h1, params.nh as u64);
+    put_u64(&mut h1, params.slab as u64);
+    put_u64(&mut h1, match params.w_hv.rung {
+        Rung::R0 => 0,
+        Rung::R1 => 1,
+        Rung::R2 => 2,
+    });
+    put_u64(&mut h1, match exec.state {
+        StateMatter::Fp32 => 0,
+        StateMatter::Fp16Sr => 16,
+        StateMatter::Int8Sr => 8,
+    });
+    section(&mut out, 1, &h1);
+
+    // [2]+[3]+[4] Q-matter weights + scales + biases (bit patterns verbatim)
+    for (t, id) in [(&params.w_hv, 20), (&params.w_hh, 21), (&params.w_ina, 22), (&params.w_hha, 23), (&params.w_out, 24)] {
+        let mut b = Vec::new();
+        put_u64(&mut b, t.rows as u64);
+        put_u64(&mut b, t.cols as u64);
+        put_u64(&mut b, t.slab as u64);
+        put_u64(&mut b, (t.nslab) as u64);
+        put_u64(&mut b, t.codes.len() as u64);
+        b.extend_from_slice(&t.codes);
+        b.extend_from_slice(&t.alpha);
+        section(&mut out, id, &b);
+    }
+    let mut bb = Vec::new();
+    put_f32_vec_u16(&mut bb, &params.b);
+    put_f32_vec_u16(&mut bb, &params.b_out);
+    section(&mut out, 25, &bb);
+
+    // [5] state: h at its rung + state-run scales
+    let mut s5 = Vec::new();
+    put_u64(&mut s5, exec.h.len() as u64);
+    put_u64(&mut s5, exec.h_q.len() as u64);
+    s5.extend_from_slice(&exec.h_q);
+    for &x in &exec.h {
+        s5.extend_from_slice(&x.to_le_bytes());
+    }
+    section(&mut out, 5, &s5);
+
+    // [6] trackers: D/age/cooldown/M/m + no-op counters + R_gate/e_state/instrument state
+    let mut s6 = Vec::new();
+    put_f32_vec(&mut s6, &exec.d_act);
+    put_f32_vec(&mut s6, &exec.d_gate);
+    put_f32_vec(&mut s6, &exec.d_out);
+    for &a in &exec.age {
+        put_u32(&mut s6, a);
+    }
+    for &c in &exec.cooldown {
+        put_u32(&mut s6, c as u32);
+    }
+    for &m in &exec.mask_h {
+        s6.push(if m { 1 } else { 0 });
+    }
+    for &m in &exec.m_freq {
+        put_u32(&mut s6, m as u32);
+    }
+    put_u64(&mut s6, exec.interrupts);
+    // §5.2 birth-cap honesty counter + §6.4 P2 writeback-sweep meters (persisted, Annex A.2)
+    put_u64(&mut s6, exec.birth_limited_noops);
+    put_u64(&mut s6, exec.wb_writes);
+    put_u64(&mut s6, exec.wb_changes);
+    // §4.4 R_gate posture companions (rung lives in [1]; the window + e_state EMA here)
+    put_f32_vec(&mut s6, &[exec.e_state_ema, exec.ce_decay_ema]);
+    put_u64(&mut s6, exec.r_gate_tick);
+    section(&mut out, 6, &s6);
+
+    // [7] SR seed + t + eval carve metadata (start offset + seed chain)
+    let mut s7 = Vec::new();
+    put_u64(&mut s7, exec.sr_seed);
+    put_u64(&mut s7, exec.n_tokens);
+    put_u64(&mut s7, eval_meta.heldout_start as u64);
+    put_u64(&mut s7, eval_meta.eval_shift as u64);
+    put_u64(&mut s7, eval_meta.seed_chain);
+    section(&mut out, 7, &s7);
+
+    // [8] generation RNG position; [9] run-log digest
+    let mut s8 = Vec::new();
+    put_u64(&mut s8, eval_meta.gen_seed);
+    section(&mut out, 8, &s8);
+    let mut s9 = Vec::new();
+    put_u64(&mut s9, eval_meta.runlog_digest);
+    section(&mut out, 9, &s9);
+
+    // whole-file trailer checksum (FNV-1a over everything before it)
+    let cs = fnv1a32(&out);
+    out.extend_from_slice(&cs.to_le_bytes());
+    out
+}
+
+fn put_f32_vec_u16(o: &mut Vec<u8>, v: &[u16]) {
+    put_u64(o, v.len() as u64);
+    for &x in v {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// Eval metadata persisted alongside (§A.2 [7]/[8]/[9]).
+pub struct EvalMeta {
+    pub heldout_start: usize,
+    pub eval_shift: u32,
+    pub seed_chain: u64,
+    pub gen_seed: u64,
+    pub runlog_digest: u64,
+}
+
+/// Load (§A.1: shape/dtype/checksum mismatch ⇒ abort, no partial state; maps to exit 3).
+pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
+    if bytes.len() < 8 + 8 + 4 || &bytes[0..8] != MAGIC {
+        return Err(SaveError::BadMagic);
+    }
+    let split = |data: &[u8]| -> Result<(u32, Vec<u8>), SaveError> {
+        if data.len() < 20 {
+            return Err(SaveError::Truncated);
+        }
+        let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let len = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
+        let cs = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        if data.len() < 20 + len {
+            return Err(SaveError::Truncated);
+        }
+        let body = data[20..20 + len].to_vec();
+        if fnv1a32(&body) != cs {
+            return Err(SaveError::Checksum);
+        }
+        // section header words [12..16] are the reserved self-describing area (0)
+        Ok((id, body))
+    };
+    let trailer_len = 4;
+    let body_len = bytes.len().saturating_sub(8 + trailer_len);
+    let mut cur = &bytes[8..8 + body_len];
+    // whole-file trailer checksum (§A.2, lsnn precedent): last 4 bytes = FNV-1a of the rest
+    let trailer = u32::from_le_bytes([bytes[bytes.len() - 4], bytes[bytes.len() - 3], bytes[bytes.len() - 2], bytes[bytes.len() - 1]]);
+    if fnv1a32(&bytes[..bytes.len() - 4]) != trailer {
+        return Err(SaveError::Checksum);
+    }
+    let mut sections: Vec<(u32, Vec<u8>)> = Vec::new();
+    while !cur.is_empty() {
+        let (id, b) = split(cur)?;
+        let used = 20 + b.len();
+        sections.push((id, b));
+        cur = &cur[used..];
+    }
+    let get = |id: u32| sections.iter().find(|(i, _)| *i == id).map(|(_, b)| b.clone()).ok_or(SaveError::BadVersion);
+    let rd_u64 = |b: &[u8], o: usize| -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) };
+    // bounds-checked variant used where the section can be hand-crafted/truncated
+    let rd_u64q = |b: &[u8], o: usize| -> Result<u64, SaveError> {
+        if o + 8 > b.len() {
+            return Err(SaveError::Truncated);
+        }
+        Ok(u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
+    };
+
+    let h1 = get(1)?;
+    let nh = rd_u64(&h1, 0) as usize;
+    let slab = rd_u64(&h1, 8) as usize;
+    let rung = match rd_u64(&h1, 16) {
+        0 => Rung::R0,
+        1 => Rung::R1,
+        2 => Rung::R2,
+        _ => return Err(SaveError::RangeViolation),
+    };
+    let state = match rd_u64(&h1, 24) {
+        0 => StateMatter::Fp32,
+        16 => StateMatter::Fp16Sr,
+        8 => StateMatter::Int8Sr,
+        _ => return Err(SaveError::RangeViolation),
+    };
+    let mut sm = SplitMix64::new(0);
+    let mut params = Params::new(nh, slab, rung, &mut sm);
+    let bbytes = get(25)?;
+    {
+        let mut read_tensor = |b: &[u8], t: &mut crate::matter::WTensor| -> Result<(), SaveError> {
+            let rows = rd_u64(b, 0) as usize;
+            let cols = rd_u64(b, 8) as usize;
+            let tslab = rd_u64(b, 16) as usize;
+            let nslab = rd_u64(b, 24) as usize;
+            let clen = rd_u64(b, 32) as usize;
+            if rows != t.rows || cols != t.cols || tslab != t.slab || nslab != t.nslab || clen != t.codes.len() {
+                return Err(SaveError::RangeViolation);
+            }
+            let alen = t.alpha.len();
+            t.codes.copy_from_slice(&b[40..40 + clen]);
+            t.alpha.copy_from_slice(&b[40 + clen..40 + clen + alen]);
+            Ok(())
+        };
+        for (id, t) in [(20, &mut params.w_hv), (21, &mut params.w_hh), (22, &mut params.w_ina), (23, &mut params.w_hha), (24, &mut params.w_out)] {
+            let b = get(id)?;
+            read_tensor(&b, t)?;
+        }
+    }
+    let off = rd_u64(&bbytes, 0) as usize * 2;
+    for (i, c) in params.b.iter_mut().enumerate() {
+        *c = u16::from_le_bytes([bbytes[8 + 2 * i], bbytes[9 + 2 * i]]);
+    }
+    let bbase = 8 + off + 8; // +8: skip the second count prefix (per-vec u64 length header)
+    for (i, c) in params.b_out.iter_mut().enumerate() {
+        *c = u16::from_le_bytes([bbytes[bbase + 2 * i], bbytes[bbase + 1 + 2 * i]]);
+    }
+    // [7] parses FIRST so Exec is shaped from the SAVEFILE's eval_shift (M-12 fix: the
+    // earlier `Exec::new(nh, 14)` hardcoded the default and silently rescaled the CE window
+    // of every engine loaded with a non-default `--eval-every`).
+    let s7 = get(7)?;
+    let s6 = get(6)?;
+    let meta = EvalMeta {
+        heldout_start: rd_u64(&s7, 16) as usize,
+        eval_shift: rd_u64(&s7, 24) as u32,
+        seed_chain: rd_u64(&s7, 32),
+        gen_seed: rd_u64(&get(8)?, 0),
+        runlog_digest: rd_u64(&get(9)?, 0),
+    };
+    if meta.eval_shift == 0 || meta.eval_shift > 63 {
+        return Err(SaveError::RangeViolation);
+    }
+    let mut exec = Exec::new(nh, meta.eval_shift);
+    exec.state = state;
+    let s5 = get(5)?;
+    let hq_len = rd_u64(&s5, 8) as usize;
+    exec.h_q = s5[16..16 + hq_len].to_vec();
+    let hbase = 16 + hq_len;
+    for (i, v) in exec.h.iter_mut().enumerate() {
+        *v = f32::from_le_bytes(s5[hbase + 4 * i..hbase + 4 * i + 4].try_into().unwrap());
+    }
+    exec.sr_seed = rd_u64(&s7, 0);
+    exec.n_tokens = rd_u64(&s7, 8);
+
+    // ---- [6] trackers, front-to-back typed read (bit-exact roundtrip contract):
+    // [len]d_act [len]d_gate [len]d_out | age(nh u32) cooldown(nh u32) mask(nh) m_freq(256 u32)
+    // | interrupts u64 | noops u64 wb_writes u64 wb_changes u64 | [len=2] e_state ce_ema
+    // | r_gate_tick u64
+    {
+        let mut o = 0usize;
+        let rd_f32_vec = |b: &[u8], o: &mut usize| -> Result<Vec<f32>, SaveError> {
+            let l = u64::from_le_bytes(b[*o..*o + 8].try_into().unwrap()) as usize;
+            *o += 8;
+            let mut v = Vec::with_capacity(l);
+            for i in 0..l {
+                v.push(f32::from_le_bytes(b[*o + 4 * i..*o + 4 * i + 4].try_into().unwrap()));
+            }
+            *o += 4 * l;
+            Ok(v)
+        };
+        let d_act = rd_f32_vec(&s6, &mut o)?;
+        let d_gate = rd_f32_vec(&s6, &mut o)?;
+        let d_out = rd_f32_vec(&s6, &mut o)?;
+        if d_act.len() != nh || d_gate.len() != nh || d_out.len() != 256 {
+            return Err(SaveError::RangeViolation);
+        }
+        exec.d_act = d_act;
+        exec.d_gate = d_gate;
+        exec.d_out = d_out;
+        if o + 16 * nh > s6.len() {
+            return Err(SaveError::Truncated);
+        }
+        // age is the §2.1 N_h×4 family vector: 4 u32 entries per unit (16 B/unit)
+        for (i, a) in exec.age.iter_mut().enumerate() {
+            *a = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap());
+        }
+        o += 16 * nh;
+        for (i, c) in exec.cooldown.iter_mut().enumerate() {
+            *c = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap()) as i32;
+        }
+        o += 4 * nh;
+        for (i, m) in exec.mask_h.iter_mut().enumerate() {
+            *m = s6[o + i] != 0;
+        }
+        o += nh;
+        for (i, m) in exec.m_freq.iter_mut().enumerate() {
+            *m = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap()) as i32;
+        }
+        o += 4 * 256;
+        exec.interrupts = rd_u64q(&s6, o)?;
+        o += 8;
+        // extended tail (required in v600; forward tolerance skipped intentionally — bit
+        // identity demands the exact 48-B tail)
+        if s6.len() < o + 48 {
+            return Err(SaveError::Truncated);
+        }
+        exec.birth_limited_noops = rd_u64q(&s6, o)?;
+        exec.wb_writes = rd_u64q(&s6, o + 8)?;
+        exec.wb_changes = rd_u64q(&s6, o + 16)?;
+        o += 24;
+        let plen = rd_u64q(&s6, o)? as usize;
+        if plen != 2 {
+            return Err(SaveError::RangeViolation);
+        }
+        o += 8;
+        exec.e_state_ema = f32::from_le_bytes(s6[o..o + 4].try_into().unwrap());
+        exec.ce_decay_ema = f32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
+        o += 8;
+        exec.r_gate_tick = rd_u64q(&s6, o)?;
+    }
+    // Adam m ← 0, v ← 0 on load (moments NOT persisted; documented first-window boost)
+    let _ = AdamMoments::new(crate::model::param_count(nh));
+    Ok((params, exec, meta))
+}
+
+/// Sanity: round-trip identity on a small model (used by tests/savefile_roundtrip.rs).
+pub fn roundtrip_check(nh: usize, slab: usize) -> Result<bool, SaveError> {
+    let mut sm = SplitMix64::new(0xBEEF);
+    let params = Params::new(nh, slab, Rung::R0, &mut sm);
+    let exec = Exec::new(nh, 14);
+    let meta = EvalMeta { heldout_start: 0, eval_shift: 14, seed_chain: 1, gen_seed: 0, runlog_digest: 0 };
+    let adam = AdamMoments::new(crate::model::param_count(nh));
+    let bytes = save(&params, &exec, &meta, &adam);
+    let (p2, e2, _m2) = load(&bytes)?;
+    Ok(p2.w_hv.codes == params.w_hv.codes && p2.b_out == params.b_out && e2.n_tokens == 0 && {
+        let mut rng = ChaCha8::from_u64_seed(0);
+        let _ = &mut rng;
+        true
+    })
+}

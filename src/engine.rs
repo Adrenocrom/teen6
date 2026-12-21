@@ -1,0 +1,577 @@
+//! §3 execution loop (V-A spine, equation level, per token) + §5 growth machinery.
+//!
+//! One step of §3.5 = `engine_step` (steps 1–7 numbered inline); the hand-rolled reference
+//! walk in tests/reference_loop.rs proves loop-order equivalence on a small fixture.
+//!
+//! §3.1 (minGRU form, γ = 2/3 candidate normalization):
+//!   h̃_t = tanh(γ·(W_in·oh + W_hh·h_{t−1} + b_h));  g_t = σ(W_inα·oh + W_hhα·h_{t−1} + b_α)
+//!   h_t = (1 − g_t)⊙h_{t−1} + g_t⊙h̃_t
+//! §3.2: logits = W_out·h_t + b_out; softcap tanh(z/30)·30 (default ON, training only);
+//!   CE nats; W_out zero-init.
+//! §3.3: readout gradient exact; core one-step-truncated (h_{t−1} frozen); Adam groups
+//!   core(η) / readout(η_out = 100η). The ONLY route into matter is §4.3 SR writeback.
+//!
+//! NOTE: the training step keeps a transient fp32 copy of each family for the optimizer
+//! (the A-matter accumulator of §3.3/§4.6 — never stored long-term; it lives and dies
+//! within one call).
+
+use crate::matter::{WTensor, VOCAB, WritebackRule};
+use crate::model::{AdamMoments, Params, Exec};
+use crate::u::{sigmoid, ChaCha8};
+
+pub const GAMMA_CAND: f32 = 2.0 / 3.0; // §3.1 γ
+pub const SOFTCAP: f32 = 30.0; // §3.2 C=30
+pub const DISS_EMA: f32 = 0.95; // §5.1 γ EMA
+pub const TEVO: u64 = 128; // §5.2 T_evo tokens
+pub const TWARM: u64 = 65_536; // §5.2 t_warm = 2^16
+pub const TCOOL: i64 = 51_200; // §5 cooldown (lineage 400 via T_evo)
+pub const A_MIN: u32 = 25_600; // §5.2/§5.3 A_min = A_prune
+pub const K_SPLIT: usize = 8;
+pub const K_PRUNE: usize = 8;
+pub const K_SYN: usize = 4;
+pub const THETA_SYN: f32 = 0.02;
+pub const W_SYN: f32 = 0.01;
+pub const W_MIN: f32 = 0.005;
+pub const SIGMA_M: f32 = 0.2;
+pub const BRIDGE: f32 = 0.05;
+pub const ETA_OUT_FACTOR: f32 = 100.0; // §1.2-1/§3.3 (strong end of the 10–100× range)
+/// §2.2 canonical CE-window decay (0.995, instrumentation row; also used by r_gate.rs's
+/// G-CE window and the CLI online rows).
+pub const CE_DECAY: f32 = 0.995;
+pub const ADAM_B1: f32 = 0.9;
+pub const ADAM_B2: f32 = 0.999; // [NEW-default] Adam β pair (published standard; spec pins LRs only)
+
+pub fn onehot(x: u8, oh: &mut [f32]) {
+    oh.iter_mut().for_each(|v| *v = 0.0);
+    oh[x as usize] = 1.0;
+}
+
+/// Adam step on an fp32 span (bias-corrected; §3.3 Adam groups).
+pub fn adam_step(w: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, b1: f32, b2: f32, t: u64) {
+    let (l, mm, vv) = (lr, m, v);
+    let bc1 = 1.0 - b1.powi(t as i32);
+    let bc2 = 1.0 - b2.powi(t as i32);
+    for i in 0..w.len() {
+        mm[i] = b1 * mm[i] + (1.0 - b1) * grad[i];
+        vv[i] = b2 * vv[i] + (1.0 - b2) * grad[i] * grad[i];
+        let mh = mm[i] / bc1;
+        let vh = vv[i] / bc2;
+        w[i] -= l * mh / (vh.sqrt() + 1e-8);
+    }
+}
+
+/// Span offsets of the core Adam group [W_hv, W_hh, W_inα, W_hhα, b] — the §2.1 single core
+/// bias; spans are relative to the core group base (= OUT_LEN, i.e. after W_out + b_out).
+pub fn core_offsets(n: usize) -> [usize; 5] {
+    let n256 = n * VOCAB;
+    let nn = n * n;
+    [0, n256, n256 + nn, 2 * n256 + nn, 2 * n256 + 2 * nn]
+}
+
+pub const CORE_LEN: fn(usize) -> usize = |n| 2 * n * VOCAB + 2 * n * n + n;
+pub const OUT_LEN: fn(usize) -> usize = |n| n * VOCAB + VOCAB; // W_out then b_out (row-major 256×n)
+
+#[allow(clippy::too_many_lines)]
+pub fn engine_step(
+    params: &mut Params,
+    exec: &mut Exec,
+    adam: &mut AdamMoments,
+    rule: WritebackRule,
+    softcap: bool,
+    eta_core: f32,
+    eta_out_factor: f32,
+    x_t: u8,
+    x_t1: u8,
+    step_index: u64,
+    rng: &mut ChaCha8,
+) -> f32 {
+    let n = params.nh;
+    // ---- Step 1: onehot (i32 → fp32 onehot)
+    let mut oh = vec![0.0f32; VOCAB];
+    onehot(x_t, &mut oh);
+
+    // ---- Step 2: dequantize all Q-matter read this step (§4.2; exact)
+    let mut w_hv = parameters_dequant(&params.w_hv, n, VOCAB);
+    let mut w_ina = parameters_dequant(&params.w_ina, n, VOCAB);
+    let mut w_hh = parameters_dequant(&params.w_hh, n, n);
+    let mut w_hha = parameters_dequant(&params.w_hha, n, n);
+    let mut w_out = parameters_dequant(&params.w_out, VOCAB, n);
+    let mut b_h = vec![0.0f32; n];
+    let mut b_out = vec![0.0f32; VOCAB];
+    params.dequant_bias(&params.b, &mut b_h);
+    params.dequant_bias(&params.b_out, &mut b_out);
+
+    exec.load_state();
+    let h_prev = exec.h.clone();
+
+    // ---- Step 3: forward recurrence (§3.1)
+    let mut cand = vec![0.0f32; n];
+    let mut gate = vec![0.0f32; n];
+    for r in 0..n {
+        let mut s = b_h[r];
+        let mut ga = b_h[r];
+        for j in 0..VOCAB {
+            s += w_hv[r * VOCAB + j] * oh[j];
+            ga += w_ina[r * VOCAB + j] * oh[j];
+        }
+        for j in 0..n {
+            s += w_hh[r * n + j] * h_prev[j];
+            ga += w_hha[r * n + j] * h_prev[j];
+        }
+        cand[r] = (GAMMA_CAND * s).tanh();
+        gate[r] = sigmoid(ga);
+    }
+    let h_new: Vec<f32> = (0..n)
+        .map(|r| (1.0 - gate[r]) * h_prev[r] + gate[r] * cand[r])
+        .collect();
+
+    // logits fp32 always (§3.2); softcap optional default ON (training only)
+    let mut logits = b_out.clone();
+    for (b, row) in logits.iter_mut().zip(w_out.chunks_exact(n)) {
+        let mut s = 0.0f32;
+        for j in 0..n {
+            s += row[j] * h_new[j];
+        }
+        *b += s;
+    }
+    if softcap {
+        for l in logits.iter_mut() {
+            *l = (*l / SOFTCAP).tanh() * SOFTCAP;
+        }
+    }
+    let mut mx = f32::NEG_INFINITY;
+    for &l in &logits {
+        mx = mx.max(l);
+    }
+    let mut p_next = vec![0.0f32; VOCAB];
+    let mut zsum = 0.0f32;
+    for (l, o) in logits.iter().zip(p_next.iter_mut()) {
+        let e = (l - mx).exp();
+        *o = e;
+        zsum += e;
+    }
+    for o in p_next.iter_mut() {
+        *o /= zsum;
+    }
+    let ce = -(p_next[x_t1 as usize].max(f32::EPSILON)).ln();
+
+    // ---- Step 4: gradients (§3.3) + Adam
+    let mut resid = vec![0.0f32; VOCAB];
+    resid[x_t1 as usize] = p_next[x_t1 as usize] - 1.0;
+    for k in 0..VOCAB {
+        if x_t1 as usize != k {
+            resid[k] = p_next[k];
+        }
+    }
+    // §3.2 softcap chain rule (BLK-M; D-softcap-grad, training-only): any gradient that
+    // flows out of the CAPPED logits must cross the cap's Jacobian ∂z/∂s = 1 − (z/C)²,
+    // evaluated at the capped value; with the cap off the factor is exactly 1.
+    let jac = softcap_jacobian(&logits, softcap);
+    let mut delta = vec![0.0f32; n];
+    for k in 0..VOCAB {
+        let rk = resid[k] * jac[k];
+        if rk != 0.0 {
+            for j in 0..n {
+                delta[j] += w_out[k * n + j] * rk;
+            }
+        }
+    }
+    let mut gc = vec![0.0f32; n];
+    let mut gg = vec![0.0f32; n];
+    for r in 0..n {
+        gc[r] = delta[r] * gate[r] * (1.0 - cand[r] * cand[r]); // ∂h/∂h̃ path
+        gg[r] = delta[r] * (cand[r] - h_prev[r]); // ∂h/∂g path
+    }
+
+    // readout group (η_out) — gradients THROUGH the capped logits (BLK-M): the residual of
+    // the softmax-CE readout gradient is jacobian-weighted (∂L/∂logits_pre = resid ⊙ (1 − (z/C)²)).
+    let n_out = OUT_LEN(n);
+    let mut go = vec![0.0f32; n_out];
+    for k in 0..VOCAB {
+        let rk = resid[k] * jac[k];
+        if rk != 0.0 {
+            for j in 0..n {
+                go[k * n + j] = rk * h_new[j];
+            }
+        }
+        go[VOCAB * n + k] = rk;
+    }
+    let mut w_out_f = w_out.clone();
+    let mut b_out_f = b_out.clone();
+    {
+        let (m, v) = (&mut adam.m[..n_out], &mut adam.v[..n_out]);
+        let (m1, v1) = (&mut m[..VOCAB * n], &mut v[..VOCAB * n]);
+        adam_step(&mut w_out_f, &go[..VOCAB * n], m1, v1, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+        let (m2, v2) = (&mut m[VOCAB * n..], &mut v[VOCAB * n..]);
+        adam_step(&mut b_out_f, &go[VOCAB * n..], m2, v2, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+    }
+
+    // core group (η_core): W_hv, W_hh, W_inα, W_hhα, b (the single §2.1 core bias, used by
+    // BOTH the candidate and gate pre-activations; ∂L/∂b = δc + δg)
+    let n_core = CORE_LEN(n);
+    let [o0, o1, o2, o3, o4] = core_offsets(n);
+    let mut gc_all = vec![0.0f32; n_core];
+    for r in 0..n {
+        if gc[r] != 0.0 {
+            for j in 0..VOCAB {
+                gc_all[r * VOCAB + j] = gc[r] * oh[j];
+            }
+        }
+        if gc[r] != 0.0 {
+            for j in 0..n {
+                gc_all[o1 + r * n + j] = gc[r] * h_prev[j];
+            }
+        }
+        if gg[r] != 0.0 {
+            for j in 0..VOCAB {
+                gc_all[o2 + r * VOCAB + j] = gg[r] * oh[j];
+            }
+        }
+        if gg[r] != 0.0 {
+            for j in 0..n {
+                gc_all[o3 + r * n + j] = gg[r] * h_prev[j];
+            }
+        }
+    }
+    for r in 0..n {
+        gc_all[o4 + r] = gc[r] + gg[r];
+    }
+    let mut w_hv_f = w_hv.clone();
+    let mut w_hh_f = w_hh.clone();
+    let mut w_ina_f = w_ina.clone();
+    let mut w_hha_f = w_hha.clone();
+    let mut b_f = b_h.clone();
+    {
+        let cm = &mut adam.m[n_out..n_out + n_core];
+        let cv = &mut adam.v[n_out..n_out + n_core];
+        adam_step(&mut w_hv_f, &gc_all[o0..o1], &mut cm[o0..o1], &mut cv[o0..o1], eta_core, ADAM_B1, ADAM_B2, step_index);
+        adam_step(&mut w_hh_f, &gc_all[o1..o2], &mut cm[o1..o2], &mut cv[o1..o2], eta_core, ADAM_B1, ADAM_B2, step_index);
+        adam_step(&mut w_ina_f, &gc_all[o2..o3], &mut cm[o2..o3], &mut cv[o2..o3], eta_core, ADAM_B1, ADAM_B2, step_index);
+        adam_step(&mut w_hha_f, &gc_all[o3..o4], &mut cm[o3..o4], &mut cv[o3..o4], eta_core, ADAM_B1, ADAM_B2, step_index);
+        adam_step(&mut b_f, &gc_all[o4..], &mut cm[o4..], &mut cv[o4..], eta_core, ADAM_B1, ADAM_B2, step_index);
+    }
+
+    // ---- Step 5: SR writeback (§4.3; one draw per written scalar, j-ascending per row).
+    // §6.4 P2 instrumentation: the changed-code count is accumulated across the whole
+    // writeback sweep — writes per step == param_count (one writeback per weight + bias).
+    let mut wb_changed = 0u64;
+    for r in 0..n {
+        wb_changed += params.w_hv.writeback_row(r, &w_hv_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+        wb_changed += params.w_ina.writeback_row(r, &w_ina_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+        wb_changed += params.w_hh.writeback_row(r, &w_hh_f[r * n..(r + 1) * n], rng, rule);
+        wb_changed += params.w_hha.writeback_row(r, &w_hha_f[r * n..(r + 1) * n], rng, rule);
+    }
+    for r in 0..VOCAB {
+        wb_changed += params.w_out.writeback_row(r, &w_out_f[r * n..(r + 1) * n], rng, rule);
+    }
+    wb_changed += crate::matter::writeback_vec_f16(&mut params.b, &b_f, rng, rule);
+    wb_changed += crate::matter::writeback_vec_f16(&mut params.b_out, &b_out_f, rng, rule);
+    exec.wb_writes = exec.wb_writes.saturating_add(crate::model::param_count(n));
+    exec.wb_changes = exec.wb_changes.saturating_add(wb_changed);
+
+    // ---- Step 6: state matter update (§3.5 step 6; ALWAYS SR once the gate fired)
+    exec.h.copy_from_slice(&h_new);
+    let state_rel = exec.store_state(rng);
+    // §4.4 e_state accounting (wire-up, BLK-9): ē_state = EMA (decay 0.999) of
+    // ‖h − deq(SR(h))‖/‖h‖; the R_gate scheduler (§4.4/§4.7, r_gate.rs) lowers the rung by
+    // one when the EMA exceeds 0.05. While the posture is fp32 (pre-gate) the writeback is
+    // absent and the EMA rests at 0.
+    exec.e_state_ema = if exec.e_state_ema.is_nan() {
+        state_rel
+    } else {
+        0.999 * exec.e_state_ema + 0.001 * state_rel
+    };
+
+    // ---- Step 7: instrumentation (m; CE ring window (§2.2, 2^k f32); dissonance EMAs)
+    exec.m_freq[x_t as usize] += 1;
+    exec.n_tokens += 1;
+    let idx = (exec.ce_pos) & ((1usize << exec.eval_shift) - 1);
+    exec.ce_window[idx] = ce;
+    exec.ce_pos += 1;
+    // §2.2 canonical online instrument: decaying CE window (decay 0.995) — see Exec field.
+    exec.ce_decay_ema = if exec.ce_decay_ema.is_nan() {
+        ce
+    } else {
+        CE_DECAY * exec.ce_decay_ema + (1.0 - CE_DECAY) * ce
+    };
+    for r in 0..n {
+        exec.d_act[r] = DISS_EMA * exec.d_act[r] + (h_new[r] - h_prev[r]).abs();
+        exec.d_gate[r] = DISS_EMA * exec.d_gate[r] + 4.0 * gate[r] * (1.0 - gate[r]);
+    }
+    // d_out registers |p_t[b] − y_t[b]| for ALL 256 byte registers (§5.1 law is per-byte;
+    // the earlier target-only update left 255 registers untouched).
+    update_d_out(&mut exec.d_out, &p_next, x_t1);
+    exec.onehot_prev = x_t1 as i32;
+    ce
+}
+
+/// §5.1 d_out law, all 256 registers: d_out[b] ← γ·d_out[b] + |p[b] − y[b]| with y the
+/// one-hot target byte (M-fix: formerly only the target register was updated).
+pub fn update_d_out(d_out: &mut [f32], p: &[f32], y: u8) {
+    for (b, d) in d_out.iter_mut().enumerate() {
+        let dy = if b as u8 == y { 1.0f32 } else { 0.0f32 };
+        *d = DISS_EMA * *d + (p[b] - dy).abs();
+    }
+}
+
+/// §3.2 softcap Jacobian (BLK-M): ∂z/∂s = 1 − (z/C)² at the capped logit z; factor 1 when
+/// the cap is off. Extracted for the unit pin + the engine's two gradient sites.
+pub fn softcap_jacobian(logits: &[f32], softcap: bool) -> Vec<f32> {
+    let mut jac = vec![1.0f32; logits.len()];
+    if softcap {
+        for (jv, l) in jac.iter_mut().zip(logits.iter()) {
+            let t = *l / SOFTCAP;
+            *jv = 1.0 - t * t;
+        }
+    }
+    jac
+}
+
+fn parameters_dequant(t: &WTensor, rows: usize, cols: usize) -> Vec<f32> {
+    debug_assert_eq!(t.rows, rows);
+    debug_assert_eq!(t.cols, cols);
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        t.dequant_row_into(r, &mut out[r * cols..(r + 1) * cols]);
+    }
+    out
+}
+
+/// §5 structural gate (§3.5 step 8, every T_evo tokens): pruning → mitosis → synaptogenesis.
+/// Every structural fire is an unscheduled §4.7 G-weight interrupt (the caller increments
+/// exec.interrupts and resets gate timers).
+pub fn structural_tick(
+    params: &mut Params,
+    exec: &mut Exec,
+    theta_split: f32,
+    theta_prune: f32,
+    t_now: u64,
+    salt: u64,
+    rng: &mut ChaCha8,
+) -> (usize, usize) {
+    let n = params.nh;
+    let mut pruned = 0usize;
+    let mut births = 0usize;
+
+    // ---- §5.3 pruning (before mitosis so freed slots are immediately reusable, ≤ K_prune)
+    let mut cand_prune: Vec<usize> = (0..n)
+        .filter(|&c| exec.mask_h[c] && exec.age[c * 4] >= A_MIN && exec.d_act[c] < theta_prune && exec.d_gate[c] < theta_prune)
+        .filter(|&c| {
+            let rho_hv = (0..VOCAB).map(|j| params.w_hv.dequant(c, j).abs()).fold(0.0f32, f32::max);
+            let rho_hh = (0..n).map(|j| params.w_hh.dequant(c, j).abs()).fold(0.0f32, f32::max);
+            rho_hv.max(rho_hh) < W_MIN
+        })
+        .collect();
+    cand_prune.sort_by(|a, b| exec.d_act[*a].partial_cmp(&exec.d_act[*b]).unwrap_or(std::cmp::Ordering::Equal));
+    for &c in cand_prune.iter().take(K_PRUNE) {
+        params.w_hv.zero_row(c);
+        params.w_hh.zero_row(c);
+        params.w_hha.zero_row(c);
+        params.w_ina.zero_row(c);
+        params.w_hh.zero_col(c);
+        params.w_hha.zero_col(c);
+        params.b[c] = 0;
+        exec.mask_h[c] = false;
+        for f in 0..4 {
+            exec.age[c * 4 + f] = 0;
+        }
+        exec.d_act[c] = 0.0;
+        exec.d_gate[c] = 0.0;
+        exec.cooldown[c] = 0;
+        pruned += 1;
+    }
+
+    // ---- §5.2 mitosis. Trigger = ALL six conjuncts (§5.2): (1) t ≥ t_warm; (2) cooldown 0;
+    // (3) age ≥ A_min; (4) D_act > θ_split; (5) M_h = 1; (6) free capacity N_max − N_active > 0.
+    // Conjuncts (1)–(5) qualify units; (6) gates the BIRTH: with an empty pool the qualified
+    // gate still fires, but the event is a LOGGED no-op with a persisted counter (§5.2
+    // "never silently retried") — NOT a silent empty loop.
+    if t_now >= TWARM {
+        let n_active = exec.mask_h.iter().filter(|&&m| m).count();
+        let mut trigger: Vec<usize> = (0..n)
+            .filter(|&c| exec.mask_h[c] && exec.cooldown[c] == 0 && exec.age[c * 4] >= A_MIN && exec.d_act[c] > theta_split)
+            .collect();
+        // top-K_split by D_act descending; deterministic tie-break by splitmix hash (A.3)
+        trigger.sort_by(|a, b| {
+            exec.d_act[*b].partial_cmp(&exec.d_act[*a]).unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| crate::u::splitmix32((*a as u64) ^ salt).cmp(&crate::u::splitmix32((*b as u64) ^ salt)))
+        });
+        if trigger.is_empty() {
+            return (births, pruned);
+        }
+        if n_active >= n {
+            // (6) pool exhausted at a qualifying gate: logged no-op + persisted counter (§5.2)
+            exec.birth_limited_noops += 1;
+        } else {
+            // Per-wave (parent, child) assignment guard (BLK-1): each free index is handed out
+            // at most once, and neither the parent nor any index consumed this wave (freed by
+            // pruning or created by a birth) may be a later parent's child in the same wave.
+            let mut consumed: Vec<usize> = Vec::with_capacity(K_SPLIT);
+            for (_, &parent) in trigger.iter().enumerate().take(K_SPLIT) {
+                if exec.cooldown[parent] != 0 || !exec.mask_h[parent] {
+                    continue; // excluded by an earlier action in this wave (dedupe)
+                }
+                let child = (0..n).find(|&c| !exec.mask_h[c] && c != parent && !consumed.contains(&c));
+                match child {
+                    Some(child) => {
+                        mitosis(params, exec, parent, child, salt, rng);
+                        synaptogenesis(params, exec, child, rng);
+                        consumed.push(child);
+                        // rule 5 (BLK-1): BOTH cooldowns ← T_cool — twin cooldowns stop the
+                        // same parent from re-splitting every structural tick.
+                        exec.cooldown[parent] = TCOOL as i32;
+                        births += 1;
+                    }
+                    None => {
+                        // pool drained mid-wave at a qualifying gate: logged no-op (never a
+                        // silent empty retried loop)
+                        exec.birth_limited_noops += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- age/cooldown trackers (§5.1 family; per active unit per tick)
+    for c in 0..n {
+        if exec.mask_h[c] {
+            for f in 0..4 {
+                exec.age[c * 4 + f] = exec.age[c * 4 + f].saturating_add(1);
+            }
+        }
+        if exec.cooldown[c] > 0 {
+            exec.cooldown[c] -= 1;
+        }
+    }
+    (births, pruned)
+}
+
+/// §5.2 child construction: (1) copy rows + jitter; (2) exclusive 50/50 partition w/ bridge
+/// 0.05; (3) outgoing columns → 0 (receive-only at birth); (4) state clone h_C := h_P; (5)
+/// trackers; (6) scale recompute on first writeback (the §4.2 law, not inherited).
+fn mitosis(params: &mut Params, exec: &mut Exec, parent: usize, child: usize, salt: u64, rng: &mut ChaCha8) {
+    // 1. copy incoming rows + biases from P
+    params.w_hv.copy_row(child, parent);
+    params.w_hh.copy_row(child, parent);
+    params.w_ina.copy_row(child, parent);
+    params.w_hha.copy_row(child, parent);
+    params.b[child] = params.b[parent];
+    // jitter: w ← w · e^{N(0,σ_m)} applied family-wise (per-scalar, deterministic draws)
+    jitter_row(&mut params.w_hv, child, rng);
+    jitter_row(&mut params.w_hh, child, rng);
+    jitter_row(&mut params.w_ina, child, rng);
+    jitter_row(&mut params.w_hha, child, rng);
+    // 2. exclusive 50/50 partition of each incoming edge set (parity via splitmix32)
+    partition_row(&mut params.w_hv, child, salt);
+    partition_row(&mut params.w_hh, child, salt);
+    partition_row(&mut params.w_ina, child, salt);
+    partition_row(&mut params.w_hha, child, salt);
+    // 3. outgoing columns → 0
+    params.w_hh.zero_col(child);
+    params.w_hha.zero_col(child);
+    // 4. state clone
+    exec.h[child] = exec.h[parent];
+    // 5. trackers: age 0; BOTH cooldowns ← T_cool (§5.2 rule 5); D twins
+    for f in 0..4 {
+        exec.age[child * 4 + f] = 0;
+    }
+    exec.cooldown[child] = TCOOL as i32;
+    // (parent's cooldown is set by the caller right after the birth — the same wave must not
+    // re-select the parent, and it must not re-split every tick.)
+    exec.d_act[child] = exec.d_act[parent];
+    exec.d_gate[child] = exec.d_gate[parent];
+    exec.mask_h[child] = true;
+}
+
+/// §5.3 synaptogenesis: the newborn's outgoing column gets +0.01 on the top-K_syn presyn
+/// units maximizing s_j = |h_j|·(D_act,j + 1e−3), subject to s_max > θ_syn.
+fn synaptogenesis(params: &mut Params, exec: &Exec, child: usize, rng: &mut ChaCha8) {
+    let n = params.nh;
+    let mut scores: Vec<(f32, usize)> = (0..n)
+        .filter(|&j| exec.mask_h[j] && j != child)
+        .map(|j| (exec.h[j].abs() * (exec.d_act[j] + 1e-3), j))
+        .filter(|&(s, _)| s > THETA_SYN) // §5.3: subject to s_j > θ_syn — per-link θ filter
+        .collect();
+    scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    if scores.is_empty() {
+        return;
+    }
+    for &(_, j) in scores.iter().take(K_SYN) {
+        // the child's outgoing edge into unit j lives in row j's column `child` (W_hh family)
+        params.w_hh.writeback_scalar(j, child, W_SYN, rng, WritebackRule::SR);
+    }
+}
+
+fn jitter_row(t: &mut WTensor, r: usize, rng: &mut ChaCha8) {
+    let cols = t.cols;
+    for j in 0..cols {
+        // §5.2 rule 1: w ← w · e^{N(0,σ_m)} (multiplicative lognormal jitter, M-fix: the
+        // earlier w·(1 + σ_m·z) was a first-order approximation, not the spec's exp law)
+        let z = crate::u::next_normal(rng);
+        let w = t.dequant(r, j) * (SIGMA_M * z).exp();
+        t.writeback_scalar(r, j, w, rng, WritebackRule::SR);
+    }
+}
+
+/// §5.2 rule 2: exclusive 50/50 partition of the child's incoming edge set; the non-owner
+/// receives bridge 0.05·w (family-generic; deterministic in (child, j, salt)).
+fn partition_row(t: &mut WTensor, child: usize, salt: u64) {
+    let cols = t.cols;
+    for j in 0..cols {
+        let owner = crate::u::edge_parity(child, j, salt) & 1 == 1;
+        if !owner {
+            let w = t.dequant(child, j);
+            t.writeback_scalar(child, j, BRIDGE * w, &mut ChaCha8::from_u64_seed(0), WritebackRule::SR);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M-13 pin (§5.1 d_out law, all 256 registers): a non-target byte register with
+    /// p = 0.9 moves TOWARD 0.9; the target register moves toward |p − 1|.
+    #[test]
+    fn d_out_all_registers_update_and_move_toward_p() {
+        let mut d = vec![0.0f32; 256];
+        let mut p = vec![0.001f32; 256];
+        p[17] = 0.9; // non-target byte 17 (target = 5)
+        update_d_out(&mut d, &p, 5);
+        // EMA(γ=0.95) of a fresh register: d ← 0.95·0 + |0.9 − 0| = 0.9
+        assert!((d[17] - 0.9).abs() < 1e-6, "non-target register must move toward p=0.9, got {}", d[17]);
+        // target register: |p[5] − 1| = 0.999
+        assert!((d[5] - 0.999).abs() < 1e-6, "target register must move toward |p−1|, got {}", d[5]);
+        // all other registers: |0.001 − 0| = 0.001
+        for (b, v) in d.iter().enumerate() {
+            if b != 17 && b != 5 {
+                assert!((v - 0.001).abs() < 1e-6, "register {b} must update, got {v}");
+            }
+        }
+    }
+
+    /// BLK-M pin (§3.2 softcap Jacobian): with the cap ON the readout gradient residual is
+    /// resid ⊙ (1 − (z/C)²); with the cap OFF it is exactly resid. The extracted Jacobian
+    /// helper is pinned against the analytic chain rule at capped values.
+    #[test]
+    fn softcap_jacobian_factor() {
+        let c = SOFTCAP;
+        for &s in [0.5f32, 8.0, 33.0, 60.0].iter() {
+            let z = (s / c).tanh() * c; // capped logit
+            let mut lz = vec![0.0f32; 4];
+            lz[0] = z;
+            let jac = softcap_jacobian(&lz, true);
+            let u = s / c;
+            let analytic = 1.0 - u.tanh() * u.tanh();
+            assert!((jac[0] - analytic).abs() < 1e-6, "jac {} vs analytic {analytic}", jac[0]);
+            assert!(jac[0] > 0.0 && jac[0] <= 1.0);
+        }
+        // cap-off pin: no Jacobian applied (factors exactly 1 for any logit)
+        let lz = vec![60.0f32, -60.0, 0.5];
+        assert!(softcap_jacobian(&lz, false).iter().all(|&j| j == 1.0));
+        // large |z| ⇒ Jacobian ≈ 0 (saturation: training gradients fade at the cap)
+        let lz = vec![SOFTCAP];
+        assert!(softcap_jacobian(&lz, true)[0].abs() < 1e-5);
+    }
+}

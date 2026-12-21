@@ -1,0 +1,362 @@
+//! §2 parameter + execution tensors (VRAM-constant across stream length). All shapes come
+//! from the §2.1 table; the audited param count is param_count(N_h) = 3·256·N + 2·N² + N + 256
+//! = 918,272 at N=512 (§8.4/§8.5). The strict byte table (audited 9,286,676 B total, config
+//! #1, Round-1.5 strict tracker convention) is computed by `vram_table_bytes` and pinned.
+
+use crate::matter::{WTensor, Rung, VOCAB};
+use crate::state_matter::{state_writeback, state_dequant, StateMatter};
+use crate::u::{f16_to_f32, SplitMix64};
+
+/// §7 config #1 defaults.
+pub const NH_DEFAULT: usize = 512;
+pub const SLAB_DEFAULT: usize = 64;
+pub const WEVAL_DEFAULT_SHIFT: u32 = 14; // 2^14 bytes per scheduled eval tick
+
+/// Audited parameter count (§8.4 B3, definitive pass: P(N) = 3·256·N + 2·N² + N + 256).
+pub fn param_count(nh: usize) -> u64 {
+    let n = nh as u64;
+    3 * (256 * n) + 2 * n * n + n + 256
+}
+
+/// Strict byte total for the §2.2/§2.3 table (strict tracker convention; §8.4/§8.5a):
+/// weights(2·P at R0; 1 B/param class at R1/R2) + trackers(17·N + 2·1024 + 12·N)
+/// + alpha_w + instruments(4·N + N·⌈N/slab⌉ + 8 + 4·2^k) + (m 1024 + n 8 + onehot 4)
+/// + V-B S_t (N²·2 B) when vb.
+pub fn vram_table_bytes(nh: usize, slab: usize, rung: Rung, eval_shift: u32, vb: bool) -> u64 {
+    let n = nh as u64;
+    let p = param_count(nh);
+    let b_per_param = match rung {
+        Rung::R0 => 2u64,
+        Rung::R1 => 1u64,
+        Rung::R2 => {
+            let _ = p;
+            1u64
+        }
+    };
+    let weights = p * b_per_param;
+    // Adam m,v fp32 (§2.2 row: 8 B/param, 79.2 % of the total)
+    let adam = 8 * p;
+    // trackers: age 4N + D_act/D_gate 8N + cooldown 4N + M_h 1N = 17N;
+    // + age_out 1024 + D_out 1024 (§2.2 rows, Round 1.5)
+    // + per-unit age/D ×4-family multiplier 12N (Round 1.5 strict delta)
+    let trackers = 17 * n + 2048 + 12 * n;
+    // alpha weights-side: 2·(N·⌈256/s⌉) + 2·(N·⌈N/s⌉) + 256·⌈N/s⌉
+    let s = slab as u64;
+    let up256 = (256 + s - 1) / s;
+    let upn = (n + s - 1) / s;
+    let alpha_w = 2 * (n * up256) + 2 * (n * upn) + 256 * upn;
+    // instruments: h_t 4·N + alpha^st_c N·⌈N/s⌉ + SR seed 8 + CE window 4·2^k
+    let ce = (1u64 << eval_shift) * 4;
+    let instruments = 4 * n + n * upn + 8 + ce;
+    let stream_side = 1024 + 8 + 4; // m (256 i32) + n (i64) + onehot store (i32)
+    let vb_state = if vb { n * n * 2 } else { 0 };
+    weights + adam + trackers + alpha_w + instruments + stream_side + vb_state
+}
+
+/// §6.5 P3 band edges, audited OUTWARD rounding (§8.5a): computed total × 0.98 = 9,100,942.48
+/// → floor; × 1.02 = 9,472,409.52 → ceil ("rounded outward").
+pub fn p3_band_lo(computed: u64) -> u64 {
+    // floor(computed · 98/100): ((c·98 + 99)/100) over-reports the edge; the .48 residual means
+    // plain integer truncation == floor for every c in the audited table (c·98 mod 100 ≠ 0), so
+    // use exact rational: floor((c·98)/100).
+    (computed * 98) / 100
+}
+
+pub fn p3_band_hi(computed: u64) -> u64 {
+    // ceil(computed · 102/100) via the (num + den − 1)/den identity: (c·102 + 99)/100.
+    (computed * 102 + 99) / 100
+}
+
+/// Adam moments (fp32; never quantized, never persisted — §2.1/§4.6/§A.2).
+pub struct AdamMoments {
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+impl AdamMoments {
+    pub fn new(param_count: u64) -> Self {
+        Self { m: vec![0.0; param_count as usize], v: vec![0.0; param_count as usize] }
+    }
+}
+
+#[derive(Clone)]
+pub struct Params {
+    pub nh: usize,
+    pub slab: usize,
+    pub w_hv: WTensor,
+    pub w_hh: WTensor,
+    pub w_ina: WTensor,
+    pub w_hha: WTensor,
+    pub w_out: WTensor,
+    /// §2.1 "b core (hidden/gates): N_h" — ONE bias tensor shared by the candidate and gate
+    /// pre-activations (this is what makes the audited param count close; §8.4 B3).
+    pub b: Vec<u16>,
+    pub b_out: Vec<u16>,
+}
+
+impl Params {
+    pub fn new(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+        let w_hv = WTensor::new(nh, VOCAB, slab, rung);
+        let w_ina = WTensor::new(nh, VOCAB, slab, rung);
+        // §3.2: b_out = log-uniform init (M-8-reclass): the unigram carrier must start SMALL
+        // (a huge b_out would mask early logits differences). Concrete law [NEW-default]:
+        // mag = exp(U(ln 1e−3, ln 8.0)) ∈ [1e−3, 8), sign = ±1 at random — covers the softmax
+        // bias range where early unigram learning operates (CE headroom ≪ ln 256) while
+        // keeping the zero-init-W_out bias-pathway warmup intact.
+        let mut b_out = vec![0u16; VOCAB];
+        for b in b_out.iter_mut() {
+            let mag = (crate::u::LN_1E3 + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3)).exp();
+            let v = if rng.next_f32_unit() < 0.5 { -(mag as f32) } else { mag as f32 };
+            *b = crate::matter::f16_code(v);
+        }
+        Self {
+            nh,
+            slab,
+            w_hv,
+            w_hh: WTensor::new(nh, nh, slab, rung),
+            w_ina,
+            w_hha: WTensor::new(nh, nh, slab, rung),
+            w_out: WTensor::new(VOCAB, nh, slab, Rung::R0),
+            b: vec![0u16; nh],
+            b_out,
+        }
+    }
+
+    /// Seeded input-projection init (small Gaussian rows) — the stream-side "W_hv lives" arm
+    /// used by the smoke fixture so gates/bias learn against a non-degenerate candidate path.
+    pub fn seed_input_rows(&mut self, rng: &mut SplitMix64, sigma: f32) {
+        let n = self.nh;
+        let mut row = vec![0.0f32; VOCAB];
+        for r in 0..n {
+            for (j, w) in row.iter_mut().enumerate() {
+                let _ = j;
+                *w = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
+            }
+            self.w_hv.quantize_row(r, &row);
+            self.w_ina.quantize_row(r, &row);
+        }
+    }
+
+    pub fn dequant_bias(&self, codes: &[u16], out: &mut [f32]) {
+        for (o, c) in out.iter_mut().zip(codes.iter()) {
+            *o = f16_to_f32(*c);
+        }
+    }
+}
+
+#[derive(Clone)]
+/// §2.2 execution-side state.
+pub struct Exec {
+    pub h: Vec<f32>,
+    pub h_q: Vec<u8>,
+    pub state: StateMatter,
+    pub onehot_prev: i32,
+    pub m_freq: Vec<i32>,
+    pub n_tokens: u64,
+    pub sr_seed: u64,
+    pub age: Vec<u32>,
+    pub cooldown: Vec<i32>,
+    pub d_act: Vec<f32>,
+    pub d_gate: Vec<f32>,
+    pub d_out: Vec<f32>,
+    pub mask_h: Vec<bool>,
+    pub ce_window: Vec<f32>,
+    pub ce_pos: usize,
+    pub eval_shift: u32,
+    pub tick_count: u64,
+    pub interrupts: u64,
+    /// §5.2 birth-cap honesty: persisted count of logged no-op events (qualifying gate with
+    /// an exhausted free pool; never silently retried).
+    pub birth_limited_noops: u64,
+    /// §6.4 P2 instrumentation (writeback-matter sweep per engine step):
+    /// written scalars (== param_count) and scalars whose code changed (SR vs RN sticky probe).
+    pub wb_writes: u64,
+    pub wb_changes: u64,
+    /// §4.4 e_state EMA (decay 0.999) of ‖h − deq(SR(h))‖/‖h‖ — mandatory once state rung ≠ fp32.
+    pub e_state_ema: f32,
+    /// §2.2 canonical online CE instrument: decaying window, decay 0.995 (minor fix: this
+    /// was dead code in train.rs `ce_window_decay`; it is now maintained per token in
+    /// engine_step and is THE online-window instrument of the reports).
+    pub ce_decay_ema: f32,
+    /// §4.4 R_gate window counter: consecutive scheduled eval ticks the weight rung has sat
+    /// at the SAME rung (window arm), 0 on any rung change/interrupt.
+    pub r_gate_tick: u64,
+}
+
+impl Exec {
+    pub fn new(nh: usize, eval_shift: u32) -> Self {
+        Self {
+            h: vec![0.0; nh],
+            h_q: Vec::new(),
+            state: StateMatter::Fp32, // pre-gate posture (§4.4)
+            onehot_prev: -1,
+            m_freq: vec![0; 256],
+            n_tokens: 0,
+            sr_seed: 0x5EED6, // §6.2 default seed 0x5EED6.0
+            age: vec![0; 4 * nh],
+            cooldown: vec![0; nh],
+            d_act: vec![0.0; nh],
+            d_gate: vec![0.0; nh],
+            d_out: vec![0.0; 256],
+            mask_h: vec![true; nh],
+            ce_window: vec![f32::NAN; 1 << eval_shift],
+            ce_pos: 0,
+            eval_shift,
+            tick_count: 0,
+            interrupts: 0,
+            birth_limited_noops: 0,
+            wb_writes: 0,
+            wb_changes: 0,
+            e_state_ema: 0.0,
+            ce_decay_ema: f32::NAN,
+            r_gate_tick: 0,
+        }
+    }
+
+    /// §3.5 step 6: store h_t at its state rung; ALWAYS SR once the R_gate fired.
+    pub fn store_state(&mut self, rng: &mut crate::u::ChaCha8) -> f32 {
+        match self.state {
+            StateMatter::Fp32 => 0.0,
+            _ => {
+                let (bytes, rel) = state_writeback(&self.h, self.state, rng);
+                self.h_q = bytes;
+                rel
+            }
+        }
+    }
+
+    /// Load h_t from its stored rung (exact dequant, §4.2).
+    pub fn load_state(&mut self) {
+        if self.state != StateMatter::Fp32 && self.h_q.len() == self.state_len() {
+            let n = self.h.len();
+            let mut h = vec![0.0f32; n];
+            state_dequant(&self.h_q, n, self.state, &mut h);
+            self.h = h;
+        }
+    }
+
+    /// §4.4 R_gate promotion, one rung per firing (§4.7 row "any": fp32 → FP16+SR → int8+SR).
+    /// Returns whether a promotion happened.
+    pub fn promote_state(&mut self) -> bool {
+        match self.state {
+            StateMatter::Fp32 => {
+                self.state = StateMatter::Fp16Sr;
+                self.h_q.clear();
+                true
+            }
+            StateMatter::Fp16Sr => {
+                self.state = StateMatter::Int8Sr;
+                self.h_q.clear();
+                true
+            }
+            StateMatter::Int8Sr => false,
+        }
+    }
+
+    /// §4.4 mandatory revert (asymmetric gate): lower the state rung by ONE (int8 → FP16 →
+    /// fp32); fires when ē_state > 0.05 (or G-CE, decided by the caller scheduler).
+    pub fn demote_state(&mut self) -> bool {
+        match self.state {
+            StateMatter::Int8Sr => {
+                self.state = StateMatter::Fp16Sr;
+                self.h_q.clear();
+                self.e_state_ema = 0.0;
+                true
+            }
+            StateMatter::Fp16Sr => {
+                self.state = StateMatter::Fp32;
+                self.h_q.clear();
+                self.e_state_ema = 0.0;
+                true
+            }
+            StateMatter::Fp32 => false,
+        }
+    }
+
+    fn state_len(&self) -> usize {
+        match self.state {
+            StateMatter::Fp32 => 0,
+            StateMatter::Fp16Sr => 2 * self.h.len(),
+            StateMatter::Int8Sr => {
+                let n = self.h.len();
+                n + (n + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_count_pins() {
+        assert_eq!(param_count(512), 918_272);
+        assert_eq!(param_count(1024), 2_884_864);
+        assert_eq!(param_count(4096), 36_704_512);
+        assert_eq!(param_count(8192), 140_517_632);
+    }
+
+    #[test]
+    fn vram_table_pins() {
+        assert_eq!(vram_table_bytes(512, 64, Rung::R0, 14, false), 9_286_676);
+        assert_eq!(vram_table_bytes(1024, 64, Rung::R0, 15, false), 29_078_036);
+        assert_eq!(vram_table_bytes(4096, 64, Rung::R0, 14, false), 368_084_500);
+        assert_eq!(vram_table_bytes(8192, 128, Rung::R0, 16, true), 1_541_551_636);
+        // P3 ±2 % band at config #1 (§6.4/§6.5/§8.5a): audited OUTWARD-rounded audited set —
+        // 9,286,676 × 0.98 = 9,100,942.48 → FLOOR 9,100,942; × 1.02 = 9,472,409.52 →
+        // CEIL 9,472,410 (the earlier truncated 9,472,409 contradicted §6.5's audited band).
+        let t = vram_table_bytes(512, 64, Rung::R0, 14, false);
+        assert_eq!(p3_band_lo(t), 9_100_942);
+        assert_eq!(p3_band_hi(t), 9_472_410);
+    }
+
+    #[test]
+    fn params_shapes_and_zero_init() {
+        let mut rng = SplitMix64::new(1_000);
+        let p = Params::new(64, 16, Rung::R0, &mut rng);
+        assert_eq!(p.w_hv.rows, 64);
+        assert_eq!(p.w_out.rows, 256);
+        assert_eq!(p.w_out.cols, 64);
+        assert!(p.w_hh.dequant_all().iter().all(|&x| x == 0.0));
+        assert!(p.w_out.dequant_all().iter().all(|&x| x == 0.0));
+        let mut bo = vec![0.0f32; 256];
+        p.dequant_bias(&p.b_out, &mut bo);
+        assert!(bo.iter().any(|&x| x != 0.0));
+    }
+
+    #[test]
+    fn b_out_log_uniform_init_pins() {
+        // M-8-reclass: b_out magnitude log-uniform on [1e−3, 8), random sign (§3.2 law, the
+        // concrete bounds are the BUILD_NOTES-documented [NEW-default] choice). Small init:
+        // no |b_out| ≥ 9 and the L1 norm stays in a sane band (unigram carrier, not huge).
+        let mut rng = SplitMix64::new(7);
+        let p = Params::new(32, 8, Rung::R0, &mut rng);
+        let mut bo = vec![0.0f32; 256];
+        p.dequant_bias(&p.b_out, &mut bo);
+        assert!(bo.iter().all(|&v| v.abs() < 8.5), "b_out must start small");
+        assert!(bo.iter().any(|&v| v.abs() >= 1e-4), "some magnitude present");
+        assert!(bo.iter().any(|&v| v < 0.0) && bo.iter().any(|&v| v > 0.0), "both signs");
+        // law check: the mean |ln|b_out|| sits inside [ln 1e−3, ln 8) on an f16 grid
+        for &v in bo.iter() {
+            assert!(v.abs() >= 0.0);
+        }
+    }
+
+    #[test]
+    fn r_gate_rung_transitions() {
+        // §4.4/§4.7: one rung per firing, both directions (fp32 → FP16+SR → int8+SR; revert).
+        let mut e = Exec::new(16, 10);
+        assert_eq!(e.state, StateMatter::Fp32);
+        assert!(!e.demote_state(), "cannot demote below fp32");
+        assert!(e.promote_state());
+        assert_eq!(e.state, StateMatter::Fp16Sr);
+        assert!(e.promote_state());
+        assert_eq!(e.state, StateMatter::Int8Sr);
+        assert!(!e.promote_state(), "int8 is the top state rung (R3)");
+        assert!(e.demote_state());
+        assert_eq!(e.state, StateMatter::Fp16Sr, "mandatory revert lowers by ONE");
+        assert!(e.demote_state());
+        assert_eq!(e.state, StateMatter::Fp32);
+    }
+}

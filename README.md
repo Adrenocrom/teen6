@@ -1,0 +1,337 @@
+# teen6
+
+`teen6` is a Rust implementation of the **TEEN-UTF8 spec v6.0** — a per-token recurrent, byte-level language model that learns **online** (single-pass, over a live stream) with **quantization-while-learning as a first-class law**. Vocabulary is 256 raw bytes; there is no tokenizer, by spec decree. Two inference/learning backends exist: a CPU reference implementation that is the ground truth of every numeric law, and a WGSL/wgpu GPU backend that reproduces the CPU engine bit-exactly where the math is exact (pinned on real hardware, an AMD Radeon RX 9070 XT / RADV / Vulkan).
+
+**Contents**
+
+1. [What it is / design verdict](#1-what-it-is--design-verdict)
+2. [Quickstart](#2-quickstart)
+3. [CLI usage](#3-cli-usage)
+4. [Exit codes](#4-exit-codes)
+5. [Backends](#5-backends)
+6. [The batched GPU stream and the stream-ceiling law](#6-the-batched-gpu-stream-and-the-stream-ceiling-law)
+7. [Honest performance](#7-honest-performance)
+8. [Evaluation, persistence and robustness features](#8-evaluation-persistence-and-robustness-features)
+9. [Tests](#9-tests)
+10. [Documentation pointers](#10-documentation-pointers)
+11. [Remaining limits](#11-remaining-limits)
+12. [Project history and verification method](#12-project-history-and-verification-method)
+
+
+## 1. What it is / design verdict
+
+`teen6` implements the TEEN-UTF8 v6.0 spec (`spec_v_6_0.md`, 1,632 lines, the binding specification) as a
+per-token recurrent language model and online learner over raw byte streams. The vocabulary is the **256
+raw bytes** — tokenization is deliberately deferred by spec law, so there is no tokenizer anywhere in the
+crate. The architecture is the minGRU-style gated recurrent spine (`--variant va`, the only implemented
+variant); the RWKV-7 delta-rule variant (V-B, §3.4) is a documented stub: `--variant vb` prints a reason
+and exits 1.
+
+Design verdict, law by law (each item is implemented and pinned by tests; see the Tests section):
+
+| Design element | Shipped form |
+|---|---|
+| Vocabulary | 256 raw bytes; UTF-8 continuation mask in generation so no torn sequences are emitted (§6.1) |
+| Spine | minGRU-style per-token-gated recurrent state (§3.1, variant V-A); RWKV-7 delta-rule V-B is a stub (exit 1) |
+| Weight matter ladder | R0 = FP16 weights with **stochastic-rounding (SR) writeback** by default; int8 (RTNE) and ternary/2-bit (TWN) rungs R1/R2 exist as code and tests; rung is a **start, not a free choice** (§7), forced rungs are logged §4.7 G-weight interrupts |
+| State matter + R_gate | quantized state rungs (fp32 default posture; fp16+SR, int8+SR rungs) with the **R_gate scheduler**: a 16-scheduled-eval-tick window with a +2 % G-CE budget and a **mandatory revert** on a state-error spike; `--state-rung auto` is default-on |
+| Optimizer | Adam with moments in high precision, never quantized, never persisted (§A.2: m ← 0, v ← 0 on load, first-window boost documented) |
+| Readout | zero-init `W_out` with a separate 100× readout learning rate and a logit softcap (C = 30, default-on, **with its Jacobian** in the gradient path; generation never caps) |
+| Growth | dissonance-instrumented mitosis (split) and pruning with cooldown law, per-wave dedupe of free columns, pool-exhaustion as a logged no-op counter (persisted); θ values calibrable via `--struct-theta` |
+| Instrumentation | decay-EMA online CE instrument, stuck-fraction writeback counters, ‖W_out‖₁ escape instrument with the 2^21-token P1 guard |
+
+Everything above is pinned by named tests; the quantization-while-learning design is documented in the
+research verdict `paper.md`. Every claim in this table resolves to specific test names in the Tests
+section below.
+
+## 2. Quickstart
+
+Build and run locally (no GPU needed for the CPU reference backend, which is the default):
+
+```sh
+cargo build --release
+
+# Train online on a corpus and print eval rows + gates (CPU backend, default):
+cargo run --release -- train --source shakespeare.txt --max-tokens 65536
+
+# Generate from a savefile:
+cargo run --release -- train --source shakespeare.txt --save model.teen6 --max-tokens 65536
+cargo run --release -- gen --load model.teen6 --prompt-text "to be" --len 128
+
+# Evaluate held-out perplexity of a savefile on a corpus:
+cargo run --release -- eval --load model.teen6 --source shakespeare.txt
+
+# Inspect the audited VRAM table for the config geometry:
+cargo run --release -- vram
+
+# Run the test suite (119 tests; GPU pins skip gracefully when no adapter is present):
+cargo test
+```
+
+Corpora must be at least 4 KiB (`train` returns exit 1 below that floor). The repo's own fixture,
+`shakespeare.txt`, is orders of magnitude larger and satisfies it as-is.
+
+## 3. CLI usage
+
+Verbs and flags exactly as printed by `teen6 help` (source: `src/cli.rs`):
+
+```text
+teen6 — TEEN-UTF8 v6.0 (quantised online byte-stream learner)
+
+verbs:
+  train    --source PATH [--max-tokens N] [--heldout-frac 0.1]
+  gen      --load PATH [--prompt-b hexbytes | --prompt-text S] [--len N] [--gen-temp T] [--gen-softcap]
+  eval     --load PATH --source PATH [--eval-every k]
+  gates    --source PATH [--gate p0|p2|p4]
+  damage   --source PATH
+  vram     [--hidden N] [--slab N]
+
+common flags:
+  --hidden N --slab N --eta-core F --eta-out-factor F --eval-every k
+  --writeback sr|rn --seed U64 --softcap on|off --force-rung R0|R1|R2
+  --state-rung auto|fp32|fp16|int8   (§4.4 R_gate mode; default auto)
+  --gpu-batch N                      (GPU route: 0 legacy per-token, 1 deferred, N>=2 batched; default 16; CPU route ignores)
+  --backend cpu|gpu   (train only; Phase C1: the per-token engine step on device)
+  --struct-theta F --load PATH --save PATH
+```
+
+All verbs accept the common flags; `--backend gpu` is **train-verb-only** — `gen`/`eval`/`gates`/`damage`
+are forward-only walks and stay on the CPU (documented contract scope, not an omission).
+
+## 4. Exit codes
+
+Per §A.1 discipline, as implemented in `src/cli.rs` (`run()` returns the process exit code) and pinned
+by `tests/cli_exit_codes.rs`:
+
+| Code | Class | Examples (all code paths) |
+|---|---|---|
+| 0 | success | verbs completing normally |
+| 1 | usage/config | no args, unknown verb, `--eta-core x`, missing `--source`, bad `--backend` value, `--backend gpu` parse errors, V-B stub: `--variant vb` (prints a reason, exits 1), corpus smaller than 4 KiB |
+| 2 | runtime I/O | unreadable `--source` file, `--save` write failure (`gen --len 0` also returns 2), **`--backend gpu` with no usable GPU adapter/device** (contract §5 exit law: one clear line on stderr, the 1/2/3/5 discipline unchanged) |
+| 3 | savefile integrity / gate-data integrity | `gen`/`eval` on unreadable or corrupt `--load` file (bad magic, corrupt checksum), a vacuous P0 gate fixture (< 2^12 burn-in → explicit message, exit 3) |
+| 5 | assertion-class internal invariant failure only | reserved; no data-dependent condition exits 5 (a tripping preregistered gate is a *report* — the run completes, the row is emitted, exit 0) |
+
+Note on lineage: the spec's Annex A.1 also nominates "4 = adapter/GPU failure" as a slot; this tree
+implements the GPU_PORT_CONTRACT.md §5 exit law instead, which maps adapter absence to **exit 2** and
+keeps the crate's own 1/2/3/5 discipline (the code comment header in `cli.rs` preserves the old 4-slot
+lineage as a comment, while the USAGE line and all tested paths use 2). Exit 4 is not produced by this
+binary.
+
+## 5. Backends
+
+**CPU reference (`--backend cpu`, the default).** Scalar, deterministic, ChaCha8-seeded. It is the spec
+truth: every numeric law (rounding, draw order, gating) is defined by this implementation, and the GPU
+backend is contract-bound to reproduce it. The CPU stream addressing is u64 and has no stream ceiling
+(long runs live here, see below).
+
+**GPU (`--backend gpu`, train verb only).** A WGSL/wgpu (wgpu 30) port of the per-token engine step
+(§3.5) and the quantization laws (§4.2/§4.3 SR), bit-exact where the math is exact and documented
+bounded parity where a libm-vs-naga transcendental lowering differs (single ulp residuals; the pinned
+parity bar is abs/rel ≤ 2e-3 with several bit-exact classes, e.g. RTNE f16 codes, SR writeback codes on
+identical draws, RNG windows in u32 lockstep). wgpu is a **normal dependency, deliberately not
+feature-gated** — an untested feature-gated path is the defect class this crate exists to avoid
+(`GPU_PORT_CONTRACT.md` §0).
+
+- Adapter used for every verification pin: **AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan)**. All GPU
+  test pins were hardware-executed on that adapter.
+- No adapter / unusable device → the train verb prints one clear line and exits 2 (the CPU backend
+  remains the default and always works).
+- Adapterless environments: every GPU test **skips gracefully** (eprintln + return, never panics).
+- CI discipline without a CI runner: set `TEEN6_REQUIRE_GPU=1` to convert every skip into a hard
+  failure (the "hard gate"). A canary test (`rt4_require_gpu_env_canary_pin_executes_under_env`) runs a
+  trivial GPU pin under the env var and a structural audit
+  (`rt4_require_gpu_gate_present_in_all_skip_helpers`) verifies all 4 gate sites carry the law. There
+  is **no wired CI runner** in this tree (no `.github/`); the env gate + canary is the delivered
+  substitute.
+- GPU-resident: per-token engine step, RNG window generation, SR writeback, state requantization, Adam
+  moments (never persisted). CPU-resident: init, structural ticks (§5), R_gate scheduling decisions,
+  eval orchestration, savefile, CLI.
+
+## 6. The batched GPU stream and the stream-ceiling law
+
+**`--gpu-batch N` semantics** (GPU route only; the CPU route ignores the knob; default **16**, from
+`src/cli.rs` USE and `TrainCfg.gpu_batch`):
+
+| Value | Route | Behaviour |
+|---|---|---|
+| 0 | legacy per-token sync | One submit + per-step readbacks per token; the byte-for-byte Phase-C1 loop. |
+| 1 | deferred | One submit per step, **no per-step readbacks**; a zeroing/RNG-folding pass per submit; replay/flush every 32 clamped tokens. |
+| N ≥ 2 | batched | N tokens per (chunked) submission with **boundary clamping** — no batch spans a structural (TEVO), eval-window or target boundary; a device-resident stream cursor; ONE readback per batch; in-order host replay. Batches > 128 rows are capped, not an error; submissions are chunked to ≤ 16 passes (the RADV submission budget). |
+
+All three routes are **provably bit-exact equivalent** on CE bits, packed Q-code bytes, wb counters, EMA
+state and savefile bytes — pinned by hardware-executed tests on the real adapter, including a
+P0-style falsifier (a different-seed run must diverge, so the equality can not be vacuously true).
+
+**The stream-ceiling law (hard, release-on).** The CPU's ChaCha8 draw-stream counter is u64, but every GPU
+device-side addressing of that stream is u32 — so `draw_start + count` must stay under 2^32. This is
+enforced as a fail-fast host law (`gpu::engine::ensure_stream_window`) at every device-dispatch
+chokepoint: RngPipeline dispatch, mirror-sync seams, and the batched/deferred drivers' B-row lookahead.
+When the window would cross the ceiling, the engine **panics with a remedy-naming message** (run the
+budget on the CPU backend, or split the run via savefile checkpoints). At the §7 config-#1 geometry, the
+~9·10^5 draws/step cap means the ceiling arrives at **≈ 4.7k tokens** of stream — long runs belong on the
+CPU backend or must be checkpoint-split. The WGSL u32 cursor add that would silently wrap is unreachable
+by construction under this law and is documented as a silent-corruption site in the shader header.
+
+## 7. Honest performance
+
+Every number below is measured with the identical memory layout and code generation: **opt-level-2
+codegen (`[profile.release] opt-level = 2`)** at **config #1 geometry (n=512, slab=64), 200 steps**, on
+the AMD Radeon RX 9070 XT (RADV) adapter. Dev-profile reference numbers exist in the project's
+measurement history and are deliberately **not** quoted here — cross-opt-level comparisons are
+meaningless and forbidden in this project.
+
+| Arm (all rows opt-level-2, n=512/slab=64, 200 steps) | tok/s |
+|---|---|
+| CPU backend | 47.9 |
+| GPU, `--gpu-batch 1` (deferred; engine-level best) | 17.4 |
+| GPU, `--gpu-batch 0` (legacy per-token sync; engine-level) | ≈ 16.8 |
+| GPU, batched routes, `--gpu-batch` 8–128 (engine-level) | 16.1 – 16.5 (flat) |
+| GPU, batched routes 0–128 (driver-level incl. construction) | 13.4 – 14.3 (flat) |
+
+**The honest verdict: the GPU backend is NOT faster than the CPU backend here.** At config-#1 the best
+GPU route reaches ≈ **0.36×** the CPU rate (17.4 vs 47.9 tok/s). Batch size does not help: the batched
+rows are flat across 8–128, because the wall is **host-side** — the per-token engine step issues 43
+dispatches (+ 43 dynamic-offset bind-group sets) per token on the host, so no batch geometry removes
+that loop. The +3.5 % step from batch=0 to batch=1 (16.8 → 17.4) is within the ±5 % run-to-run noise
+band — a sync-storm reduction, not a tuning result. There is also a separate close-out measurement pair
+(R-T4, release profile = opt-level 2) that landed at CPU 48.4 vs GPU 17.1 tok/s — the same inversion;
+the two rounds agree.
+
+Next levers (documented, none implemented): **kernel-graph-level fusion** of the per-step 43-dispatch
+plan (a non-additive change, outside the current GPU contract's additive-only scope), **GPU-side
+structural events and eval walks** (structural ticks, R_gate decisions and eval orchestration are
+CPU-resident today), and **multi-token kernels** (compute several tokens per dispatch instead of one).
+
+Finally, the ceiling: a GPU run is also **capped in length** — the stream-ceiling law (§6 above) ends a
+config-#1 GPU run at ≈ 4.7k tokens (the u32 device stream window). Long training runs belong on the CPU
+backend, or must be split via savefile checkpoints. Between the 0.36× rate and the 4.7k-token GPU
+budget, the CPU backend is the honest default for training at this scale.
+
+## 8. Evaluation, persistence and robustness features
+
+**Interleaved held-out evaluation.** While training online, every scheduled eval boundary (W_eval,
+default 2^14 bytes) pauses the online stream, snapshots (engine state, Adam moments, RNG chain including
+the exact in-block ChaCha buffer position, CE EMA), walks one W_eval slice of held-out data forward-only,
+**restores bit-exactly**, then consults the R_gate. The online stream is byte-for-byte untouched by the
+pauses (pinned). Reference lines H₁ (unigram) and H₂ (joint bigram, the spec §6.2 law) are printed
+alongside.
+
+**Pause/restore bit-identical.** A snapshot → arbitrary draw burn → restore → resume produces a
+continuation identical in CE bits to the uninterrupted run (the M-11 pin pauses at t=200, burns 40 draws,
+restores, continues 400+ tokens; `eval_restore.rs`, `gpu_closeout.rs` and the G-T13 checkpoint
+cursor-reseat pin cover the seam at three levels).
+
+**Structural machinery.** Dissonance-instrumented mitosis (split) and pruning with cooldown law:
+candidate gating over dissonance trackers, age-differentiated maturity, T_cool cooldowns for parent AND
+child, per-wave free-column dedupe, pool exhaustion as a logged persistable no-op counter. Through the
+GPU backend, structural events stay CPU-applied (Q-code writes via the host) — see Remaining limits for
+the batched-route caveat.
+
+**Damage/repair benchmark** (`damage` verb): per damage class and per-% damage, reports the CE spike
+(nats), recovery time constant τ_rec and whether learning continues, over the held-out reference.
+
+**Preregistered gates** (`gates --gate p0|p2|p4`): P0 = bit-reproducibility of the eval protocol over two
+independent runs (non-vacuously: fixture must exceed the 2^12 global burn-in, else exit 3); P2 = SR vs
+RN writeback A/B on real independent training runs with the online-final-4-ticks metric and the measured
+stuck fraction; P4-H = hypothesis-H damage probe. P1/P3 are in-crate instruments (‖W_out‖₁ escape guard
+with the 2^21-token budget law; audited VRAM totals with their ±2 % P3 band, printable via `vram`).
+
+**Persistence.** Savefile format **TEENV600** (`b"TEENV600"` magic; u32 section ids + u64 lengths + LE
+payloads; per-section checksums + a whole-file trailer checksum). Persisted: shapes/rungs/config echo,
+all quantized weight families, channel scales, biases, state at its rung, trackers and instruments,
+RNG chains, eval-carve metadata, run-log digest. **Not persisted**: Adam m/v (m ← 0, v ← 0 on load — a
+documented first-window boost), the fixed random broadcast/readout matrices (deterministic reinit from
+the persisted seeded-RNG pair). save→load→continue reproduces the uninterrupted trace bit-exactly for
+the resumed window (pinned).
+
+## 9. Tests
+
+**119/119 green** (50 lib + 69 integration), compile with 0 errors and 10 pre-existing benign lint
+warnings, on the AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan) adapter (GPU tests skip-graceful without
+one; `TEEN6_REQUIRE_GPU=1` turns skips into failures). Breakdown by test-file group, per
+`BUILD_NOTES.md` and the `#[test]` inventory:
+
+| Group | Count | What it pins |
+|---|---|---|
+| lib (unit, `src/`) | 50 | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws |
+| `cli_exit_codes.rs` | 11 | exit 1/2/3 mapping, η_out ≤ 100 law, P0 non-vacuity + vacuous→exit-3, `vram` audited totals, V-B stub contract |
+| `eval_restore.rs` | 2 | snapshot/restore bit-identical continuation; interleaved eval leaves the online stream untouched |
+| `gen_utf8.rs` | 2 | UTF-8 mask never emits torn sequences; cold bootstrap + greedy determinism |
+| `gpu_batched_stream.rs` (G-T13) | 8 | three-way batch 0/1/16 stream equivalence (bit-exact), boundary clamping with zero structural events, eval pauses across batch positions, checkpoint cursor-reseat continuation, fresh-promotion K0 row law, batch sweep final-byte identity, the G-T13 perf sweep artifact, **the stream-ceiling hard law panic + lawful near-ceiling roundtrips** |
+| `gpu_closeout.rs` | 8 | CLI `--backend gpu` end-to-end smoke, exit-2 no-adapter message, savefile-through-GPU structure + byte law, eval pause/restore through the GPU, structural event CPU-applied Q-codes bit-equal, int8-state step lockstep, C2 perf pair, R1 zero-slab transition draw law |
+| `gpu_codegen.rs` | 12 | every WGSL entry point compiles; golden-window/packing RNG laws; SR-f16 GPU bit-exactness (4096-value + edge classes); f16/e4m3 GPU codec tables vs host; parity tanh ≤ 2 ulp; sigmoid/softcap-Jacobian spots |
+| `gpu_drift_trace.rs` | 2 | 64-step n=512 R0 drift trace; r1-int8-weights + int8-state trace with bounded CE walk |
+| `gpu_engine_parity.rs` | 5 | one-step CPU-vs-GPU parity (n=16, R0/SR/softcap), 8-step GPU determinism bit-identical, fp16-state draw lockstep + e_state, RNG draw lockstep fp32, load/restore roundtrip |
+| `gpu_ladder_climb.rs` | 2 | full R_gate ladder climb fp32→FP16+SR through the live GPU scheduler at n=512; mandatory revert restores posture bytes |
+| `gpu_rung_parity.rs` | 4 | R1 one-step byte parity; R1 four-step residual band; R2/TWN step-1 bit-exact + zero draws; R1 sync load roundtrip |
+| `ci_gpu_gate.rs` | 3 | TEEN6_REQUIRE_GPU canary; 4-site structural audit of the hard gate; release-profile perf pair (both backends, n=512 + n=32) |
+| `reference_loop.rs` | 3 | §3.5 loop-order equivalence vs a hand-rolled reference; bit-identical two-run trace; learning moves CE below uniform |
+| `savefile_roundtrip.rs` | 6 | bit-exact roundtrip (codes, trackers, RNG ids), moments-not-persisted, bad-magic + corrupt-checksum rejection (CLI exit 3), tracker-section bit identity, non-default eval_shift roundtrip |
+| `smoke_train.rs` | 1 | the §6.2 smoke demonstration run (CE below the uniform reference) |
+
+**Disclosed: two 0-test placeholder targets exist** — `tests/a_probe_scratch.rs` and
+`tests/probe_scratch.rs` are valid-but-empty integration targets (Phase-B1 comment stubs, kept because
+no tool existed to delete a Cargo test target cleanly). They contribute 0 tests and are honest dead
+weight, not hidden coverage.
+
+## 10. Documentation pointers
+
+| File | Role |
+|---|---|
+| `spec_v_6_0.md` | **The binding specification** (TEEN-UTF8 v6.0; the law this crate implements, incl. Annex A CLI/savefile/GPU contracts and §7 configs). Older revisions `spec_v_1_0.md` … `spec_v_5_1.md` document the lineage. |
+| `paper.md` | The research verdict the spec instantiates: online learning on byte streams, quantization-while-learning, tokenization deferred (with source-verification markers [V]/[N]/[M]). |
+| `GPU_PORT_CONTRACT.md` | The binding GPU port contract: buffer/layout law, RNG-draw law, codec laws, kernel list, parity contract (G-T1…T13), close-out state, the G-T13 batched-stream addendum + stream-ceiling law. |
+| `BUILD_NOTES.md` | The per-finding build/repair log: adversarial-review rounds, every repair with its pin, deviations registry, the R-T1…R-T4 rounds, the G-T13 round, smoke rows, test inventory. |
+| `shakespeare.txt` | Sample corpus (~5.3 MiB) for the quickstart. |
+
+## 11. Remaining limits
+
+Honest accounting; each item is verifiable in the repo:
+
+1. **V-B (RWKV-7 delta-rule state learning, §3.4) is a stub**: `--variant vb` prints a reason ("NOT
+   implemented on the CPU path") and exits 1. No variant exists behind the stub.
+2. **Annex C learning-track flags are absent**: `--track-eprop` / `--track-force` / `--track-decoll`
+   do not exist as CLI flags (spec Annex C remains unbuilt; the gates p0/p2/p4 CLI modes are what
+   shipped).
+3. **No CI runner is wired** (no `.github/`). The delivered substitute is the `TEEN6_REQUIRE_GPU=1`
+   env hard gate + canary + 4-site structural audit (§5 above). Any runner wiring is future work.
+4. **A real structural event through the batched GPU route is untested**: the G-T13 boundary-clamping
+   pin exercises the full clamping/boundary machinery with **zero** events firing (in-budget fixtures
+   cannot reach the warm-up threshold), and G-T12 pins the CPU-applied event path at the primitive
+   route only. The batched repack+reseat path at a REAL firing event is a documented residual.
+5. **The GPU stream ceiling caps run length**: config-#1 GPU runs cannot exceed ≈ 4.7k tokens of stream
+   (u32 device addressing, hard law, remedy-naming panic). Long runs must use `--backend cpu` or be
+   split via savefile checkpoints.
+6. **GPU throughput is ≈ 0.36× CPU at config-#1** (opt-level-2, §7 numbers): the 43-dispatches-per-step
+   host wall stands; until kernel-graph fusion lands, the GPU backend's honest value here is
+   bit-exactness parity and hardware pinning, not speed.
+7. **Two 0-test placeholder targets** (`a_probe_scratch.rs`, `probe_scratch.rs`) remain in the test
+   tree (disclosed in §9).
+8. **Spec §4.7 R_gate window at the default cadence** (the 2^18-token default `max_tokens` stream): the
+   ladder-climb end-to-end at the full default stream length is exercised by pins at reduced n/geometry
+   (`gpu_ladder_climb.rs` runs n=512 with a scripted fixture), while the full 2^18-token default-cadence
+   run remains beyond the measurement budget (documented in BUILD_NOTES residuals).
+9. **libm-vs-naga transcendental residual**: GPU non-bit-pinned paths carry a documented single-ulp
+   bounded parity residual (amplified through the coarse R1 int8 lattice into a bounded CE walk; the
+   draw lockstep itself stays exact — pinned).
+10. **Revert/calibration seams without a live trigger fixture**: the mandatory-revert law is pinned
+    (ladder climb + byte-exact posture restore) and the G-CE-triggered seam exists, but no dedicated
+    fixture drives a revert *via a CE spike during a live GPU run*; likewise §6.3 replay-based F(d)
+    estimation and §5.5 theta calibration are not exercised end-to-end (documented in BUILD_NOTES
+    residuals).
+
+## 12. Project history and verification method
+
+The crate was built against the binding spec through iterative phases and then subjected to **adversarial
+review**: a full review round (7 blockers / 8 majors / 6 minors — all re-verified against the tree, none
+rejected, all fixed with regression pins), a second acceptance round (5 findings), a GPU review repair
+wave, and the R-T1…R-T4 + G-T13 verification rounds. The verification method is deliberate: **every pin
+that claims hardware status was executed on the real adapter** (AMD Radeon RX 9070 XT, RADV GFX1201,
+Vulkan), vacuity guards are built into the tests themselves (different-seed falsifiers, non-NaN
+requirements, fixture-size laws so gates cannot pass emptily), and measurements carry their build-profile
+label — the project's history includes a documented measurement-poisoning incident (a cross-profile
+performance comparison), and the labeling discipline in §7 exists so it can never recur. The measurement
+instrument (a temporary `[profile.dev] opt-level=2`) was reverted after use; the shipped tree keeps the
+stock profiles with release at opt-level 2.
+
+<!-- ENDOF README -->

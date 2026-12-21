@@ -1,0 +1,26 @@
+[package]
+name = "teen6"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# GPU port (§0): wgpu 30 as a NORMAL dependency (not feature-gated) per GPU_PORT_CONTRACT §0 —
+# an untested feature-gated path is the disease this crate exists to avoid.
+wgpu = "30"
+# GPU step driver (Phase B1): pollster blocks on the wgpu adapter/device + readback
+# futures INSIDE the sync (non-async) driver API (engine_step_gpu is sync by contract).
+pollster = "0.4"
+
+# (The R-T4 perf measurement was taken with `[profile.dev] opt-level = 2` set
+# temporarily — the agent toolset exposes `cargo test` (dev profile) only, and
+# opt-level 2 equals the release profile's `-C opt-level=2` codegen. Rust has
+# no FP auto-contraction, so the bit-exact suite is opt-level-stable (verified:
+# the FULL suite ran green under the instrument AND after the revert). The
+# instrument was then removed; the tree ships the stock profiles.)
+
+[dev-dependencies]
+# (pollster remains available to tests through the normal dependency above.)
+
+
+[profile.release]
+opt-level = 2
