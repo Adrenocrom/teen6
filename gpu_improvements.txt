@@ -1,0 +1,42 @@
+The 43-dispatch GPU bottleneck happens because teen6 processes one byte at a time through a fine-grained sequence of tiny compute shaders, leaving the GPU starved while the CPU spends most of its time recording API commands.
+
+1. Why the Bottleneck Happens (Host-Side Overhead)
+
+At the default config (n=512, slab=64), the matrices are tiny—just a few kilobytes of data. A modern GPU like the Radeon RX 9070 XT can compute the math for a single token in nanoseconds, yet it only achieves 17.4 tok/s (versus 47.9 tok/s on CPU).
+• 43 Dispatches Per Token: Every single byte requires the host (CPU) to encode 43 separate compute shader dispatches and 43 dynamic-offset bind-group updates into a wgpu command encoder.
+• No Inter-Token Parallelism: Because teen6 is an online, recurrent model, token t+1 depends directly on the updated weights and recurrent state from token t. You cannot run a batch of 128 independent sequences in parallel like standard transformer training.
+• Why --gpu-batch Didn't Fix It: Even when batching N=16 or N=128 tokens into a single Vulkan submission to eliminate CPU-GPU sync stalls, the CPU still has to loop N times and record 43 × N separate dispatches. Throughput stays completely flat (~16.1–16.5 tok/s).
+
+2. Anatomy of the 43 Dispatches
+
+While the README notes the exact count (43 dispatches + 43 bind-group sets), a per-token online step in teen6 splits every micro-operation into its own WGSL entry point to guarantee bit-exact parity with the CPU reference loop:
+1. RNG & Decoding: Generating the ChaCha8 random window and unpacking quantized weights (FP16, INT8, or TWN codes) into working buffers.
+2. Forward Spine (minGRU): Computing gates, elementwise activations (tanh, sigmoid), state recurrence, and readout projection with logit softcapping.
+3. Loss & Backward Pass: Computing Cross-Entropy, the softcap Jacobian, backward gradients through the readout and recurrent gates, and updating the FP32 Adam moments (m, v).
+4. Stochastic Writeback & Instruments: Applying stochastic rounding (SR) using the pre-drawn ChaCha8 values, repacking quantized weights, requantizing the recurrent state, and updating telemetry counters (stuck-fraction, EMA loss).
+Each boundary between these 43 shaders forces a memory barrier in Vulkan/RADV, flushing tiny intermediate vectors out to VRAM and reading them back in the next shader.
+
+3. What Kernel Fusion Would Look Like
+
+To beat the CPU, teen6 has to eliminate both the host dispatch loop and the VRAM round-trips between micro-operations. The README outlines three progressive levels of fusion:
+
+Level 1: Intra-Step Kernel Fusion (43 Dispatches → ~3–5 Dispatches)
+
+Instead of launching separate shaders for every activation, scaling, and rounding step, you fuse adjacent operations into "megakernels" that keep intermediate values inside fast workgroup shared memory (var<workgroup>) or GPU registers:
+• Fused Forward + Loss: Unpack weights, compute the minGRU step, apply the readout softcap, and compute the CE gradient in one pass.
+• Fused Backward + Adam + SR Writeback: Compute parameter gradients, update FP32 Adam moments, generate ChaCha8 draws inline, stochastically round, and write back packed FP16/INT8 codes without ever writing gradients to global VRAM.
+
+Level 2: Multi-Token Persistent Kernel (1 Dispatch Per Batch)
+
+For n=512, the entire model state and working vectors easily fit inside a modern GPU's L1/L2 cache or workgroup shared memory.
+• Instead of recording 43 × N dispatches on the CPU for a batch of N tokens, the CPU launches one single compute dispatch with N passed as a uniform.
+• Inside that single WGSL shader, a loop runs for (var step = 0u; step < N; step++), using workgroup barriers (workgroupBarrier()) to synchronize threads between the forward pass, backward pass, and weight update.
+• This reduces host-side wgpu overhead from 43 × N API calls down to 1 API call per batch.
+
+Level 3: Moving Control Flow On-Device
+
+Currently, structural mitosis/pruning ticks, R_gate scheduler checks, and eval pauses happen on the CPU, forcing batch boundaries whenever a check is due. Moving the R_gate EMA tracking and boundary checks into the GPU command stream allows the GPU to run uninterrupted for thousands of tokens—provided the u32 RNG stream-ceiling law is also upgraded to u64 arithmetic in WGSL.
+
+The Trade-Off in teen6
+
+The author deliberately avoided fusion in v6.0 because fusing math changes floating-point operation ordering (FMA contraction, shared-memory reduction trees), which would break the strict bit-exact parity contract against the scalar CPU reference engine.

@@ -181,6 +181,17 @@ pub struct Exec {
     /// §4.4 R_gate window counter: consecutive scheduled eval ticks the weight rung has sat
     /// at the SAME rung (window arm), 0 on any rung change/interrupt.
     pub r_gate_tick: u64,
+    /// §3.4 V-B (additive): true when the engine carries the RWKV-7 delta-rule state S_t
+    /// (false in V-A; set by vb::train_stream_vb / vb_step and by savefile section [10]).
+    pub vb: bool,
+    /// §3.4 V-B: fp32 compute carrier of the delta-rule state S (N×N row-major, ROW = key
+    /// channel, COL = value channel); dequantized from s_q after every step's f16 writeback
+    /// (exact read). Empty in V-A.
+    pub s_state: Vec<f32>,
+    /// §3.4 V-B: S at its FIXED f16 posture (the crate's quantization-while-learning law
+    /// applied to fast weights — the audited `vram_table_bytes` vB row, N²·2 B), SR or RN
+    /// per the writeback rule. Empty in V-A.
+    pub s_q: Vec<u16>,
 }
 
 impl Exec {
@@ -210,6 +221,9 @@ impl Exec {
             e_state_ema: 0.0,
             ce_decay_ema: f32::NAN,
             r_gate_tick: 0,
+            vb: false,
+            s_state: Vec::new(),
+            s_q: Vec::new(),
         }
     }
 

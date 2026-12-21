@@ -44,6 +44,10 @@ pub struct TrainCfg {
     /// boundary). Default 16 for the GPU train route; the CPU route ignores it (the CPU
     /// loop has no per-token sync). CPU-route semantics are gpu_batch-INDEPENDENT.
     pub gpu_batch: usize,
+    /// §3.4 V-B (additive): route the training stream through the RWKV-7 delta-rule
+    /// variant (`crate::vb::train_stream_vb`) instead of the V-A `train_stream`. Default
+    /// false (V-A spine); set by the CLI `--variant vb` knob (CPU path only).
+    pub variant_vb: bool,
 }
 
 impl Default for TrainCfg {
@@ -66,6 +70,7 @@ impl Default for TrainCfg {
             state_rung_auto: true,       // §4.4 R_gate default-ON (spec law)
             state_rung_override: None,   // CLI --state-rung auto default
             gpu_batch: 16,               // G-T13: the GPU train route's batch mode (CPU route ignores it)
+            variant_vb: false,           // §3.4 V-B: the V-A spine is the default variant
         }
     }
 }

@@ -109,6 +109,7 @@ fn rt3_rgate_ladder_climb_fp32_to_fp16sr_live_stream_n512() {
         state_rung_auto: true,        // the R_gate ON (spec law)
         state_rung_override: None,    // auto — the live climb
         gpu_batch: 0, // G-T13: the LEGACY per-token path (this pin's arm unchanged; full-literal cfg needs the field)
+        variant_vb: false, // §3.4: full-literal cfg needs the field (V-B additive; V-A route here)
     };
     let corpus = cycle32_fixture(8192);
     let held = cycle32_fixture(4096);

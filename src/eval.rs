@@ -24,6 +24,11 @@ pub struct Snapshot {
     sr_counter: u64,
     sr_buf_pos: usize,
     ce_decay_ema: f32,
+    // §3.4 V-B (additive): the delta-rule state rides the §6.2 snapshot (fp32 carrier + its
+    // f16 codes + the posture bit). Empty/false in V-A — no behavioural change there.
+    vb: bool,
+    vb_s_state: Vec<f32>,
+    vb_s_q: Vec<u16>,
 }
 
 pub fn snapshot(exec: &Exec, adam: &AdamMoments, params: &Params, rng: &mut ChaCha8) -> Snapshot {
@@ -47,6 +52,9 @@ pub fn snapshot(exec: &Exec, adam: &AdamMoments, params: &Params, rng: &mut ChaC
         sr_counter: rng.counter(),
         sr_buf_pos: rng.buf_pos(),
         ce_decay_ema: exec.ce_decay_ema,
+        vb: exec.vb,
+        vb_s_state: exec.s_state.clone(),
+        vb_s_q: exec.s_q.clone(),
     }
 }
 
@@ -65,6 +73,9 @@ pub fn restore(exec: &mut Exec, adam: &mut AdamMoments, rng: &mut ChaCha8, s: Sn
     exec.ce_pos = s.ce_pos;
     exec.ce_decay_ema = s.ce_decay_ema;
     exec.onehot_prev = s.onehot_prev;
+    exec.vb = s.vb;
+    exec.s_state = s.vb_s_state;
+    exec.s_q = s.vb_s_q;
     rng.restore_from(s.sr_state, s.sr_counter, s.sr_buf_pos);
 }
 
