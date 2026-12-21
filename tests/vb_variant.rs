@@ -122,7 +122,6 @@ fn vb_delta_rule_contraction() {
     let corpus = periodic_fixture(128, b"xy");
     let x_t = corpus[0];
     let x_t1 = corpus[1];
-    let x2 = corpus[2];
     let mut rng = ChaCha8::from_u64_seed(0x5EED_C2);
     let mut norms = Vec::with_capacity(33);
     for t in 0..32u64 {
@@ -154,11 +153,22 @@ fn vb_delta_rule_contraction() {
     let nv = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
     let cos = (dot / (ny * nv)).abs();
     assert!(cos > 0.99, "readout must be parallel to the stored value vector at the contraction (|cos| = {cos}, bar 0.99)");
+    // Sharper scale-invariance law: y = c·v for ONE scalar c (the state stores a scalar
+    // multiple of v at the key). c via least squares, then per-channel rel deviation bar.
+    let c_est = dot / v.iter().map(|x| x * x).sum::<f32>();
+    for (vv, &yv) in y.iter().enumerate() {
+        let want = c_est * v[vv];
+        if want.abs() < 1e-5 {
+            continue; // degenerate channel (both y and c·v ≈ 0)
+        }
+        let rel = (yv - want).abs() / want.abs();
+        assert!(rel < 0.05, "scale-invariance y[{vv}] = {yv} vs c·v[{vv}] = {want} (c = {c_est}, rel {rel}, bar 0.05)");
+    }
     // non-vacuity: the readout signal must be material (‖y‖ well above the f16 noise floor)
     assert!(ny > 1e-3, "contraction reference must be non-vacuous (‖y‖ = {ny})");
-    // and the token CE under the converged state beats the uniform reference ln(256) ≈ 5.55
-    let ce_next = forward_ce(&params, &fixed, &exec.s_state, x_t, x2);
-    assert!(ce_next < 5.54, "converged-state readout CE {ce_next} must beat ≈uniform 5.545");
+    // NO CE claim here (documented): at η = 0 the readout W_out stays zero-init, so the CE
+    // is a pure b_out artifact independent of the contracted state — the learning smoke
+    // (pin 4) covers the CE-through-readout path instead.
 }
 
 /// A forward peek that returns the raw s_new (test helper; the engine's own law functions
