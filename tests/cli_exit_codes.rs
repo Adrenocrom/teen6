@@ -125,16 +125,82 @@ fn vram_row_matches_audited_total() {
 }
 
 #[test]
-fn exit_variant_vb_stub_is_1() {
-    // V-B (§3.4) is a documented CPU-path stub: `--variant vb` refuses BEFORE training.
+fn variant_vb_trains_cpu_exit_0() {
+    // §3.4 V-B is implemented on the CPU path: `--variant vb` trains the RWKV-7
+    // delta-rule stream and exits 0 with the same report row shape as V-A.
     let mut corpus_path = std::env::temp_dir();
-    corpus_path.push("teen6_vb.bin");
+    corpus_path.push("teen6_vb_cpu.bin");
     std::fs::write(&corpus_path, vec![b'a'; 8192]).expect("write fixture");
     let out = bin()
-        .args(["train", "--source", corpus_path.to_str().expect("path"), "--variant", "vb"])
+        .args([
+            "train",
+            "--source",
+            corpus_path.to_str().expect("path"),
+            "--variant",
+            "vb",
+            "--hidden",
+            "16",
+            "--slab",
+            "4",
+            "--max-tokens",
+            "256",
+        ])
+        .output()
+        .expect("spawn");
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout: {s}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(s.contains("online CE"), "VB train must print the online CE row: {s}");
+}
+
+#[test]
+fn variant_vb_gpu_backend_is_refused_exit_1() {
+    // §3.4 V-B scope law: train/gen/eval on the CPU backend only — a GPU request is
+    // refused with exit 1 and a greppable "--variant vb" line (the old stub's reason
+    // string was superseded by the implementation; the refusal REPLACES it as the
+    // documented exit-1 example).
+    let mut corpus_path = std::env::temp_dir();
+    corpus_path.push("teen6_vb_gpu.bin");
+    std::fs::write(&corpus_path, vec![b'a'; 8192]).expect("write fixture");
+    let out = bin()
+        .args([
+            "train",
+            "--source",
+            corpus_path.to_str().expect("path"),
+            "--variant",
+            "vb",
+            "--hidden",
+            "16",
+            "--slab",
+            "4",
+            "--max-tokens",
+            "256",
+            "--backend",
+            "gpu",
+        ])
         .output()
         .expect("spawn");
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--variant vb"), "stub must log its reason: {err}");
+    assert!(err.contains("--variant vb"), "refusal must log its reason: {err}");
+    assert!(err.contains("CPU-path only"), "refusal must name the CPU-path-only scope: {err}");
+}
+
+#[test]
+fn variant_vb_gates_and_damage_refused_exit_1() {
+    // §3.4 V-B scope law: gates/damage refuse the variant with exit 1 (train/gen/eval only).
+    let mut corpus_path = std::env::temp_dir();
+    corpus_path.push("teen6_vb_gates.bin");
+    std::fs::write(&corpus_path, vec![b'a'; 8192]).expect("write fixture");
+    for verb in ["gates", "damage"] {
+        let out = bin()
+            .args([verb, "--source", corpus_path.to_str().expect("path"), "--variant", "vb"])
+            .output()
+            .expect("spawn");
+        assert_eq!(out.status.code(), Some(1), "verb {verb}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--variant vb: not supported by gates/damage"),
+            "verb {verb} refusal line: {err}"
+        );
+    }
 }

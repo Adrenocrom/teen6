@@ -11,6 +11,9 @@ use crate::u::{ChaCha8, fnv1a32, SplitMix64};
 
 pub const MAGIC: &[u8; 8] = b"TEENV600";
 
+/// §3.4 V-B additive savefile section [10] variant magic ("VB01", u32 LE 0x5642_3031).
+pub const VB_SECTION_MAGIC: u32 = 0x5642_3031;
+
 #[derive(Debug, PartialEq)]
 pub enum SaveError {
     BadMagic,
@@ -145,6 +148,21 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMome
     let mut s9 = Vec::new();
     put_u64(&mut s9, eval_meta.runlog_digest);
     section(&mut out, 9, &s9);
+
+    // [10] V-B delta-rule state (§3.4, ADDITIVE; ONLY when exec.vb): magic "VB01" + the
+    // state S at its fixed f16 posture as a LE u16 array (n·n codes) + n. V-A saves
+    // (exec.vb == false) carry NO section 10 and stay byte-identical with the pre-V-B
+    // format. The fp32 compute carrier (exec.s_state) is the exact dequant of s_q and is
+    // rebuilt on load — never stored twice.
+    if exec.vb {
+        let mut s10 = Vec::new();
+        put_u32(&mut s10, VB_SECTION_MAGIC);
+        for &c in &exec.s_q {
+            s10.extend_from_slice(&c.to_le_bytes());
+        }
+        put_u64(&mut s10, params.nh as u64);
+        section(&mut out, 10, &s10);
+    }
 
     // whole-file trailer checksum (FNV-1a over everything before it)
     let cs = fnv1a32(&out);
@@ -356,6 +374,43 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     }
     // Adam m ← 0, v ← 0 on load (moments NOT persisted; documented first-window boost)
     let _ = AdamMoments::new(crate::model::param_count(nh));
+    // ---- [10] OPTIONAL V-B section (§3.4 additive): absent on every V-A file (byte-law:
+    // VA saves are unchanged); present ⇒ exec.vb = true and s_state is rebuilt as the
+    // exact f16 dequant of s_q (crate::u::f16_to_f32).
+    if let Some(s10) = sections.iter().find(|(i, _)| *i == 10).map(|(_, b)| b.clone()) {
+        if s10.len() < 20 {
+            return Err(SaveError::Truncated);
+        }
+        let magic = u32::from_le_bytes([s10[0], s10[1], s10[2], s10[3]]);
+        if magic != VB_SECTION_MAGIC {
+            return Err(SaveError::RangeViolation);
+        }
+        // last u64 = n (authoritative row length); codes fill the middle of the payload
+        let n_f = u64::from_le_bytes(s10[s10.len() - 8..].try_into().unwrap()) as usize;
+        if n_f == 0 || n_f != nh {
+            return Err(SaveError::RangeViolation);
+        }
+        let codes_len = n_f * n_f;
+        let codes_start = 4; // [magic u32][n² LE u16 codes][n u64] — codes begin right after the magic
+        let codes_end = codes_start + 2 * codes_len;
+        if codes_end + 8 != s10.len() {
+            return Err(SaveError::RangeViolation);
+        }
+        let mut s_q = Vec::with_capacity(codes_len);
+        for i in 0..codes_len {
+            s_q.push(u16::from_le_bytes([
+                s10[codes_start + 2 * i],
+                s10[codes_start + 2 * i + 1],
+            ]));
+        }
+        let mut s_state = vec![0.0f32; codes_len];
+        for (s, &c) in s_state.iter_mut().zip(s_q.iter()) {
+            *s = crate::u::f16_to_f32(c);
+        }
+        exec.vb = true;
+        exec.s_q = s_q;
+        exec.s_state = s_state;
+    }
     Ok((params, exec, meta))
 }
 

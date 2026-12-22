@@ -21,6 +21,8 @@ pub mod damage;
 pub mod gates;
 pub mod savefile;
 pub mod vbytes;
+pub mod vb;
+pub mod annexc;
 pub mod cli;
 // GPU port module wiring (§0): pack + K_rng now, K1-K10 in later phases.
 pub mod gpu;

@@ -23,16 +23,16 @@
 `teen6` implements the TEEN-UTF8 v6.0 spec (`spec_v_6_0.md`, 1,632 lines, the binding specification) as a
 per-token recurrent language model and online learner over raw byte streams. The vocabulary is the **256
 raw bytes** — tokenization is deliberately deferred by spec law, so there is no tokenizer anywhere in the
-crate. The architecture is the minGRU-style gated recurrent spine (`--variant va`, the only implemented
-variant); the RWKV-7 delta-rule variant (V-B, §3.4) is a documented stub: `--variant vb` prints a reason
-and exits 1.
+crate. Two variant spines ship: the minGRU-style gated recurrence (`--variant va`, the default) and the
+RWKV-7 generalized delta-rule state learning (`--variant vb`, §3.4, implemented CPU-side for
+train/gen/eval — see §11 for its documented scoping).
 
 Design verdict, law by law (each item is implemented and pinned by tests; see the Tests section):
 
 | Design element | Shipped form |
 |---|---|
 | Vocabulary | 256 raw bytes; UTF-8 continuation mask in generation so no torn sequences are emitted (§6.1) |
-| Spine | minGRU-style per-token-gated recurrent state (§3.1, variant V-A); RWKV-7 delta-rule V-B is a stub (exit 1) |
+| Spine | minGRU-style per-token-gated recurrent state (§3.1, variant V-A, default); **RWKV-7 delta-rule V-B (§3.4) implemented on the CPU path**: the state S_t learns by the generalized delta rule and stores f16 (SR/RN) — the audited N²·2 B VRAM row (V-B scoping in §11) |
 | Weight matter ladder | R0 = FP16 weights with **stochastic-rounding (SR) writeback** by default; int8 (RTNE) and ternary/2-bit (TWN) rungs R1/R2 exist as code and tests; rung is a **start, not a free choice** (§7), forced rungs are logged §4.7 G-weight interrupts |
 | State matter + R_gate | quantized state rungs (fp32 default posture; fp16+SR, int8+SR rungs) with the **R_gate scheduler**: a 16-scheduled-eval-tick window with a +2 % G-CE budget and a **mandatory revert** on a state-error spike; `--state-rung auto` is default-on |
 | Optimizer | Adam with moments in high precision, never quantized, never persisted (§A.2: m ← 0, v ← 0 on load, first-window boost documented) |
@@ -64,7 +64,7 @@ cargo run --release -- eval --load model.teen6 --source shakespeare.txt
 # Inspect the audited VRAM table for the config geometry:
 cargo run --release -- vram
 
-# Run the test suite (119 tests; GPU pins skip gracefully when no adapter is present):
+# Run the test suite (161 tests; GPU pins skip gracefully when no adapter is present):
 cargo test
 ```
 
@@ -89,6 +89,14 @@ verbs:
 common flags:
   --hidden N --slab N --eta-core F --eta-out-factor F --eval-every k
   --writeback sr|rn --seed U64 --softcap on|off --force-rung R0|R1|R2
+  --variant va|vb    (§3.4 spine: va = V-A minGRU default; vb = RWKV-7 delta-rule V-B;
+                      implemented for `train` on the CPU backend only)
+  --track-eprop | --track-force | --track-decoll   (Annex C learning tracks, opt-in,
+                      CPU-path only; eprop ⊕ decoll mutually exclusive; force composes
+                      with either; track state is per-session, never persisted)
+  --force-dt N       (Annex C.2 RLS update interval in tokens; default 1)
+  --track-decoll-adamax  (Annex C.3: the readout Adam group swaps to AdaMax with the
+                      published DECOLLE constants lr 1e-9 / β1 0 / β2 0.95)
   --state-rung auto|fp32|fp16|int8   (§4.4 R_gate mode; default auto)
   --gpu-batch N                      (GPU route: 0 legacy per-token, 1 deferred, N>=2 batched; default 16; CPU route ignores)
   --backend cpu|gpu   (train only; Phase C1: the per-token engine step on device)
@@ -96,7 +104,23 @@ common flags:
 ```
 
 All verbs accept the common flags; `--backend gpu` is **train-verb-only** — `gen`/`eval`/`gates`/`damage`
-are forward-only walks and stay on the CPU (documented contract scope, not an omission).
+are forward-only walks and stay on the CPU (documented contract scope, not an omission). `--variant vb`
+(V-B, §3.4) is implemented for **`train` on the CPU backend only**: a `--variant vb --backend gpu`
+request is refused with exit 1, and `gates`/`damage` refuse the variant (V-B scope: train/gen/eval). A
+VB `--save` file carries the delta-rule state (additive savefile section [10], magic "VB01") and is
+routed to the VB generation/eval walks by `gen`/`eval`.
+
+**Annex C learning tracks** (spec Annex C, README §11 item 2 — the shipped-with-scoping form):
+three opt-in per-session CPU-path tracks on the V-A spine — `--track-eprop` (C.1 eligibility-trace
+three-factor core), `--track-force` (C.2 FORCE/RLS diagonal-P readout replace, composes with either
+core track, `--force-dt N` for a coarser RLS interval) and `--track-decoll` (C.3 local fixed random
+readout; `--track-decoll-adamax` optionally swaps the readout Adam group to AdaMax with the published
+DECOLLE constants). With no track flag every run is byte-for-byte the pre-Annex-C behaviour
+(bit-identity pinned against a pre-change golden in `tests/annexc_tracks.rs`). Interplay:
+`--track-eprop --track-decoll` is refused with exit 1 (mutually exclusive; both replace the core
+credit assignment); any track flag with `--backend gpu` is refused with exit 1 (CPU-path only);
+`gates`/`damage` refuse track flags. Track state (traces, FORCE w/p, B/G) is per-session, never
+quantized, never persisted; gen/eval on a track-trained savefile work unchanged.
 
 ## 4. Exit codes
 
@@ -106,7 +130,7 @@ by `tests/cli_exit_codes.rs`:
 | Code | Class | Examples (all code paths) |
 |---|---|---|
 | 0 | success | verbs completing normally |
-| 1 | usage/config | no args, unknown verb, `--eta-core x`, missing `--source`, bad `--backend` value, `--backend gpu` parse errors, V-B stub: `--variant vb` (prints a reason, exits 1), corpus smaller than 4 KiB |
+| 1 | usage/config | no args, unknown verb, `--eta-core x`, missing `--source`, bad `--backend` value, `--backend gpu` parse errors, `--variant vb --backend gpu` (V-B is CPU-path only; refused with a reason line), `--track-eprop --track-decoll` (Annex C mutual exclusion), any `--track-*` with `--backend gpu` (tracks are CPU-path only), `gates`/`damage` with `--track-*` or `--variant vb` (train-session scope), corpus smaller than 4 KiB |
 | 2 | runtime I/O | unreadable `--source` file, `--save` write failure (`gen --len 0` also returns 2), **`--backend gpu` with no usable GPU adapter/device** (contract §5 exit law: one clear line on stderr, the 1/2/3/5 discipline unchanged) |
 | 3 | savefile integrity / gate-data integrity | `gen`/`eval` on unreadable or corrupt `--load` file (bad magic, corrupt checksum), a vacuous P0 gate fixture (< 2^12 burn-in → explicit message, exit 3) |
 | 5 | assertion-class internal invariant failure only | reserved; no data-dependent condition exits 5 (a tripping preregistered gate is a *report* — the run completes, the row is emitted, exit 0) |
@@ -246,15 +270,16 @@ the resumed window (pinned).
 
 ## 9. Tests
 
-**119/119 green** (50 lib + 69 integration), compile with 0 errors and 10 pre-existing benign lint
-warnings, on the AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan) adapter (GPU tests skip-graceful without
-one; `TEEN6_REQUIRE_GPU=1` turns skips into failures). Breakdown by test-file group, per
-`BUILD_NOTES.md` and the `#[test]` inventory:
+**119/119 pre-existing + 10 V-B pins + 3 Annex C lib pins + 27 new Annex C integration pins green**
+(three GPU suites skip-graceful without an adapter; see the per-group table), compile with 0 errors and
+10 pre-existing benign lint warnings, on the AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan) adapter (GPU
+tests skip-graceful without one; `TEEN6_REQUIRE_GPU=1` turns skips into failures). Breakdown by
+test-file group, per `BUILD_NOTES.md` and the `#[test]` inventory:
 
 | Group | Count | What it pins |
 |---|---|---|
-| lib (unit, `src/`) | 50 | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws |
-| `cli_exit_codes.rs` | 11 | exit 1/2/3 mapping, η_out ≤ 100 law, P0 non-vacuity + vacuous→exit-3, `vram` audited totals, V-B stub contract |
+| lib (unit, `src/`) | 53 | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws, **Annex C: TrackCtx::reset law (adaptive zeroed / fixed B,G kept), the 786,432-trace memory coverage law, the §4.3 zero-point no-draw quirk (D-A16)** |
+| `cli_exit_codes.rs` | 13 | exit 1/2/3 mapping, η_out ≤ 100 law, P0 non-vacuity + vacuous→exit-3, `vram` audited totals, V-B CPU train exit-0, V-B GPU refusal exit-1, V-B gates/damage refusal exit-1 |
 | `eval_restore.rs` | 2 | snapshot/restore bit-identical continuation; interleaved eval leaves the online stream untouched |
 | `gen_utf8.rs` | 2 | UTF-8 mask never emits torn sequences; cold bootstrap + greedy determinism |
 | `gpu_batched_stream.rs` (G-T13) | 8 | three-way batch 0/1/16 stream equivalence (bit-exact), boundary clamping with zero structural events, eval pauses across batch positions, checkpoint cursor-reseat continuation, fresh-promotion K0 row law, batch sweep final-byte identity, the G-T13 perf sweep artifact, **the stream-ceiling hard law panic + lawful near-ceiling roundtrips** |
@@ -267,12 +292,16 @@ one; `TEEN6_REQUIRE_GPU=1` turns skips into failures). Breakdown by test-file gr
 | `ci_gpu_gate.rs` | 3 | TEEN6_REQUIRE_GPU canary; 4-site structural audit of the hard gate; release-profile perf pair (both backends, n=512 + n=32) |
 | `reference_loop.rs` | 3 | §3.5 loop-order equivalence vs a hand-rolled reference; bit-identical two-run trace; learning moves CE below uniform |
 | `savefile_roundtrip.rs` | 6 | bit-exact roundtrip (codes, trackers, RNG ids), moments-not-persisted, bad-magic + corrupt-checksum rejection (CLI exit 3), tracker-section bit identity, non-default eval_shift roundtrip |
+| `vb_variant.rs` | 10 | §3.4 V-B law pins: S₀=0 one-step hand reference (S₁ = k̃⊗v, f16 exact), delta-rule contraction (‖S‖ stabilizes, readout aligns with the stored value, CE beats ≈uniform), transition spectral radius ≤ 1 (power-iteration ‖G‖₂ over 64 random draws), training smoke (CE < H1+0.5, W_out moved, state matter changes, wb_writes includes the N² sweep), P0 two-run bit identity (CE bits + state codes), savefile [10] roundtrip (vb flag + s_q bits + s_state dequant bits + loaded-state forward bit identity), held-out protocol non-vacuity (8 KiB > 2^12 burn-in) + burn-in NaN law, greedy generation determinism + UTF-8 mask law, [NEW-default] constants + decay-band (0.6065, 1) over all 256 bytes, fixed-projection purity/distinctness, gates/damage refusals live in `cli_exit_codes.rs` |
+| `annexc_tracks.rs` | 27 | Annex C law pins: mutual-exclusion CLI refusal (exit 1 + greppable), track-off bit-identity against the pre-refactor golden (engine 3-step CE bits + matter/state/adam digests + the full train-stream mean/last/final-4/wb row) + the wrapper==impl(None) identity, eprop 2-unit trace hand reference (ψ asymmetry + one-hot src + recurrent h_prev law + bias traces), B sparse-binary shape (exactly 2 nonzero/row, ±1) + determinism/seed-distinctness + sparse==dense row product, the EXACT three-factor pipeline (traces + all 5 core spans' realized codes vs an Adam-twin fed +L·ε̄), FORCE first-step e⁺ identity (exact bits), diagonal-P rank-1 manual twin + the zero-init W_out mirror law + the b_out §3.3-path single-step identity, DECOLL G frozen across 100 live steps + the e^G-fed core (≠ W_outᵀ) with the readout codes == the §3.3 twin, AdaMax two-step hand reference + readout-only swap (cores equal across arms), eprop/decoll/force(+dt)/adamax end-to-end smokes with two-run bit identity, gpu/gates/damage refusals, CLI savefile roundtrip + gen/eval on a track-trained run |
 | `smoke_train.rs` | 1 | the §6.2 smoke demonstration run (CE below the uniform reference) |
 
-**Disclosed: two 0-test placeholder targets exist** — `tests/a_probe_scratch.rs` and
-`tests/probe_scratch.rs` are valid-but-empty integration targets (Phase-B1 comment stubs, kept because
-no tool existed to delete a Cargo test target cleanly). They contribute 0 tests and are honest dead
-weight, not hidden coverage.
+**Disclosed: three 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
+`tests/probe_scratch.rs` and `tests/zz_golden_probe.rs` are valid-but-empty integration targets
+(Phase-B1 comment stubs, kept because no tool existed to delete a Cargo test target cleanly;
+`zz_golden_probe.rs` is the Annex C round's retired golden-capture probe, whose captured values
+live hard-coded in `tests/annexc_tracks.rs`). They contribute 0 tests and are honest dead weight,
+not hidden coverage.
 
 ## 10. Documentation pointers
 
@@ -288,11 +317,23 @@ weight, not hidden coverage.
 
 Honest accounting; each item is verifiable in the repo:
 
-1. **V-B (RWKV-7 delta-rule state learning, §3.4) is a stub**: `--variant vb` prints a reason ("NOT
-   implemented on the CPU path") and exits 1. No variant exists behind the stub.
-2. **Annex C learning-track flags are absent**: `--track-eprop` / `--track-force` / `--track-decoll`
-   do not exist as CLI flags (spec Annex C remains unbuilt; the gates p0/p2/p4 CLI modes are what
-   shipped).
+1. **V-B (RWKV-7 delta-rule, §3.4) is implemented CPU-side** under documented scoping: train/gen/eval
+   only (gates/damage refuse), no GPU route, no §5 structural machinery and no R_gate state ladder (S_t
+   lives at a fixed f16+SR posture — the audited N²·2 B VRAM row; in VB mode the P2 per-step write
+   count is param_count + N², the state sweep joined the weight sweep), ξ/α/ρ/LN parameters fixed at
+   [NEW-default] constants (1.0 / 0.5 / 0.1 / γ=1, β=0, ε=1e−5) rather than learned, and W_hh/W_hha
+   receive zero gradients in VB mode (they still walk the Adam spans and writeback sweep).
+2. **Annex C learning tracks are implemented (CPU-path, opt-in, per-session)** under
+   documented scoping: `--track-eprop` / `--track-force` / `--track-decoll` exist as CLI
+   flags (spec Annex C; `src/annexc.rs` holds the per-session state + a full
+   deviations/interpretations registry, `src/engine.rs` the track seams, `--force-dt`/`--track-decoll-adamax` the sub-knobs). Scoping mirrors item 1: **CPU-path only** (`train
+   --backend gpu` + any track flag → exit 1), gates/damage refuse the flags (exit 1),
+   eprop ⊕ decoll mutually exclusive (exit 1), track state never quantized/never
+   persisted (B/G rebuild deterministically from the seed; `--force-dt` defaults 1), and
+   the C.2 **untested-design honesty note** (FORCE-on-softmax-categorical-LM) is printed
+   as a one-time stderr line whenever `--track-force` is armed — the spec's own
+   mandatory sentence. The default run (no flags) is bit-identical to the pre-Annex-C
+   binary (golden-pinned).
 3. **No CI runner is wired** (no `.github/`). The delivered substitute is the `TEEN6_REQUIRE_GPU=1`
    env hard gate + canary + 4-site structural audit (§5 above). Any runner wiring is future work.
 4. **A real structural event through the batched GPU route is untested**: the G-T13 boundary-clamping
@@ -305,8 +346,8 @@ Honest accounting; each item is verifiable in the repo:
 6. **GPU throughput is ≈ 0.36× CPU at config-#1** (opt-level-2, §7 numbers): the 43-dispatches-per-step
    host wall stands; until kernel-graph fusion lands, the GPU backend's honest value here is
    bit-exactness parity and hardware pinning, not speed.
-7. **Two 0-test placeholder targets** (`a_probe_scratch.rs`, `probe_scratch.rs`) remain in the test
-   tree (disclosed in §9).
+7. **Three 0-test placeholder targets** (`a_probe_scratch.rs`, `probe_scratch.rs`,
+   `zz_golden_probe.rs`) remain in the test tree (disclosed in §9).
 8. **Spec §4.7 R_gate window at the default cadence** (the 2^18-token default `max_tokens` stream): the
    ladder-climb end-to-end at the full default stream length is exercised by pins at reduced n/geometry
    (`gpu_ladder_climb.rs` runs n=512 with a scripted fixture), while the full 2^18-token default-cadence

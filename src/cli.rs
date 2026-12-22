@@ -45,6 +45,14 @@ verbs:
 common flags:
   --hidden N --slab N --eta-core F --eta-out-factor F --eval-every k
   --writeback sr|rn --seed U64 --softcap on|off --force-rung R0|R1|R2
+  --variant va|vb    (§3.4 spine: va = V-A minGRU default; vb = RWKV-7 delta-rule V-B;
+                      implemented for `train` on the CPU backend only)
+  --track-eprop | --track-force | --track-decoll   (Annex C learning tracks, CPU-path
+                      only; eprop ⊕ decoll mutually exclusive; force composes;
+                      state is per-session, never persisted)
+  --force-dt N       (Annex C.2 RLS update interval in tokens; default 1)
+  --track-decoll-adamax  (Annex C.3: the readout Adam group swaps to AdaMax with the
+                      published DECOLLE constants lr 1e-9 / β1 0 / β2 0.95)
   --state-rung auto|fp32|fp16|int8   (§4.4 R_gate mode; default auto)
   --gpu-batch N                      (GPU route: 0 legacy per-token, 1 deferred, N>=2 batched; default 16; CPU route ignores)
   --backend cpu|gpu   (train only; Phase C1: the per-token engine step on device)
@@ -126,20 +134,60 @@ fn build_cfg(argv: &Argv) -> Result<TrainCfg, i32> {
     }
     cfg.softcap = !matches!(argv.value("--softcap").as_deref(), Some("off"));
     if let Some(v) = argv.value("--variant") {
-        // §3.4 V-B is behind `--variant vb`; on the CPU path it is a documented stub (BUILD_NOTES).
+        // §3.4 V-B is implemented on the CPU path (crate::vb): `--variant vb` routes the
+        // train stream through the RWKV-7 delta-rule loop; `va` is the default spine.
         match v.as_str() {
-            "va" => {}
-            "vb" => {
-                eprintln!("--variant vb: V-B delta-rule state learning is NOT implemented on the CPU path (documented stub; see BUILD_NOTES.md 'Should' section)");
-                return Err(1);
-            }
+            "va" => cfg.variant_vb = false,
+            "vb" => cfg.variant_vb = true,
             _ => return Err(1),
         }
+    }
+    // ---- Annex C learning-track flags (opt-in; defaults OFF; TrackCtx law in annexc.rs):
+    // eprop ⊕ decoll mutually exclusive; force composes with either; force-dt ≥ 1.
+    cfg.track_eprop = argv.present("--track-eprop");
+    cfg.track_force = argv.present("--track-force");
+    cfg.track_decoll = argv.present("--track-decoll");
+    if let Some(v) = argv.value("--force-dt") {
+        let dt = v.parse::<u32>().map_err(|_| 1)?;
+        if dt == 0 {
+            eprintln!("--force-dt must be ≥ 1 (the update interval in tokens)");
+            return Err(1);
+        }
+        cfg.force_dt = dt;
+    }
+    cfg.track_decoll_adamax = argv.present("--track-decoll-adamax");
+    // AdaMax applies to the DECOLLE readout (C.3); with the flag present but no decoll
+    // (and no force — the readout replace), the flag has no readout group to govern: refuse.
+    if cfg.track_decoll_adamax && !cfg.track_decoll && !cfg.track_force {
+        eprintln!("--track-decoll-adamax governs the DECOLL/FORCE readout optimizer: arm --track-decoll or --track-force first");
+        return Err(1);
     }
     if cfg.slab == 0 || argv.value("--struct-theta").is_none() && cfg.theta_split <= 0.0 {
         return Err(1);
     }
     Ok(cfg)
+}
+
+/// Annex C track-flag read (D-A14 interplay law): eprop ⊕ decoll mutually exclusive;
+/// any track ON with --backend gpu is refused (CPU-path-only scope; the --variant vb
+/// refusal precedent); force composes with either core track. Returns Ok(()) or Err(1).
+fn track_refusals(argv: &Argv) -> Result<(), i32> {
+    let eprop = argv.present("--track-eprop");
+    let force = argv.present("--track-force");
+    let decoll = argv.present("--track-decoll");
+    if eprop && decoll {
+        eprintln!("--track-eprop and --track-decoll are mutually exclusive (Annex C interplay law: both replace the core credit assignment); compose --track-force with either");
+        return Err(1);
+    }
+    if (eprop || force || decoll) && argv.value("--backend").as_deref() == Some("gpu") {
+        eprintln!("--track-: Annex C learning tracks are CPU-path only (GPU_PORT_CONTRACT non-goal); --backend gpu with a track flag is refused");
+        return Err(1);
+    }
+    if force && argv.value("--force-dt").is_none() {
+        // default Δt = 1 (no refusal here; the knob is only validated when provided)
+    }
+    let _ = force;
+    Ok(())
 }
 
 fn read_source(argv: &Argv) -> Result<Vec<u8>, i32> {
@@ -148,6 +196,11 @@ fn read_source(argv: &Argv) -> Result<Vec<u8>, i32> {
 }
 
 fn cmd_train(argv: &Argv) -> i32 {
+    // Annex C interplay law (D-A14): track + gpu refused BEFORE any config work (exit 1,
+    // greppable; the --variant vb precedent).
+    if let Err(e) = track_refusals(argv) {
+        return e;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => {
@@ -219,6 +272,13 @@ fn cmd_train(argv: &Argv) -> i32 {
             }
         }
     }
+    // ---- §3.4 V-B backend law: VB is implemented for `train` on the CPU backend ONLY —
+    // a GPU request is refused with exit 1 (documented scope: the V-B delta-rule state
+    // update has no GPU route; the CPU path remains the default and always works).
+    if c2.variant_vb && argv.value("--backend").as_deref() == Some("gpu") {
+        eprintln!("--variant vb: CPU-path only (GPU port of V-B is out of the GPU contract scope)");
+        return 1;
+    }
     // SINGLE pass (M-10): train_stream runs once; the returned params/exec ARE the savefile
     // payload when --save is present (the old path trained a second time to produce it).
     // Phase C1: --backend gpu routes the SAME loop through gpu::train::train_stream_gpu —
@@ -233,6 +293,9 @@ fn cmd_train(argv: &Argv) -> i32 {
                 return 2;
             }
         }
+    } else if c2.variant_vb {
+        // §3.4 V-B route (CPU only): the RWKV-7 delta-rule training stream (crate::vb).
+        crate::vb::train_stream_vb(&c2, corr, held, false)
     } else {
         crate::train::train_stream(&c2, corr, held, false)
     };
@@ -298,7 +361,7 @@ fn cmd_gen(argv: &Argv) -> i32 {
         Ok(b) => b,
         Err(_) => return 3, // savefile integrity-class read failure
     };
-    let (params, _exec, meta) = match crate::savefile::load(&bytes) {
+    let (params, exec, meta) = match crate::savefile::load(&bytes) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
@@ -327,8 +390,16 @@ fn cmd_gen(argv: &Argv) -> i32 {
     }
     let temp: Option<f32> = argv.value("--gen-temp").and_then(|v| v.parse().ok());
     let gen_softcap = argv.present("--gen-softcap");
-    let out = crate::gen::generate(&params, &prompt, len, gen_softcap, temp, meta.gen_seed ^ cfg_seed(argv));
-    let _ = prompt;
+    // §3.4 V-B routing: a savefile written by a VB train run (exec.vb / section [10]) is
+    // generated through the VB forward walk, with the FIXED matrices deterministically
+    // rebuilt from the persisted seed chain (they are never persisted — crate precedent)
+    // and the state resumed from the persisted s_state.
+    let out = if exec.vb || exec.s_q.len() == params.nh * params.nh {
+        let fixed = crate::vb::VbFixed::fixed_new(params.nh, meta.seed_chain);
+        crate::vb::generate_vb(&params, &fixed, &exec.s_state, &prompt, len, gen_softcap, temp, meta.gen_seed ^ cfg_seed(argv))
+    } else {
+        crate::gen::generate(&params, &prompt, len, gen_softcap, temp, meta.gen_seed ^ cfg_seed(argv))
+    };
     // emit as hex (byte-native interface; no tokenizer anywhere, §1.0)
     println!("{}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
     0
@@ -339,10 +410,10 @@ fn cfg_seed(argv: &Argv) -> u64 {
 }
 
 fn cmd_eval(argv: &Argv) -> i32 {
-    let params = match argv.value("--load") {
+    let loaded = match argv.value("--load") {
         Some(p) => match std::fs::read(&p) {
             Ok(b) => match crate::savefile::load(&b) {
-                Ok((params, _exec, _meta)) => params,
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("{e}");
                     return 3;
@@ -352,6 +423,7 @@ fn cmd_eval(argv: &Argv) -> i32 {
         },
         None => return 1,
     };
+    let (params, exec, meta) = loaded;
     let corpus = match read_source(argv) {
         Ok(v) => v,
         Err(e) => return e,
@@ -361,7 +433,16 @@ fn cmd_eval(argv: &Argv) -> i32 {
     let held = &corpus[cut..];
     let shift = argv.value("--eval-every").and_then(|v| v.parse().ok()).unwrap_or(WEVAL_DEFAULT_SHIFT);
     let h1 = crate::vbytes::h1_unigram(held);
-    let ticks = crate::eval::heldout_protocol(&params, held, shift, h1);
+    // §3.4 V-B routing: a VB savefile (exec.vb from section [10]) is evaluated through the
+    // VB forward walk, with the FIXED matrices rebuilt from the persisted seed chain and a
+    // zero-init S carried across the ticks (the standalone §6.2 protocol form; the training
+    // path interleaves instead, like eval::eval_slice_tick does for V-A).
+    let ticks = if exec.vb || exec.s_q.len() == params.nh * params.nh {
+        let fixed = crate::vb::VbFixed::fixed_new(params.nh, meta.seed_chain);
+        crate::vb::heldout_protocol_vb(&params, &fixed, held, shift, h1)
+    } else {
+        crate::eval::heldout_protocol(&params, held, shift, h1)
+    };
     for t in ticks {
         println!("tick {} CE {:.6} (H1 {:+.6})", t.tick, t.ce, t.delta1);
     }
@@ -369,6 +450,19 @@ fn cmd_eval(argv: &Argv) -> i32 {
 }
 
 fn cmd_gates(argv: &Argv) -> i32 {
+    // §3.4 V-B scope: train/gen/eval only (documented) — the gates refusals keep the
+    // "--variant vb" string greppable.
+    if argv.value("--variant").as_deref() == Some("vb") {
+        eprintln!("--variant vb: not supported by gates/damage (V-B scope: train/gen/eval)");
+        return 1;
+    }
+    // Annex C scope (D-A14): track flags are a TRAIN-session concept — gates/damage run
+    // full-engine A/Bs (P2/P4) or eval-protocol probes (P0) on the DEFAULT engine; a
+    // track flag has no read here.
+    if ["--track-eprop", "--track-force", "--track-decoll"].iter().any(|f| argv.present(f)) {
+        eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
+        return 1;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => return e,
@@ -469,6 +563,16 @@ fn cmd_gates(argv: &Argv) -> i32 {
 }
 
 fn cmd_damage(argv: &Argv) -> i32 {
+    // §3.4 V-B scope: train/gen/eval only (documented; same refusal law as cmd_gates).
+    if argv.value("--variant").as_deref() == Some("vb") {
+        eprintln!("--variant vb: not supported by gates/damage (V-B scope: train/gen/eval)");
+        return 1;
+    }
+    // Annex C scope (D-A14): the gates/damage track refusal (train-session scope).
+    if ["--track-eprop", "--track-force", "--track-decoll"].iter().any(|f| argv.present(f)) {
+        eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
+        return 1;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => return e,

@@ -104,6 +104,13 @@ fn pin_cfg(batch: usize, eval_shift: u32, max_tokens: u64) -> TrainCfg {
         state_rung_auto: false, // the pure-batching comparison rung (fp32 throughout)
         state_rung_override: None,
         gpu_batch: batch,
+        variant_vb: false, // §3.4 additive field (full-literal cfg; V-A route)
+        // Annex C (additive): tracks default OFF (bit-identity law; full-literal cfg)
+        track_eprop: false,
+        track_force: false,
+        track_decoll: false,
+        force_dt: 1,
+        track_decoll_adamax: false,
     }
 }
 
