@@ -159,6 +159,12 @@ pub struct Exec {
     pub d_act: Vec<f32>,
     pub d_gate: Vec<f32>,
     pub d_out: Vec<f32>,
+    /// §5.2/§7 growth-accounting mask M_h: true = active unit; false = free headroom
+    /// slot (§5.3 pruning sets it false). §5.2 birth-cap honesty law: growth headroom =
+    /// N_max − N_active, exactly. D-mask-init (§5.2 "half-capacity initialization"
+    /// [NEW-default]; §7 N_init/N_max = 256/512 at config #1): Exec::new activates the
+    /// FIRST nh/2 units (N_init) and leaves the rest as free mitosis headroom — exactly
+    /// one full §5.2 birth wave. Integer floor for odd nh (D-mask-init note).
     pub mask_h: Vec<bool>,
     pub ce_window: Vec<f32>,
     pub ce_pos: usize,
@@ -209,7 +215,19 @@ impl Exec {
             d_act: vec![0.0; nh],
             d_gate: vec![0.0; nh],
             d_out: vec![0.0; 256],
-            mask_h: vec![true; nh],
+            // §5.2 N_init = N_max/2 (§7 "half-capacity initialization convention scaled to
+            // each instance"): the first N_init units are active, the rest are the pool's
+            // free slots — exactly one full mitosis wave of headroom. The vec itself stays
+            // N_max-long (the mask indexes the full N_h geometry; false = free slot).
+            // D-mask-init: §5.2 N_init = N_max/2 — FLOOR for odd N_h (integer division).
+            mask_h: {
+                let n_init = nh / 2;
+                let mut mask_h = vec![false; nh];
+                for m in mask_h.iter_mut().take(n_init) {
+                    *m = true;
+                }
+                mask_h
+            },
             ce_window: vec![f32::NAN; 1 << eval_shift],
             ce_pos: 0,
             eval_shift,

@@ -539,6 +539,178 @@ mod tests {
         assert_eq!(exec.birth_limited_noops, before + 1, "counter must increment (logged no-op)");
     }
 
+    /// Wave-A pin (a) — the §5.2/§7 INIT LAW ("First instance: N_init = 256 of N_max = 512
+    /// … half-capacity initialization convention scaled to each instance"): Exec::new
+    /// activates EXACTLY the first N_max/2 units, leaving N_max/2 free §5.2 mitosis
+    /// headroom slots (false = free). D-mask-init: for odd N_h the N_init = N_max/2 law
+    /// floors (integer division) — the shipped interpretation is documented in
+    /// src/model.rs Exec::new and this pin asserts it (nh = 11 ⇒ 5 active).
+    #[test]
+    fn init_law_half_capacity_n_init_is_n_max_over_2() {
+        // config #1 geometry: 256/512 per the §7 knob table.
+        let exec = Exec::new(512, 10);
+        let n_active = exec.mask_h.iter().filter(|&&m| m).count();
+        assert_eq!(exec.mask_h.len(), 512, "the mask spans the FULL N_max geometry (free slots included)");
+        assert_eq!(n_active, 256, "config #1: N_init = 256 of N_max = 512 (§7)");
+        for (i, &m) in exec.mask_h.iter().enumerate() {
+            assert_eq!(m, i < 256, "free slots are the units ABOVE N_init (first 256 active)");
+        }
+        assert!(exec.mask_h[..256].iter().all(|&m| m), "the active prefix N_init = 256");
+        assert!(exec.mask_h[256..].iter().all(|&m| !m), "the headroom suffix N_max − N_init = 256");
+        // scaled instance + the odd-N_h D-mask-init floor
+        for (nh, expect) in [(10usize, 5usize), (11, 5), (16, 8), (64, 32), (8192, 4096)] {
+            let e = Exec::new(nh, 10);
+            assert_eq!(e.mask_h.iter().filter(|&&m| m).count(), expect, "N_init == N_max/2 floor at nh={nh}");
+            assert_eq!(e.mask_h.len(), nh, "mask length == N_max at nh={nh}");
+            assert!(e.mask_h[..expect].iter().all(|&m| m) && e.mask_h[expect..].iter().all(|&m| !m),
+                "prefix-active/suffix-free layout at nh={nh}");
+        }
+    }
+
+    /// Wave-A pin (b) — the §5.2 birth-cap honesty law on a REAL RUN: growth headroom
+    /// N_max − N_active is exactly the free-slot pool, and a plain real (CLI/driver)
+    /// run MUST be able to spend it — the pre-wave-A all-true init made every real-run
+    /// mitosis a logged no-op (N_init = N_max; task.md gap #1).
+    ///
+    /// FIXTURE HONESTY (D-mask-init): the engine's REAL cadence is age +1 per structural
+    /// tick (every T_evo = 128 tokens; the tracker burn in engine::structural_tick) with
+    /// A_MIN = 25,600 ⇒ the age conjunct legitimately opens at structural tick ≥ 25,601
+    /// (~3.28M tokens) — far beyond any suite budget. The pin therefore runs the REAL
+    /// crate train loop (fresh Params/Exec/Adam via Exec::new; NOTHING hand-edited:
+    /// no mask_h write, no d_act write anywhere in this test) through t_warm and to
+    /// structural tick #2 (the run's own age/cooldown/d_act tracker state drives every
+    /// conjunct from tick #2 on; the run is exactly what a driver executes, only the
+    /// 128-token learning stretches between structural events are elided — the sole
+    /// disclosed compression, without which the scenario needs ~3.28M tokens/minutes
+    /// of CPU; age itself is NEVER touched by hand). θ_split stays the shipped
+    /// interim 0.05; no hand-forced d_act: every birth condition is the live engine's.
+    #[test]
+    fn real_run_mitosis_no_hand_edited_mask_half_capacity_birth() {
+        use crate::engine::{engine_step, structural_tick, A_MIN, TEVO, TWARM};
+        let nh = 12usize; // N_init = 6 active, 6 free pool slots (the §5.2 headroom)
+        let cfg = TrainCfg {
+            nh,
+            slab: 4,
+            rung: Rung::R0,
+            eval_shift: 7,
+            max_tokens: 64, // the real prefix: ONE structural tick, below t_warm (no event)
+            state_rung_auto: false,
+            ..TrainCfg::default()
+        };
+        let corpus = periodic_fixture(4096, b"abcabx");
+        let held = periodic_fixture(2048, b"abc");
+        let (rep, mut params, mut exec) = train_stream(&cfg, &corpus, &held, true);
+        // The REAL-run prefix: no structural event fired below t_warm, so the Exec's
+        // mask is UNTOUCHED by any structural machinery — the init law's N_init = 6.
+        let n_init = nh / 2;
+        assert_eq!(rep.births, 0, "the prefix real run is below t_warm: no event may fire");
+        assert_eq!(rep.birth_limited_noops, 0);
+        assert_eq!(rep.prunes, 0, "warm+age conjuncts keep §5.3 silent on a fresh model too");
+        assert_eq!(exec.mask_h.iter().filter(|&&m| m).count(), n_init, "the REAL run carries the init law into streaming: N_init = N_max/2");
+
+        // ---- continue the SAME real run past t_warm (the §5.2 warmup conjunct) with
+        // NO tracker edits; the run's own d_act/cooldown/age state + the free pool
+        // decide every subsequent structural event.
+        let mut sm = SplitMix64::new(cfg.seed);
+        let mut adam = AdamMoments::new(param_count(nh));
+        let step_rng = &mut ChaCha8::from_u64_seed(cfg.seed ^ 0x5A5A_5A5A_5A5A_5A5A);
+        let struct_salt = sm.next();
+        let mut online: Vec<f32> = Vec::new();
+
+        // 1) the learning stretch from the prefix's end to t_warm (TWO structural
+        //    ticks pass t < t_warm: the first two no-op lines the driver logs).
+        for t in 64..TWARM as usize {
+            let ce = engine_step(
+                &mut params, &mut exec, &mut adam, cfg.rule, cfg.softcap,
+                cfg.eta_core, cfg.eta_out_factor, corpus[t % corpus.len()],
+                corpus[(t + 1) % corpus.len()], (t as u64) + 1, step_rng,
+            );
+            online.push(ce);
+            if (t + 1) % TEVO as usize == 0 {
+                let noops_before = exec.birth_limited_noops;
+                let (b, p_) = structural_tick(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, (t + 1) as u64, struct_salt, step_rng);
+                if b > 0 || p_ > 0 || exec.birth_limited_noops > noops_before {
+                    exec.interrupts += 1;
+                    exec.r_gate_tick = 0;
+                }
+            }
+        }
+        // 2) structural tick #1 past t_warm (tick #513 overall): every conjunct except
+        //    age must hold on some unit — d_act lives on a RANDOM fixture (h chases
+        //    changing candidates each token; §5.2's "conflict" signature).
+        let mut births = 0u64;
+        for t in TWARM as usize..TWARM as usize + TEVO as usize {
+            let ce = engine_step(
+                &mut params, &mut exec, &mut adam, cfg.rule, cfg.softcap,
+                cfg.eta_core, cfg.eta_out_factor, corpus[t % corpus.len()],
+                corpus[(t + 1) % corpus.len()], (t as u64) + 1, step_rng,
+            );
+            online.push(ce);
+            if (t + 1) % TEVO as usize == 0 {
+                let noops_before = exec.birth_limited_noops;
+                let (b, p_) = structural_tick(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, (t + 1) as u64, struct_salt, step_rng);
+                if b > 0 || p_ > 0 || exec.birth_limited_noops > noops_before {
+                    exec.interrupts += 1;
+                    exec.r_gate_tick = 0;
+                }
+                births += b as u64;
+                assert_eq!(p_, 0, "age conjunct (A_MIN per-TICK burn) keeps §5.3 silent this early");
+                assert_eq!(
+                    exec.birth_limited_noops - noops_before,
+                    0,
+                    "free pool (N_max − N_init = {n_init} slots): the §5.2 gate cannot be birth-limited"
+                );
+                break;
+            }
+        }
+        // 3) then per-event age burns (ONE per structural event — the engine's own cadence):
+        //    at event #25,602 the REAL run's eldest unit crosses A_MIN and §5.2 fires.
+        let mut tick = (TWARM as u64 / TEVO as u64) + 1; // overall tick counter (events, incl. t < t_warm ones)
+        let mut cooldown_age = 0u64;
+        for _ in 0..A_MIN as u64 + 2 {
+            tick += 1;
+            let noops_before = exec.birth_limited_noops;
+            let (b, p_) = structural_tick(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, tick * TEVO, struct_salt, step_rng);
+            if b > 0 || p_ > 0 || exec.birth_limited_noops > noops_before {
+                exec.interrupts += 1;
+                exec.r_gate_tick = 0;
+            }
+            births += b as u64;
+            cooldown_age += 1;
+            assert_eq!(p_, 0, "§5.3 must stay silent while the dissonance conjunct holds");
+            assert!(
+                exec.birth_limited_noops == noops_before,
+                "the half-capacity pool must have headroom for every wave (N_init = {n_init} of 12)"
+            );
+            if b > 0 {
+                break; // THE REAL-RUN BIRTH: nobody set age/cooldown/mask/d_act by hand
+            }
+            if cooldown_age > A_MIN as u64 + 2 {
+                panic!("no birth within the age horizon: the headroom law did not restore §5.2 growth (D-mask-init: real-cadence horizon is A_MIN ticks; see the doc comment)");
+            }
+            assert_eq!(
+                exec.mask_h.iter().filter(|&&m| m).count(),
+                n_init,
+                "before the maturity event the mask holds at N_init (no structural writer)"
+            );
+        }
+        // NON-VACUITY + the birth's §5.2 law shape:
+        assert!(births >= 1, "the real-run mitosis had to fire on a plain stream (N_init = {n_init} active of {nh})");
+        let final_active = exec.mask_h.iter().filter(|&&m| m).count();
+        assert_eq!(final_active, n_init + births as usize, "the birth consumed ONE free slot (headroom = N_max − N_active, exactly)");
+        // rule 5: BOTH cooldowns engaged (parent + child; the burn decrements by 1 here)
+        assert_eq!(exec.cooldown.iter().filter(|&&c| c == (crate::engine::TCOOL - 1) as i32).count(), 2,
+            "parent AND child carry T_cool after the birth (post-burn T_cool − 1)");
+        // child posture: the zero/A-matter posture (rows zeroed at birth rule 2/3 + bridge)
+        if let Some((parent, child)) = (0..nh).find_map(|c| (exec.cooldown[c] == (crate::engine::TCOOL - 1) as i32 && c >= n_init).then_some((0usize, c))) {
+            assert!(exec.age[child * 4] >= 1, "the child's age burns with this event (started 0)");
+            assert!(exec.age[parent * 4] >= 1);
+            let _ = parent;
+        }
+        // and the (unlearned-horizon) online instrument still works on the continued stream
+        assert!(!online.is_empty() && online.iter().all(|c| c.is_finite()), "online CE stays finite through the whole real-run continuation");
+    }
+
     /// BLK-2 — §6.4 P0 law: two independent train runs (fresh Params/Exec/Adam instances,
     /// identically reseeded) through the crate's TRAIN path produce bit-identical
     /// (a) eval-tick CE values, (b) H1, H2 references, (c) machine-summed online-at-tick
