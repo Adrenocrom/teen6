@@ -1,5 +1,13 @@
 # teen6
 
+> **The name, briefly:** TEEN stands for **T**opological **E**nergy-**E**quilibrium
+> **N**etwork, the acronym from the original spec v1.0 (`spec_v_1_0.md`) — a
+> self-organizing graph with no spatial coordinates, trained by energy relaxation
+> (equilibrium propagation) instead of backprop. The **UTF8** suffix arrived in
+> spec v2.0 to mark the byte-level stance (256 raw bytes, no tokenizer), and the
+> **6** is simply the spec's major version. (Spec v6 itself is a family break —
+> a minGRU/RWKV-7 recurrent spine — but keeps the TEEN-UTF8 umbrella name.)
+
 `teen6` is a Rust implementation of the **TEEN-UTF8 spec v6.0** — a per-token recurrent, byte-level language model that learns **online** (single-pass, over a live stream) with **quantization-while-learning as a first-class law**. Vocabulary is 256 raw bytes; there is no tokenizer, by spec decree. Two inference/learning backends exist: a CPU reference implementation that is the ground truth of every numeric law, and a WGSL/wgpu GPU backend that reproduces the CPU engine bit-exactly where the math is exact (pinned on real hardware, an AMD Radeon RX 9070 XT / RADV / Vulkan).
 
 **Contents**
