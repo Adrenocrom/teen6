@@ -47,6 +47,12 @@ common flags:
   --writeback sr|rn --seed U64 --softcap on|off --force-rung R0|R1|R2
   --variant va|vb    (§3.4 spine: va = V-A minGRU default; vb = RWKV-7 delta-rule V-B;
                       implemented for `train` on the CPU backend only)
+  --track-eprop | --track-force | --track-decoll   (Annex C learning tracks, CPU-path
+                      only; eprop ⊕ decoll mutually exclusive; force composes;
+                      state is per-session, never persisted)
+  --force-dt N       (Annex C.2 RLS update interval in tokens; default 1)
+  --track-decoll-adamax  (Annex C.3: the readout Adam group swaps to AdaMax with the
+                      published DECOLLE constants lr 1e-9 / β1 0 / β2 0.95)
   --state-rung auto|fp32|fp16|int8   (§4.4 R_gate mode; default auto)
   --gpu-batch N                      (GPU route: 0 legacy per-token, 1 deferred, N>=2 batched; default 16; CPU route ignores)
   --backend cpu|gpu   (train only; Phase C1: the per-token engine step on device)
@@ -136,10 +142,52 @@ fn build_cfg(argv: &Argv) -> Result<TrainCfg, i32> {
             _ => return Err(1),
         }
     }
+    // ---- Annex C learning-track flags (opt-in; defaults OFF; TrackCtx law in annexc.rs):
+    // eprop ⊕ decoll mutually exclusive; force composes with either; force-dt ≥ 1.
+    cfg.track_eprop = argv.present("--track-eprop");
+    cfg.track_force = argv.present("--track-force");
+    cfg.track_decoll = argv.present("--track-decoll");
+    if let Some(v) = argv.value("--force-dt") {
+        let dt = v.parse::<u32>().map_err(|_| 1)?;
+        if dt == 0 {
+            eprintln!("--force-dt must be ≥ 1 (the update interval in tokens)");
+            return Err(1);
+        }
+        cfg.force_dt = dt;
+    }
+    cfg.track_decoll_adamax = argv.present("--track-decoll-adamax");
+    // AdaMax applies to the DECOLLE readout (C.3); with the flag present but no decoll
+    // (and no force — the readout replace), the flag has no readout group to govern: refuse.
+    if cfg.track_decoll_adamax && !cfg.track_decoll && !cfg.track_force {
+        eprintln!("--track-decoll-adamax governs the DECOLL/FORCE readout optimizer: arm --track-decoll or --track-force first");
+        return Err(1);
+    }
     if cfg.slab == 0 || argv.value("--struct-theta").is_none() && cfg.theta_split <= 0.0 {
         return Err(1);
     }
     Ok(cfg)
+}
+
+/// Annex C track-flag read (D-A14 interplay law): eprop ⊕ decoll mutually exclusive;
+/// any track ON with --backend gpu is refused (CPU-path-only scope; the --variant vb
+/// refusal precedent); force composes with either core track. Returns Ok(()) or Err(1).
+fn track_refusals(argv: &Argv) -> Result<(), i32> {
+    let eprop = argv.present("--track-eprop");
+    let force = argv.present("--track-force");
+    let decoll = argv.present("--track-decoll");
+    if eprop && decoll {
+        eprintln!("--track-eprop and --track-decoll are mutually exclusive (Annex C interplay law: both replace the core credit assignment); compose --track-force with either");
+        return Err(1);
+    }
+    if (eprop || force || decoll) && argv.value("--backend").as_deref() == Some("gpu") {
+        eprintln!("--track-: Annex C learning tracks are CPU-path only (GPU_PORT_CONTRACT non-goal); --backend gpu with a track flag is refused");
+        return Err(1);
+    }
+    if force && argv.value("--force-dt").is_none() {
+        // default Δt = 1 (no refusal here; the knob is only validated when provided)
+    }
+    let _ = force;
+    Ok(())
 }
 
 fn read_source(argv: &Argv) -> Result<Vec<u8>, i32> {
@@ -148,6 +196,11 @@ fn read_source(argv: &Argv) -> Result<Vec<u8>, i32> {
 }
 
 fn cmd_train(argv: &Argv) -> i32 {
+    // Annex C interplay law (D-A14): track + gpu refused BEFORE any config work (exit 1,
+    // greppable; the --variant vb precedent).
+    if let Err(e) = track_refusals(argv) {
+        return e;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => {
@@ -403,6 +456,13 @@ fn cmd_gates(argv: &Argv) -> i32 {
         eprintln!("--variant vb: not supported by gates/damage (V-B scope: train/gen/eval)");
         return 1;
     }
+    // Annex C scope (D-A14): track flags are a TRAIN-session concept — gates/damage run
+    // full-engine A/Bs (P2/P4) or eval-protocol probes (P0) on the DEFAULT engine; a
+    // track flag has no read here.
+    if ["--track-eprop", "--track-force", "--track-decoll"].iter().any(|f| argv.present(f)) {
+        eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
+        return 1;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => return e,
@@ -506,6 +566,11 @@ fn cmd_damage(argv: &Argv) -> i32 {
     // §3.4 V-B scope: train/gen/eval only (documented; same refusal law as cmd_gates).
     if argv.value("--variant").as_deref() == Some("vb") {
         eprintln!("--variant vb: not supported by gates/damage (V-B scope: train/gen/eval)");
+        return 1;
+    }
+    // Annex C scope (D-A14): the gates/damage track refusal (train-session scope).
+    if ["--track-eprop", "--track-force", "--track-decoll"].iter().any(|f| argv.present(f)) {
+        eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
         return 1;
     }
     let cfg = match build_cfg(argv) {

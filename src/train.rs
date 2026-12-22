@@ -5,7 +5,7 @@
 //! tick (BLK-9); maintains the §6.4 P2 stuck instrumentation (changed-code ratio over the
 //! writeback sweep) and the ‖W_out‖₁ P1 instrument (M-2).
 
-use crate::engine::{engine_step, structural_tick, TEVO};
+use crate::engine::{structural_tick, TEVO};
 use crate::eval::{EvalTick, sustained_escape, sustained_escape_tick};
 use crate::matter::WritebackRule;
 use crate::matter::Rung;
@@ -48,6 +48,15 @@ pub struct TrainCfg {
     /// variant (`crate::vb::train_stream_vb`) instead of the V-A `train_stream`. Default
     /// false (V-A spine); set by the CLI `--variant vb` knob (CPU path only).
     pub variant_vb: bool,
+    /// Annex C learning-track config (spec Annex C, lines 1521–1627; src/annexc.rs):
+    /// the opt-in per-session track knobs. Defaults = ALL OFF — with this field at the
+    /// default, train_stream is byte-for-byte the pre-Annex-C behaviour (bit-identity
+    /// law; pinned by tests/annexc_tracks.rs's golden pin).
+    pub track_eprop: bool,          // --track-eprop (C.1 core credit assignment)
+    pub track_force: bool,          // --track-force (C.2 readout optimizer replace)
+    pub track_decoll: bool,         // --track-decoll (C.3 local fixed random readout)
+    pub force_dt: u32,              // --force-dt N (C.2 update interval; default 1)
+    pub track_decoll_adamax: bool,  // --track-decoll-adamax (C.3 readout AdaMax, D-A13)
 }
 
 impl Default for TrainCfg {
@@ -71,6 +80,11 @@ impl Default for TrainCfg {
             state_rung_override: None,   // CLI --state-rung auto default
             gpu_batch: 16,               // G-T13: the GPU train route's batch mode (CPU route ignores it)
             variant_vb: false,           // §3.4 V-B: the V-A spine is the default variant
+            track_eprop: false,          // Annex C: tracks default OFF (bit-identity law)
+            track_force: false,          // Annex C.2: readout replaces are opt-in
+            track_decoll: false,         // Annex C.3: local readout is opt-in
+            force_dt: 1,                 // Annex C.2: Δt = 1 token default
+            track_decoll_adamax: false,  // Annex C.3: optimizer substitution is opt-in
         }
     }
 }
@@ -168,6 +182,65 @@ pub fn train_stream(
     let step_rng = &mut ChaCha8::from_u64_seed(cfg.seed ^ 0x5A5A_5A5A_5A5A_5A5A);
     let struct_salt = sm.next();
 
+    // ---- Annex C track construction (spec Annex C lines 1521–1627; D-A15 session
+    // scoping): the per-session TrackCtx exists ONLY when a track flag is on. With all
+    // flags off, `track` stays None and every engine call is the untouched §3.5 path
+    // (bit-identity law; the golden pin guards this).
+    let mut track: Option<crate::annexc::TrackCtx> = if cfg.track_eprop && cfg.track_decoll {
+        // unreachable through the CLI (mutual exclusion is a CLI law, exit 1); a direct
+        // caller violating the interplay law aborts the session loudly (D-A14).
+        panic!("train_stream: --track-eprop and --track-decoll are mutually exclusive (Annex C interplay law)");
+    } else if cfg.track_eprop {
+        Some(crate::annexc::TrackCtx::eprop_new(cfg.nh, cfg.seed))
+    } else if cfg.track_decoll {
+        Some(crate::annexc::TrackCtx::decoll_new(cfg.nh, cfg.seed))
+    } else {
+        None
+    };
+    if let Some(t) = track.as_mut() {
+        if cfg.track_force {
+            // C.2 compose: RLS rows mirror the dequantized W_out at track start (D-A7).
+            let w_out_deq = params.w_out.dequant_all();
+            *t = crate::annexc::TrackCtx::with_force(
+                std::mem::replace(t, crate::annexc::TrackCtx::none()),
+                &w_out_deq,
+                cfg.nh,
+                cfg.force_dt,
+            );
+            if !quiet {
+                // THE SPEC-CITED HONESTY NOTE (Annex C.2, mandatory; D-A14): FORCE on a
+                // softmax-categorical LM is an untested design; softmax + CE remain the
+                // loss surface / metric everywhere.
+                eprintln!(
+                    "track-force honesty note: FORCE-trained W_out rows on the softmax-categorical LM are an untested design; softmax + CE remain the loss/metric (spec Annex C.2)"
+                );
+            }
+        }
+        if cfg.track_decoll_adamax {
+            *t = crate::annexc::TrackCtx::with_adamax(std::mem::replace(
+                t,
+                crate::annexc::TrackCtx::none(),
+            ));
+        }
+    } else if cfg.track_force {
+        // FORCE-only (no core track): compose onto an empty ctx (the readout replace is
+        // the sole active arm).
+        let w_out_deq = params.w_out.dequant_all();
+        track = Some(crate::annexc::TrackCtx::with_force(
+            crate::annexc::TrackCtx::none(),
+            &w_out_deq,
+            cfg.nh,
+            cfg.force_dt,
+        ));
+        if !quiet {
+            eprintln!(
+                "track-force honesty note: FORCE-trained W_out rows on the softmax-categorical LM are an untested design; softmax + CE remain the loss/metric (spec Annex C.2)"
+            );
+        }
+    }
+    let track_ref: Option<&mut crate::annexc::TrackCtx> = track.as_mut();
+    let _ = track_ref;
+
     let train_len = corpus.len().saturating_sub(1);
     let mut online_sum = 0.0f64;
     let mut online_n: u64 = 0;
@@ -199,7 +272,21 @@ pub fn train_stream(
     for t in 0..target {
         let x_t = corpus[t];
         let x_t1 = corpus[t + 1];
-        let ce = engine_step(&mut params, &mut exec, &mut adam, cfg.rule, cfg.softcap, cfg.eta_core, cfg.eta_out_factor, x_t, x_t1, (t + 1) as u64, step_rng);
+        // Annex C (per-session tracks): with a track armed the per-token step is
+        // engine_step_impl(Some(track)) — same §3.5 cadence and instruments, only the
+        // gradient computation changes (spec §3.5 step 4 scoping). The flag-off path
+        // stays the exact engine_step wrapper (None), byte-for-byte old behaviour.
+        let ce = match track.as_mut() {
+            Some(tc) => crate::engine::engine_step_impl(
+                &mut params, &mut exec, &mut adam, cfg.rule, cfg.softcap,
+                cfg.eta_core, cfg.eta_out_factor, x_t, x_t1, (t + 1) as u64, step_rng,
+                Some(tc),
+            ),
+            None => crate::engine::engine_step(
+                &mut params, &mut exec, &mut adam, cfg.rule, cfg.softcap,
+                cfg.eta_core, cfg.eta_out_factor, x_t, x_t1, (t + 1) as u64, step_rng,
+            ),
+        };
         online_sum += ce as f64;
         online_n += 1;
         if online_last.len() == 1024 {

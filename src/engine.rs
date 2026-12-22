@@ -18,6 +18,8 @@
 use crate::matter::{WTensor, VOCAB, WritebackRule};
 use crate::model::{AdamMoments, Params, Exec};
 use crate::u::{sigmoid, ChaCha8};
+// Annex C tracks (per-session state): Eprop/Decoll/force arms + trace state.
+use crate::annexc::{TrackCtx, TRACE_DECAY};
 
 pub const GAMMA_CAND: f32 = 2.0 / 3.0; // §3.1 γ
 pub const SOFTCAP: f32 = 30.0; // §3.2 C=30
@@ -60,6 +62,25 @@ pub fn adam_step(w: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32], lr: 
     }
 }
 
+/// AdaMax step on an fp32 span (the Adam variant, Kingma & Ba §7; Annex C.3 published
+/// DECOLLE constants ride THIS form via --track-decoll-adamax, D-A13):
+///   m ← β1·m + (1 − β1)·g;  v ← max(β2·v, |g|);
+///   w ← w − lr · (m/(1 − β1^t)) / v.
+/// Zero-grad guard: a zero gradient with v still 0 produces no motion (the published
+/// update's value; defensive only — m is 0 there as well). Same accumulation order as
+/// the engine's adam_step (the determinism law: no reassociation).
+pub fn adamax_step(w: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, b1: f32, b2: f32, t: u64) {
+    let bc1 = 1.0 - b1.powi(t as i32);
+    for i in 0..w.len() {
+        m[i] = b1 * m[i] + (1.0 - b1) * grad[i];
+        v[i] = (b2 * v[i]).max(grad[i].abs());
+        if v[i] == 0.0 {
+            continue; // 0/0 guard (no motion when nothing has ever been seen)
+        }
+        w[i] -= lr * (m[i] / bc1) / v[i];
+    }
+}
+
 /// Span offsets of the core Adam group [W_hv, W_hh, W_inα, W_hhα, b] — the §2.1 single core
 /// bias; spans are relative to the core group base (= OUT_LEN, i.e. after W_out + b_out).
 pub fn core_offsets(n: usize) -> [usize; 5] {
@@ -72,6 +93,9 @@ pub const CORE_LEN: fn(usize) -> usize = |n| 2 * n * VOCAB + 2 * n * n + n;
 pub const OUT_LEN: fn(usize) -> usize = |n| n * VOCAB + VOCAB; // W_out then b_out (row-major 256×n)
 
 #[allow(clippy::too_many_lines)]
+/// The §3.5 step with NO track: the exact pre-Annex-C behaviour (flag-off bit-identity
+/// law). Track mode = None ⇒ identical arithmetic, byte-for-byte (pinned by the golden
+/// pin against the pre-refactor binary in tests/annexc_tracks.rs).
 pub fn engine_step(
     params: &mut Params,
     exec: &mut Exec,
@@ -85,6 +109,25 @@ pub fn engine_step(
     step_index: u64,
     rng: &mut ChaCha8,
 ) -> f32 {
+    engine_step_impl(params, exec, adam, rule, softcap, eta_core, eta_out_factor, x_t, x_t1, step_index, rng, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn engine_step_impl(
+    params: &mut Params,
+    exec: &mut Exec,
+    adam: &mut AdamMoments,
+    rule: WritebackRule,
+    softcap: bool,
+    eta_core: f32,
+    eta_out_factor: f32,
+    x_t: u8,
+    x_t1: u8,
+    step_index: u64,
+    rng: &mut ChaCha8,
+    track: Option<&mut TrackCtx>,
+) -> f32 {
+    let mut track = track;
     let n = params.nh;
     // ---- Step 1: onehot (i32 → fp32 onehot)
     let mut oh = vec![0.0f32; VOCAB];
@@ -178,9 +221,87 @@ pub fn engine_step(
     }
     let mut gc = vec![0.0f32; n];
     let mut gg = vec![0.0f32; n];
-    for r in 0..n {
-        gc[r] = delta[r] * gate[r] * (1.0 - cand[r] * cand[r]); // ∂h/∂h̃ path
-        gg[r] = delta[r] * (cand[r] - h_prev[r]); // ∂h/∂g path
+    // ---- Annex C seam (spec Annex C lines 1521–1627; src/annexc.rs registry D-A3..A6):
+    // the core credit assignment is REPLACED per track mode; the default arm below is
+    // byte-identical to the pre-Annex-C code (flag-off bit-identity law).
+    // C.1 eprop: update the ψ-weighted eligibility traces, then L_t = B·δ with δ the
+    // EXACT vector above (the readout path and the broadcast share the same δ); gc/gg
+    // carry the broadcast signal (the per-synapse trace multiply happens at the gc_all
+    // fill below — the three-factor Δw = −η_core·L·ε̄ form).
+    // C.3 decoll: per-presyn traces (two spaces), the frozen-random local readout
+    // Y = G·h_t and local error e^G = Gᵀ(Y − y); gc/gg carry e^G (the readout path on
+    // the TRUE CE stays byte-identical — C.3 law change 2).
+    let mode = track.as_ref().map_or(crate::annexc::TrackMode::None, |t| t.mode);
+    match mode {
+        crate::annexc::TrackMode::None => {
+            for r in 0..n {
+                gc[r] = delta[r] * gate[r] * (1.0 - cand[r] * cand[r]); // ∂h/∂h̃ path
+                gg[r] = delta[r] * (cand[r] - h_prev[r]); // ∂h/∂g path
+            }
+        }
+        crate::annexc::TrackMode::Eprop => {
+            let t = track.as_mut().expect("eprop TrackCtx");
+            for c in 0..n {
+                let psi_c = 1.0 - cand[c] * cand[c]; // candidate-path ψ (spec C.1 trace form)
+                let psi_g = gate[c] * (1.0 - gate[c]) * (cand[c] - h_prev[c]); // gate-path ψ^g
+                let tr = &mut t.eprop_tr_hv[c * VOCAB..(c + 1) * VOCAB];
+                for (tv, s) in tr.iter_mut().zip(oh.iter()) {
+                    *tv = TRACE_DECAY * *tv + s * psi_c;
+                }
+                let tr = &mut t.eprop_tr_hh[c * n..(c + 1) * n];
+                for (tv, s) in tr.iter_mut().zip(h_prev.iter()) {
+                    *tv = TRACE_DECAY * *tv + s * psi_c;
+                }
+                let tr = &mut t.eprop_tr_ina[c * VOCAB..(c + 1) * VOCAB];
+                for (tv, s) in tr.iter_mut().zip(oh.iter()) {
+                    *tv = TRACE_DECAY * *tv + s * psi_g;
+                }
+                let tr = &mut t.eprop_tr_hha[c * n..(c + 1) * n];
+                for (tv, s) in tr.iter_mut().zip(h_prev.iter()) {
+                    *tv = TRACE_DECAY * *tv + s * psi_g;
+                }
+                t.eprop_tr_b_cand[c] = TRACE_DECAY * t.eprop_tr_b_cand[c] + psi_c;
+                t.eprop_tr_b_gate[c] = TRACE_DECAY * t.eprop_tr_b_gate[c] + psi_g;
+            }
+            // L = B·δ (D-A2: the O(1)-per-row sparse-binary broadcast)
+            for c in 0..n {
+                let lc = crate::annexc::b_row_apply(t, c, &delta);
+                gc[c] = lc;
+                gg[c] = lc;
+            }
+        }
+        crate::annexc::TrackMode::Decoll => {
+            let t = track.as_mut().expect("decoll TrackCtx");
+            for (p, s) in t.decoll_p_oh.iter_mut().zip(oh.iter()) {
+                *p = TRACE_DECAY * *p + *s;
+            }
+            for (p, s) in t.decoll_p_h.iter_mut().zip(h_prev.iter()) {
+                *p = TRACE_DECAY * *p + *s;
+            }
+            // Y = G·h_t (row-major frozen G over the fp32 state; j-ascending)
+            let mut yl = vec![0.0f32; VOCAB];
+            for k in 0..VOCAB {
+                let row = &t.g[k * n..(k + 1) * n];
+                let mut s = 0.0f32;
+                for j in 0..n {
+                    s += row[j] * h_new[j];
+                }
+                yl[k] = s;
+            }
+            // e^G = Gᵀ(Y − y): k-ascending accumulation into the hidden error
+            let mut eerr = vec![0.0f32; n];
+            for k in 0..VOCAB {
+                let d = yl[k] - if k as u8 == x_t1 { 1.0f32 } else { 0.0 };
+                let row = &t.g[k * n..(k + 1) * n];
+                for j in 0..n {
+                    eerr[j] += row[j] * d;
+                }
+            }
+            for r in 0..n {
+                gc[r] = eerr[r];
+                gg[r] = eerr[r];
+            }
+        }
     }
 
     // readout group (η_out) — gradients THROUGH the capped logits (BLK-M): the residual of
@@ -200,10 +321,37 @@ pub fn engine_step(
     let mut b_out_f = b_out.clone();
     {
         let (m, v) = (&mut adam.m[..n_out], &mut adam.v[..n_out]);
+        // ---- Annex C seams (C.2/C.3): the FORCE arm replaces the W_out ROW optimizer
+        // (the w_k RLS mirror is updated at the writeback seam below; the m/v spans are
+        // bypassed, D-A7). AdaMax (--track-decoll-adamax, D-A13) swaps the group's
+        // step; without a track (mode None, force OFF) this is the exact §3.3 path.
+        let force_bypasses_w = track.as_ref().map_or(false, |t| t.force_on);
+        let use_adamax = track.as_ref().map_or(false, |t| t.decoll_adamax);
         let (m1, v1) = (&mut m[..VOCAB * n], &mut v[..VOCAB * n]);
-        adam_step(&mut w_out_f, &go[..VOCAB * n], m1, v1, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+        if force_bypasses_w {
+            // the readout go vector is still built (b_out needs it) but the rows the
+            // FORCE arm replaces MUST NOT move under it: the spans are skipped entirely
+            // (the m/v entries receive no increments either — the bypass is total, D-A7).
+        } else if use_adamax {
+            // published DECOLLE AdaMax constants on the W rows (D-A13)
+            adamax_step(
+                &mut w_out_f, &go[..VOCAB * n], m1, v1,
+                crate::annexc::ADAMAX_LR, crate::annexc::ADAMAX_B1, crate::annexc::ADAMAX_B2, step_index,
+            );
+        } else {
+            adam_step(&mut w_out_f, &go[..VOCAB * n], m1, v1, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+        }
         let (m2, v2) = (&mut m[VOCAB * n..], &mut v[VOCAB * n..]);
-        adam_step(&mut b_out_f, &go[VOCAB * n..], m2, v2, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+        // b_out: the spec-literal C.2 reading keeps the bias pathway on the §3.3 readout
+        // Adam arm (100× LR) on every track (D-A7); AdaMax swaps it WITH the group (D-A13).
+        if use_adamax {
+            adamax_step(
+                &mut b_out_f, &go[VOCAB * n..], m2, v2,
+                crate::annexc::ADAMAX_LR, crate::annexc::ADAMAX_B1, crate::annexc::ADAMAX_B2, step_index,
+            );
+        } else {
+            adam_step(&mut b_out_f, &go[VOCAB * n..], m2, v2, eta_core * eta_out_factor, ADAM_B1, ADAM_B2, step_index);
+        }
     }
 
     // core group (η_core): W_hv, W_hh, W_inα, W_hhα, b (the single §2.1 core bias, used by
@@ -211,30 +359,80 @@ pub fn engine_step(
     let n_core = CORE_LEN(n);
     let [o0, o1, o2, o3, o4] = core_offsets(n);
     let mut gc_all = vec![0.0f32; n_core];
-    for r in 0..n {
-        if gc[r] != 0.0 {
-            for j in 0..VOCAB {
-                gc_all[r * VOCAB + j] = gc[r] * oh[j];
+    match mode {
+        crate::annexc::TrackMode::None => {
+            // ---- the exact §3.3 pre-Annex-C core fill (flag-off bit-identity law).
+            for r in 0..n {
+                if gc[r] != 0.0 {
+                    for j in 0..VOCAB {
+                        gc_all[r * VOCAB + j] = gc[r] * oh[j];
+                    }
+                }
+                if gc[r] != 0.0 {
+                    for j in 0..n {
+                        gc_all[o1 + r * n + j] = gc[r] * h_prev[j];
+                    }
+                }
+                if gg[r] != 0.0 {
+                    for j in 0..VOCAB {
+                        gc_all[o2 + r * VOCAB + j] = gg[r] * oh[j];
+                    }
+                }
+                if gg[r] != 0.0 {
+                    for j in 0..n {
+                        gc_all[o3 + r * n + j] = gg[r] * h_prev[j];
+                    }
+                }
+            }
+            for r in 0..n {
+                gc_all[o4 + r] = gc[r] + gg[r];
             }
         }
-        if gc[r] != 0.0 {
-            for j in 0..n {
-                gc_all[o1 + r * n + j] = gc[r] * h_prev[j];
+        crate::annexc::TrackMode::Eprop => {
+            // C.1: the three-factor form. FED gradient = +L_c·ε̄ (D-A5: Adam's own descent
+            // applies the minus ⇒ Δw/η_core = −(L ⊗ ε̄) exactly — the pin asserts this).
+            let t = track.as_ref().expect("eprop TrackCtx");
+            for r in 0..n {
+                let lc = gc[r]; // == gg[r] (the broadcast signal L_c)
+                for j in 0..VOCAB {
+                    gc_all[r * VOCAB + j] = lc * t.eprop_tr_hv[r * VOCAB + j];
+                }
+                for j in 0..n {
+                    gc_all[o1 + r * n + j] = lc * t.eprop_tr_hh[r * n + j];
+                }
+                for j in 0..VOCAB {
+                    gc_all[o2 + r * VOCAB + j] = lc * t.eprop_tr_ina[r * VOCAB + j];
+                }
+                for j in 0..n {
+                    gc_all[o3 + r * n + j] = lc * t.eprop_tr_hha[r * n + j];
+                }
+                // the shared core bias: the two per-path traces summed (D-A4)
+                gc_all[o4 + r] = lc * (t.eprop_tr_b_cand[r] + t.eprop_tr_b_gate[r]);
             }
         }
-        if gg[r] != 0.0 {
-            for j in 0..VOCAB {
-                gc_all[o2 + r * VOCAB + j] = gg[r] * oh[j];
+        crate::annexc::TrackMode::Decoll => {
+            // C.3: PER-PRESYN traces (NOT per synapse, the O(N) DECOLLE point).
+            // fed_grad[c][j] = −e^G_c·P_j (D-A12). The core spans split by src space:
+            // input rows src = oh (256-dim), recurrent rows src = h_{t−1} (n-dim).
+            let t = track.as_ref().expect("decoll TrackCtx");
+            for r in 0..n {
+                let neg_eg = -gc[r]; // gc == e^G_c here
+                for j in 0..VOCAB {
+                    gc_all[r * VOCAB + j] = neg_eg * t.decoll_p_oh[j];
+                }
+                for j in 0..n {
+                    gc_all[o1 + r * n + j] = neg_eg * t.decoll_p_h[j];
+                }
+                for j in 0..VOCAB {
+                    gc_all[o2 + r * VOCAB + j] = neg_eg * t.decoll_p_oh[j];
+                }
+                for j in 0..n {
+                    gc_all[o3 + r * n + j] = neg_eg * t.decoll_p_h[j];
+                }
+                // the shared core bias folds both paths (D-A12: 2·e^G via always-on src)
+                gc_all[o4 + r] = 2.0 * neg_eg;
             }
         }
-        if gg[r] != 0.0 {
-            for j in 0..n {
-                gc_all[o3 + r * n + j] = gg[r] * h_prev[j];
-            }
-        }
-    }
-    for r in 0..n {
-        gc_all[o4 + r] = gc[r] + gg[r];
     }
     let mut w_hv_f = w_hv.clone();
     let mut w_hh_f = w_hh.clone();
@@ -244,11 +442,43 @@ pub fn engine_step(
     {
         let cm = &mut adam.m[n_out..n_out + n_core];
         let cv = &mut adam.v[n_out..n_out + n_core];
+        // ---- D-A13: the AdaMax substitution governs ONLY the readout group (the C.3
+        // published constants are an output-layer law); the core group stays on the
+        // exact §3.3 Adam at η_core on EVERY track (spec "v6 keeps the §3.3 Adam
+        // groups" — plural, the core arms unchanged on all three tracks).
         adam_step(&mut w_hv_f, &gc_all[o0..o1], &mut cm[o0..o1], &mut cv[o0..o1], eta_core, ADAM_B1, ADAM_B2, step_index);
         adam_step(&mut w_hh_f, &gc_all[o1..o2], &mut cm[o1..o2], &mut cv[o1..o2], eta_core, ADAM_B1, ADAM_B2, step_index);
         adam_step(&mut w_ina_f, &gc_all[o2..o3], &mut cm[o2..o3], &mut cv[o2..o3], eta_core, ADAM_B1, ADAM_B2, step_index);
         adam_step(&mut w_hha_f, &gc_all[o3..o4], &mut cm[o3..o4], &mut cv[o3..o4], eta_core, ADAM_B1, ADAM_B2, step_index);
         adam_step(&mut b_f, &gc_all[o4..], &mut cm[o4..], &mut cv[o4..], eta_core, ADAM_B1, ADAM_B2, step_index);
+    }
+
+    // ---- Annex C.2 FORCE seam (D-A7/D-A8/D-A10): the RLS w rows (the fp32 mirror of
+    // the W_out reader) update BEFORE the W_out writeback; the written rows are then the
+    // FORCE-updated fp32 values (not the Adam-updated w_out_f). b_out's Adam-updated
+    // rows are untouched by FORCE (D-A7: the bias pathway stays on the §3.3 arm).
+    if let Some(t) = track.as_mut() {
+        if t.force_on {
+            let alpha = n as f32; // D-A9
+            for k in 0..VOCAB {
+                let dt = t.force_dt.max(1) as u64;
+                if step_index % dt != 0 {
+                    continue; // D-A10: the coarser update interval (--force-dt)
+                }
+                let wrow = &mut t.force_w[k * n..(k + 1) * n];
+                let prow = &mut t.force_p[k * n..(k + 1) * n];
+                let f_k = if k as u8 == x_t1 { 1.0f32 } else { 0.0 }; // y_{t+1}[k] (D-A8)
+                let _e = crate::annexc::force_class_step(wrow, prow, &h_new, f_k, alpha);
+            }
+            for r in 0..n {
+                for k in 0..VOCAB {
+                    w_out_f[k * n + r] = t.force_w[k * n + r]; // the RLS rows write (§4.3)
+                }
+            }
+            // (the W-row Adam arm is bypassed BY CONSTRUCTION above: force_bypasses_w
+            // skips the readout adam_step; the rows the RLS wrote dominate at the
+            // writeback seam — no residual grad can leak into the replaced span.)
+        }
     }
 
     // ---- Step 5: SR writeback (§4.3; one draw per written scalar, j-ascending per row).
