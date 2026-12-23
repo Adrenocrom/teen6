@@ -111,6 +111,22 @@ fn pin_cfg(batch: usize, eval_shift: u32, max_tokens: u64) -> TrainCfg {
         track_decoll: false,
         force_dt: 1,
         track_decoll_adamax: false,
+        calibrated_theta: None, // §5.5 (wave D): interim default (full-literal cfg; byte-law: no echo)
+        force_rung: false, // §A.1 (wave E): additive default (full-literal cfg; default start rung)
+        // §7 (wave G1): the knob-table completion's defaults (full-literal cfg; the
+        // growth fields are the historical §5 constants — bit-for-bit default law)
+        config_preset: None,
+        matter_run_named: false,
+        young_matter: false,
+        warmup: 65_536,
+        cooldown_tokens: 51_200,
+        age_min: 25_600,
+        k_split: 8,
+        k_prune: 8,
+        save_every: 0,
+        reset_rates: false,
+        reset_trackers: false,
+        freq_lr: false,
     }
 }
 

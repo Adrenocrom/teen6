@@ -178,23 +178,39 @@ without compiling.
 ## 8. Close-out (Phase C2, 2026-12-20)
 - §5 final: G-T1..T6, G-T8..T12 **PINNED** (95/95 tests green at C2 close; 100/100 after the GPU-review
   repair wave of the same day — +5 repair pins, no pre-existing assert modified; status table + pins in
-  BUILD_NOTES "GPU port close-out" + "Repair wave"); **G-T7 NOT BUILT** (no 32-step cross-backend CE-trace
-  test; drift argued from G-T2 + G-T8) — the one deliberate §5 gap, recorded in BUILD_NOTES's Unverified list.
+  BUILD_NOTES "GPU port close-out" + "Repair wave"); **G-T7 was, at C2, the one deliberate §5 gap — argued
+  from G-T2 + G-T8 instead of a dedicated test; wave F corrects the record (2026-12-22): G-T7 is BUILT +
+  SHIPPED.** The multi-step cross-backend CE-trace now exists as `tests/gpu_drift_trace.rs` (R-T1) with
+  both arms hardware-executed on the RADV adapter and green:
+  `gt7_drift_trace_n512_r0_fp32state_64_steps` (n=512/slab=64, R0/Fp32, 64 steps — the contract's full
+  G-T7 bound: online CE series max abs ≤ 1e-3, checkpoint CE rel ≤ 1e-3, plateau/no-runaway law, RNG
+  draw-lockstep asserted at EVERY step) and `gt7_drift_trace_r1_int8weights_int8state_n512_32_steps`
+  (n=512, R1 int8 weights + int8 state, 32 steps — draw-lockstep every step, step-1 one-step parity at
+  the G-T2 bound, the drift asserted a bounded-chaos walk). BUILD_NOTES "Status" + the R-T1 notes carry
+  the recorded bands; BUILD_NOTES's Unverified list no longer holds G-T7.
 - **F5 QUALIFIER (GPU review repair wave, 2026-12-20)**: every G-T2..T12 row marked PINNED is an
   **ON-DEVICE pin that skips gracefully without an adapter** (contract §0/§5 skip law). The
   `TEEN6_REQUIRE_GPU=1` knob turns those skips into hard failures for CI discipline (honoured in
   `tests/gpu_closeout.rs gpu_guard`, `tests/gpu_engine_parity.rs gpu_or_skip`,
   `src/gpu/engine.rs gpu_or_skip`, and `tests/gpu_codegen.rs codec_gpu`) — **no CI runner is wired in
   this tree** (the environment-dependent status is the contract's skip-graceful law, not a CI gate).
-- Repair-wave rows annotated per finding: G-T9's exit-2 arm executes only adapterless (F7); G-T12's
+- Repair-wave rows annotated per finding: G-T9's exit-2 arm executes only adapterless (F7; the wave-E
+  parser-honesty audit added the sibling CLI-path pin `gt9_exit2_no_adapter_message_and_discipline`
+  in tests/gpu_closeout.rs, which is exercised on every run that has no GPU — CPU-only runs execute
+  it); G-T12's
   arm (a) event-bit-equality is a no-op fixture (the moments-carry law is covered indirectly by the
   post-event CE/ulp parity; a real firing event remains Unverified) (F6); G-T2's CE exactness wording
   is "within 1e-5 rel (observed bit-identical this adapter)" (F9); the perf numbers are dev-profile
   (F10). See BUILD_NOTES "Repair wave (GPU review round)" for the per-finding → fix → pin table.
-- Accepted deviations (2): (1) eval-pause moments law — an in-memory GPU eval pause/restore CARRIES
-  the Adam moments; §A.2 m=v=0 is a SAVEFILE-load law only (G-T10b + G-T12 seams pin both forms);
-  (2) the R_gate ladder CLIMB through the live GPU scheduler stays end-to-end unverified at spec
-  scale (fp32→FP16 promotion never witnessed on-device; promoted-posture steps + repack are pinned).
+- Accepted deviations (1 active at this revision): (1) eval-pause moments law — an in-memory GPU eval pause/restore CARRIES
+  the Adam moments; §A.2 m=v=0 is a SAVEFILE-load law only (G-T10b + G-T12 seams pin both forms). The former deviation (2)
+  — "the R_gate ladder CLIMB through the live GPU scheduler stays end-to-end unverified at spec scale (fp32→FP16 promotion
+  never witnessed on-device; promoted-posture steps + repack are pinned)" — is RESOLVED by the R-T3 round:
+  `tests/gpu_ladder_climb.rs` executed the full ladder climb fp32→FP16+SR through the live scheduler at n=512 on the
+  hardware, green, plus THE MANDATORY-REVERT law through the live driver (the scheduler's other mandatory arm, r_gate.rs
+  RevertEState ē_state-spike: pre/post-revert matter codes + alpha BIT-EXACT, post-revert step parity at the G-T2 bound).
+  A revert TRIGGERED BY A CE SPIKE during a live GPU run stays unpinned (README §11 item 10); the full-default-stream-length
+  run remains a measurement-budget note (README §11 item 8).
 - §6 perf (one rough measurement per backend, no gate, dev profile, RX 9070 XT radv): n=512/slab=64
   CPU 6.0 vs GPU 18.8 tok/s; n=32/slab=8 pair CPU 185.3 vs GPU 94.1 tok/s (readback/dispatch-bound
   at small n). Evidence: tests/gpu_closeout.rs `c2_perf_…` + ./target/c2_perf.txt.

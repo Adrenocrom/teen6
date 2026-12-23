@@ -26,7 +26,7 @@ use crate::matter::WritebackRule;
 use crate::model::{AdamMoments, Exec, Params, param_count, vram_table_bytes};
 use crate::state_matter::StateMatter;
 use crate::gpu::engine::{bytewise, state_words_of};
-use crate::train::{TrainCfg, TrainReport, struct_tick_log_line, w_out_l1};
+use crate::train::{TrainCfg, TrainReport, struct_tick_log_line, w_out_l1, cost_rows_unmeasured};
 use crate::u::{ChaCha8, SplitMix64};
 use crate::vbytes::{h1_unigram, h2_bigram};
 
@@ -344,10 +344,14 @@ fn _train_stream_gpu_dev(
                 // (set_rng_mirror carries the G-T13 cursor re-seat internally.)
                 // ---- §4.4 R_gate scheduler (BLK-9), one consultation per scheduled
                 // tick — the RUNG DECISION stays CPU-side (contract §5/§7).
+                // (wave H1, D-VH-3: the GPU route's weight matter is FIXED at the
+                // construction rung — GPU_PORT_CONTRACT §5 — so the §4.4 G-weight
+                // conjunct is trivially satisfied for the whole run: weight_stable =
+                // true. The wave-H1 ladder itself is scope-refused on the route.)
                 if rgate_active {
                     trk.exec.e_state_ema = ge.e_state_ema;
                     let (ev, new_ref) =
-                        crate::r_gate::r_gate_tick(&mut trk.exec, et.ce as f64, held_ce_prev, g_ce_ref, quiet);
+                        crate::r_gate::r_gate_tick(&mut trk.exec, et.ce as f64, held_ce_prev, g_ce_ref, quiet, true);
                     match ev {
                         crate::r_gate::RGateEvent::Promote => {
                             if ge.state != trk.exec.state {
@@ -545,6 +549,26 @@ fn _train_stream_gpu_dev(
         struct_run_log,
         gpu_ce_series: ce_series.into_iter().map(|v| v.to_bits()).collect(),
         gpu_batch_len_log: batch_len_log,
+        calibrated_theta: cfg.calibrated_theta.clone(), // §5.5 (wave D): the θ-source provenance
+        save_every_snapshots: 0, // the GPU route: no D-G5 snapshot seam (CLI refuses the arm)
+        // wave G2: the GPU route carries NO wall seam (the measurement honesty law — the
+        // rows print the explicit un-measured disclosure; never a fabricated number).
+        w_out_l1_at_escape: None,
+        w_out_l1_rows: Vec::new(),
+        cost_measured: None,
+        cost_rows: cost_rows_unmeasured(cfg.nh, cfg.rung, cfg.slab, cfg.eval_shift),
+        // ---- wave H1 (§4.7): the GPU route carries NO ladder driver (scope-refused at
+        // the CLI, D-VH-3; the matter is fixed at its construction rung) — the outcome
+        // fields honestly report the construction rung and no events.
+        ladder_rung: cfg.rung,
+        ladder_w_gate_tick: 0,
+        ladder_events: 0,
+        stuck_frac_last_window: 0.0,
+        // wave H2 (§5.4/D-VY-11): the GPU route never arms the young law (scope-refused
+        // at the CLI; the matter is fixed at its construction rung) — honest false/0s.
+        young_matter_armed_end: false,
+        young_matter_units_end: 0,
+        young_matter_a_young: 0,
     };
     (rep, params_f, exec_f)
 }
@@ -665,6 +689,11 @@ impl TrackExec {
         exec_out.eval_shift = self.exec.eval_shift;
         exec_out.tick_count = self.exec.tick_count;
         exec_out.r_gate_tick = self.exec.r_gate_tick;
+        // wave H1 (§4.7/D-VH-3): the GPU route's weight matter is FIXED at the
+        // construction rung (GPU_PORT_CONTRACT §5; the CLI refuses non-R0 GPU runs) —
+        // the boundary Exec reports the R0 ladder posture the route constructs with;
+        // the route carries no ladder driver (scope-refused, LADDER_SCOPE_GPU_MSG).
+        exec_out.weight_rung = crate::matter::Rung::R0;
     }
 }
 

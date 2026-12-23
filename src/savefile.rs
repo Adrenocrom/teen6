@@ -3,6 +3,17 @@
 //! Adam m/v are NOT persisted (§A.2/§4.6); on load m ← 0, v ← 0 ⇒ documented first-window
 //! loss boost (t9 precedent). Warm-start semantics: --load never resets t; SR seed / tick
 //! counters come from the file.
+//!
+//! WAVE-H1 COMPAT LAW (src/ladder.rs D-VH-9, crate::ladder::LADDER_* constants): section
+//! [6] carries an OPTIONAL trailing 32-byte ladder-state tail block
+//! ([b"WLAD"][u64 w_gate_tick][u32 flags: bit0 realized, bit1 gce_ref, bit2 r0_ref]
+//! [u64 gce_ref f64 bits][u64 r0_ref f64 bits]) written EXACTLY when a ladder promotion
+//! has been realized in-run (exec.w_ref_realized) — every default-path save (a run that
+//! never promoted, §7 start-rung R0 or a non-realized forced rung) stays BYTE-IDENTICAL
+//! to the pre-wave writer (the established additive-section precedent: the §5.5 THZ0
+//! echo's absence law, the V-B section-[10] absence law). The loader accepts pre-wave
+//! files (tail absent ⇒ defaults: window 0, realized false, refs None — the resumed
+//! window restarts conservatively) and clears an impossible realized bit at the R0 rung.
 
 use crate::matter::Rung;
 use crate::model::{AdamMoments, Exec, Params};
@@ -76,6 +87,24 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMome
         StateMatter::Fp16Sr => 16,
         StateMatter::Int8Sr => 8,
     });
+    // §5.5 calibrated-θ config echo (wave D; Annex A.2 line 1363: "[1] header: ...
+    // config echo (§5.5 calibrated θ, §7 fields)"). Trailing OPTIONAL block (D-D6):
+    // ABSENT on uncalibrated engines — a caller who never calibrates produces
+    // bit-identical savefile bytes (the default-path law; the V-B section-[10]
+    // absence precedent).
+    if let Some(calib) = &exec.calibrated_theta {
+        let mut th = Vec::with_capacity(crate::calib::THETA_ECHO_BYTES);
+        put_u32(&mut th, crate::calib::THETA_ECHO_MAGIC);
+        put_u32(&mut th, calib.n_tokens_recorded as u32);
+        // exact f32 bits (the echo is the calibrate output's bit-faithful transport)
+        th.extend_from_slice(&calib.theta_split.to_le_bytes());
+        th.extend_from_slice(&calib.theta_prune.to_le_bytes());
+        let flags: u32 = if calib.degenerate { 1 } else { 0 };
+        put_u32(&mut th, flags);
+        th.extend_from_slice(&calib.p999.to_le_bytes());
+        th.extend_from_slice(&calib.p1.to_le_bytes());
+        h1.extend_from_slice(&th);
+    }
     section(&mut out, 1, &h1);
 
     // [2]+[3]+[4] Q-matter weights + scales + biases (bit patterns verbatim)
@@ -130,6 +159,58 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMome
     // §4.4 R_gate posture companions (rung lives in [1]; the window + e_state EMA here)
     put_f32_vec(&mut s6, &[exec.e_state_ema, exec.ce_decay_ema]);
     put_u64(&mut s6, exec.r_gate_tick);
+    // ---- §4.7 wave-H1 OPTIONAL ladder tail (D-VH-9): written EXACTLY when a ladder
+    // promotion has been realized in-run — every default-path save keeps the exact
+    // pre-wave [6] tail (48 B) and byte-for-byte pre-wave file layout.
+    if exec.w_ref_realized {
+        s6.extend_from_slice(crate::ladder::LADDER_MAGIC);
+        put_u64(&mut s6, exec.w_gate_tick);
+        let mut flags: u32 = 1; // bit0 = realized
+        if exec.w_gce_ref.is_some() {
+            flags |= 0b10;
+        }
+        if exec.w_r0_ref.is_some() {
+            flags |= 0b100;
+        }
+        put_u32(&mut s6, flags);
+        put_u64(&mut s6, exec.w_gce_ref.unwrap_or(0.0_f64).to_bits()); // exact f64 bits (D-VH-9)
+        put_u64(&mut s6, exec.w_r0_ref.unwrap_or(0.0_f64).to_bits());
+        debug_assert_eq!(s6.len() % 1, 0); // (the tail is 32 B on top of the prior layout)
+    }
+    // -- §5.4 wave-H2 OPTIONAL young-matter tail (D-VY-10, crate::savefile the YNGM
+    // block): written EXACTLY when the young matter was ARMED at save time — every
+    // default-path save (unarmed) keeps the exact H1-era [6] layout (the D-VH-9
+    // absence law re-established here). Shape: [b"YNGM"][u32 flags (bit0 armed;
+    // bits 1.. reserved ZERO)][u64 mat_len][mat_len × u8 young-bitset (bit set =
+    // young)][u32 fam_count = 4][for fam in 0..4: [u64 codes_len][codes][u64
+    // alpha_len][alpha]] — the codes/alpha payloads are the full-shape young
+    // tensors' VERBATIM byte arrays (the §A.2 little-endian law; the young tensor
+    // byte layouts match matter.rs's row-major conventions at the fine rung).
+    if let Some(ym) = &params.young {
+        if ym.armed {
+            s6.extend_from_slice(crate::young::YOUNG_MAGIC);
+            put_u32(&mut s6, crate::young::YOUNG_FLAG_ARMED);
+            let n = params.nh;
+            put_u64(&mut s6, ((n + 7) / 8) as u64);
+            let mut bitset = vec![0u8; (n + 7) / 8];
+            for (c, m) in ym.mature.iter().enumerate() {
+                if !*m {
+                    bitset[c / 8] |= 1 << (c % 8); // bit set = YOUNG
+                }
+            }
+            s6.extend_from_slice(&bitset);
+            put_u32(&mut s6, 4); // fam_count
+            if let Some(yt) = &ym.tensors {
+                for idx in 0..4 {
+                    let t = yt.slot_ref(idx);
+                    put_u64(&mut s6, t.codes.len() as u64);
+                    s6.extend_from_slice(&t.codes);
+                    put_u64(&mut s6, t.alpha.len() as u64);
+                    s6.extend_from_slice(&t.alpha);
+                }
+            }
+        }
+    }
     section(&mut out, 6, &s6);
 
     // [7] SR seed + t + eval carve metadata (start offset + seed chain)
@@ -248,6 +329,12 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         8 => StateMatter::Int8Sr,
         _ => return Err(SaveError::RangeViolation),
     };
+    // §5.5 calibrated-θ config echo (wave D): OPTIONALLY PRESENT trailing block in [1]
+    // (spec Annex A.2 "[1] header: ... config echo (§5.5 calibrated θ, §7 fields)").
+    // Absent ⇒ an uncalibrated engine (pre-wave-D files and default-path saves) —
+    // NOT an error. Truncated = a checksummed file with a SHORT echo ⇒ integrity
+    // failure class (exit 3, never a silent partial-echo load).
+    let calibrated_theta = read_theta_echo(&h1).map_err(|()| SaveError::Checksum)?;
     let mut sm = SplitMix64::new(0);
     let mut params = Params::new(nh, slab, rung, &mut sm);
     let bbytes = get(25)?;
@@ -296,6 +383,10 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     }
     let mut exec = Exec::new(nh, meta.eval_shift);
     exec.state = state;
+    // wave H1 (§4.7/D-VH-9): the ladder's rung is derivable from the [1] header rung (the
+    // same u64 the Params constructor consumed); the realized bit + window + references
+    // ride the OPTIONAL WLAD tail read after the [6] parse below (absent ⇒ defaults).
+    exec.weight_rung = rung;
     let s5 = get(5)?;
     let hq_len = rd_u64(&s5, 8) as usize;
     exec.h_q = s5[16..16 + hq_len].to_vec();
@@ -371,6 +462,92 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         exec.ce_decay_ema = f32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
         o += 8;
         exec.r_gate_tick = rd_u64q(&s6, o)?;
+        o += 8;
+        // ---- §4.7 wave-H1 OPTIONAL ladder tail (D-VH-9): present exactly when the
+        // writer realized a ladder promotion in-run; ABSENT on every pre-wave file and
+        // on every default-path save (byte law) — absence keeps the defaults.
+        if s6.len() >= o + crate::ladder::LADDER_TAIL_BYTES
+            && &s6[o..o + 4] == crate::ladder::LADDER_MAGIC
+        {
+            exec.w_gate_tick = rd_u64q(&s6, o + 4)?;
+            let flags = u32::from_le_bytes(s6[o + 12..o + 16].try_into().unwrap());
+            if flags & !0b111 != 0 {
+                return Err(SaveError::RangeViolation);
+            }
+            exec.w_ref_realized = flags & 1 == 1;
+            exec.w_gce_ref = if flags & 0b10 != 0 {
+                Some(f64::from_bits(rd_u64q(&s6, o + 16)?))
+            } else {
+                None
+            };
+            exec.w_r0_ref = if flags & 0b100 != 0 {
+                Some(f64::from_bits(rd_u64q(&s6, o + 24)?))
+            } else {
+                None
+            };
+            // the loader guard: realized is impossible at the bottom rung (the [1] rung)
+            if rung == Rung::R0 {
+                exec.w_ref_realized = false;
+            }
+        }
+        // -- §5.4 wave-H2 OPTIONAL young-matter tail (D-VY-10): present exactly when
+        // the writer armed the flag; ABSENT on every pre-wave/H1-era file and on
+        // every default-path save (byte law). Shape matches the writer; any
+        // inconsistency is the RANGE-VIOLATION class (exit 3, never a silent
+        // partial-tail load). Fixed header = magic(4) + flags(4) + mat_len(8) = 16;
+        // the young bitset + the fam_count + the family blocks follow.
+        const YNGM_FIXED: usize = 4 + 4 + 8;
+        if s6.len() >= o + YNGM_FIXED && &s6[o..o + 4] == crate::young::YOUNG_MAGIC {
+            let flags = u32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
+            if flags != crate::young::YOUNG_FLAG_ARMED {
+                return Err(SaveError::RangeViolation); // reserved bits are ZERO
+            }
+            let mat_len = u64::from_le_bytes(s6[o + 8..o + 16].try_into().unwrap()) as usize;
+            if mat_len != (nh + 7) / 8 {
+                return Err(SaveError::RangeViolation);
+            }
+            let bit_off = o + YNGM_FIXED;
+            if bit_off + mat_len > s6.len() {
+                return Err(SaveError::Truncated);
+            }
+            let fam_count = u32::from_le_bytes(s6[bit_off + mat_len..bit_off + mat_len + 4].try_into().unwrap());
+            if fam_count != 4 {
+                return Err(SaveError::RangeViolation);
+            }
+            let mut p2 = o + YNGM_FIXED + mat_len + 4;
+            // the fine rung derived from the [1] rung (the D-VY-3 own_rung law): the
+            // tail's tensors are re-derived at fine = (rung − 1); the codes ride the
+            // length-prefixed blocks verbatim.
+            let fine = crate::young::own_rung(true, rung);
+            let mut yparams = crate::young::YoungParams::new(&params, fine);
+            for idx in 0..4 {
+                let t = yparams.slot(idx);
+                let expected_codes = t.codes.len();
+                let expected_alpha = t.alpha.len();
+                let clen = rd_u64q(&s6, p2)? as usize;
+                if p2 + 8 + clen > s6.len() || clen != expected_codes {
+                    return Err(SaveError::RangeViolation);
+                }
+                t.codes.copy_from_slice(&s6[p2 + 8..p2 + 8 + clen]);
+                p2 += 8 + clen;
+                let alen = rd_u64q(&s6, p2)? as usize;
+                if p2 + 8 + alen > s6.len() || alen != expected_alpha {
+                    return Err(SaveError::RangeViolation);
+                }
+                t.alpha.copy_from_slice(&s6[p2 + 8..p2 + 8 + alen]);
+                p2 += 8 + alen;
+            }
+            let mut mature = vec![true; nh];
+            for c in 0..nh {
+                mature[c] = s6[bit_off + c / 8] & (1 << (c % 8)) == 0;
+            }
+            params.young = Some(crate::young::YoungState {
+                armed: true,
+                mature,
+                tensors: Some(yparams),
+                last_migrated: 0,
+            });
+        }
     }
     // Adam m ← 0, v ← 0 on load (moments NOT persisted; documented first-window boost)
     let _ = AdamMoments::new(crate::model::param_count(nh));
@@ -411,7 +588,63 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         exec.s_q = s_q;
         exec.s_state = s_state;
     }
+    // §5.5 (wave D): the recovered echo rides the Exec (the §A.2 config-echo law).
+    exec.calibrated_theta = calibrated_theta;
     Ok((params, exec, meta))
+}
+
+/// §5.5 calibrated-θ echo reader (wave D): the OPTIONALLY PRESENT trailing block of [1].
+/// Absent ⇒ Ok(None) (an uncalibrated file: every pre-wave-D save). Length ≡ 0 mod 28
+/// with a nonzero tail is REJECTED (a truncated echo in a checksummed body is an
+/// integrity failure — exit 3, never a silent partial-echo load; D-D6).
+fn read_theta_echo(h1: &[u8]) -> Result<Option<crate::calib::Calibration>, ()> {
+    let body_len = h1.len();
+    let echo_len = body_len - 32;
+    if echo_len == 0 {
+        return Ok(None);
+    }
+    if echo_len % crate::calib::THETA_ECHO_BYTES != 0 || echo_len / crate::calib::THETA_ECHO_BYTES != 1 {
+        return Err(()); // truncated / malformed echo block: integrity failure (exit 3)
+    }
+    let e = &h1[32..];
+    let magic = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+    if magic != crate::calib::THETA_ECHO_MAGIC {
+        return Err(());
+    }
+    let n_tokens_recorded = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as u64;
+    let theta_split = f32::from_le_bytes([e[8], e[9], e[10], e[11]]);
+    let theta_prune = f32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+    let flags = u32::from_le_bytes([e[16], e[17], e[18], e[19]]);
+    if flags > 1 {
+        return Err(()); // bit0 = degenerate; every other bit pattern is malformed
+    }
+    let p999 = f32::from_le_bytes([e[20], e[21], e[22], e[23]]);
+    let p1 = f32::from_le_bytes([e[24], e[25], e[26], e[27]]);
+    Ok(Some(crate::calib::Calibration {
+        theta_split,
+        theta_prune,
+        p999,
+        p1,
+        n_tokens_recorded,
+        degenerate: flags & 1 == 1,
+        corpus_len: 0, // D-D8: the echo does not carry corpus_len (the measured walk is reproducible from the source + seed); disclosed
+    }))
+}
+
+/// CLI (cmd_train) echo extractor: reads ONLY the §5.5 calibrated-θ echo of a savefile
+/// body (used by the --struct-theta reproduce gate; a full load is already proven by
+/// the caller).
+pub fn load_calib_echo(bytes: &[u8]) -> Option<crate::calib::Calibration> {
+    let cur = &bytes[8..bytes.len().saturating_sub(4)];
+    // skip to section 1 directly (id at [0..4], len at [4..12], checksum [16..20])
+    if cur.len() < 20 || u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) != 1 {
+        return None;
+    }
+    let len = u64::from_le_bytes(cur[4..12].try_into().ok()?) as usize;
+    if cur.len() < 20 + len {
+        return None;
+    }
+    read_theta_echo(&cur[20..20 + len]).ok().flatten()
 }
 
 /// Sanity: round-trip identity on a small model (used by tests/savefile_roundtrip.rs).

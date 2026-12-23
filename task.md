@@ -1,0 +1,410 @@
+# task.md — teen6 spec v6.0 completion backlog
+
+ Last updated: 2026-12-22 (post gap-audit; successor of the V-B + Annex C build waves; gap-audit
+waves 0/A/B/C/D/E/F/G1/G2 complete; wave H (H1+H2) COMPLETE — ladder driver + young matter landed)
+Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–H2 sit in
+the working tree UNCOMMITTED (per-wave messages + file split in the ledger below; only wave G2's
+message survives in .git/COMMIT_EDITMSG; the host's snapshot commits stopped at `99145dd`).
+Build state: `cargo build` clean at exactly the 9 pre-existing benign lints. **273/273 tests green**
+(supervisor-tallied post-H2 full suite: 104 lib + 27 annexc_tracks + 9 behavior + 9 calib_cli +
+10 vb + 13 cli_exit + 15 cli_knobs + 5 cli_ladder + 7 cli_young + 10 parser_honesty + 3 ci_gpu_gate
++ 8 gpu_batched_stream + 8 gpu_closeout + 12 gpu_codegen + 2 gpu_drift_trace + 5 gpu_engine_parity
++ 2 gpu_ladder_climb + 4 gpu_rung_parity + 3 docs_consistency + 2 damage_replay + 3 reference + 7
+savefile + 1 smoke + 2 eval + 2 gen; rt3 GPU ladder climb 212s hardware-executed).
+All GPU pins hardware-executed on the RX 9070 XT (RADV GFX1201, Vulkan); `TEEN6_REQUIRE_GPU=1`
+hard-gates. NOTE: the wave-H2 report's "271/256" figures were miscounted — true pre-H2 baseline
+258 (H1-verified tally), true post-H2 count 273 (+15: 8 young::tests + 7 h2_* CLI pins).
+
+## Commit ledger (per-wave staged messages; .git/COMMIT_EDITMSG holds only the LAST)
+The environment's checkpoint commits stopped at `99145dd` ("update"); waves A–D were executed by
+sub-agents without a shell, so each staged its message into .git/COMMIT_EDITMSG (later waves
+overwrote earlier ones; only wave D's survives there). Suggested per-wave commit split — file
+sets are cleanly separable — or a single folded commit if the host prefers. Tree is post-wave-D,
+193/193 green, lints 9.
+- **A** msg: `A: §5.2 half-capacity init (N_init = N_max/2) — restore growth headroom`
+  files: src/model.rs (Exec::new D-mask-init), src/engine.rs (D-struct-burn fall-through),
+  src/train.rs (2 wave-A pins), tests/probe_scratch.rs (stub), README §1/§9/§11.4, task.md (A box)
+- **B** msg: `B: re-strengthen gt6 tanh ≤2ulp and int8_state e_state ≤1e-4 GPU pins`
+  files: tests/gpu_codegen.rs, tests/gpu_closeout.rs, README §11.9, .cargo/config.toml (stub),
+  task.md (B box)
+- **C** msg: `C: §6.3 damage-on-trained-model + ReplayStore F(d) wiring + P4 (i)/(ii)`
+  files: src/damage.rs, src/gates.rs (ReplayStore wiring + p4_i/p4_ii + §6.3 constants),
+  src/cli.rs (p4 rows + cmd_damage), tests/damage_replay.rs, task.md (C box)
+- **D** msg: `D: §5.5 structural-constant calibration (C_cal p99.9/p1.0, degeneracy fallback, θ echo) + --struct-theta spec law`
+  files: src/calib.rs; additive parts of src/cli.rs (calibrate verb + --struct-theta),
+  src/train.rs (collector seam + θ rows), src/savefile.rs (echo), src/model.rs (echo slot),
+  src/gates.rs (p3 θ-source row), src/gpu/train.rs, src/vb.rs, src/lib.rs,
+  tests/calib_cli.rs, tests/savefile_roundtrip.rs (echo pins), task.md (D box)
+NOTE: waves C and D both touched src/cli.rs and src/gates.rs additively — a hunk-precise split
+may be impractical; minimum viable split {A},{B},{C+D} or fold-all are acceptable.
+
+## Verdict: is spec v6.0 fully implemented? **NO.**
+
+Implemented AND pinned: V-A core laws (§3.1–§3.3 forward/Adam 3-group/fp32-moments-not-persisted,
+§4.2–§4.3 quantization + SR writeback, §4.4 R_gate 16-tick window + mandatory revert, §5.1/§5.2
+mitosis law, §6.1/§6.2 gen/eval/snapshot-restore/H1·H2, P0/P2 gates), V-B (§3.4 delta-rule) and
+Annex C tracks (eprop/FORCE/DECOLLE). But the audit below (three adversarial sub-agent audits +
+direct source spot-checks, 2026-12-21) found the following confirmed gaps, severity-ordered.
+
+---
+
+## Confirmed gaps (verified against src, not README — README over-states)
+
+1. **§5.2 violated as shipped — growth headroom = 0.** `src/model.rs:212` inits
+   `mask_h: vec![true; nh]` ⇒ N_init = N_max ⇒ every real-run mitosis is a logged no-op; births
+   only fire when tests hand-craft free slots (`train.rs:498`). "256 births headroom at config #1"
+   unrealizable as shipped.
+
+2. **Weight-matter ladder dead above R0.** Weight rung hardcoded R0 (`src/r_gate.rs`,
+   D-rgate-weights note). R1 int8 / R2 TWN laws + GPU rung kernels exist and are unit-test-pinned
+   but unreachable by driver/CLI; §4.7 weight-rung gated upgrades never happen in a real run.
+   **[CLOSED by wave H1, 2026-12-22 — see the Wave H ledger block; src/ladder.rs + WLAD tail.]**
+
+3. **`--force-rung` is a stub.** `src/cli.rs:211-213` prints the §4.7 interrupt log line, parses no
+   value, resets no TrainCfg/r_gate state. §A.1 override law unimplemented.
+
+4. **§5.5 calibration protocol absent** (worse than README's "not exercised" — it is unimplemented):
+   no C_cal 2^20 stream, no p99.9/p1.0 extraction, no degeneracy fallback, no persisted
+   calibrated-θ echo. `--struct-theta` hard-codes θ_prune = θ_split/5 (`cli.rs:126-128`) — the
+   unsanctioned ad-hoc mode the spec forbids.
+
+5. **§5.4 `--young-matter`: absent entirely.** grep "young" → comment-only; per-unit rung lookup
+   does not exist in any dequant path.
+   **[CLOSED by wave H2, 2026-12-22 — see the Wave H ledger block; src/young.rs + YNGM tail;
+   CPU V-A route (GPU/V-B scope-refused); P5-flagged-run harness remains open posture.]**
+
+6. **§6.3 replay F(d): skeleton only.** `ReplayStore`/`forgetting_curve` (`src/gates.rs:182-205`)
+   have ZERO callers. Damage benchmark builds FRESH UNTRAINED models per event
+   (`src/damage.rs:87-92`, `let _ = train_stream_bytes;`) — spike/τ_rec characterize a random-init
+   model, not a mid-stream one. Damage quirks: (b) R0 low-byte-odd; (d) zeroes only W_hv.
+   P4 (i)/(ii) absent (only P4-H).
+
+7. **§6.5 cost rows + P3 unmeasurable.** Only computed-VRAM emitted (`vram` verb): no bytes/
+   param-data sense, no MFLOPs/byte, no wall-time/byte, no measured VRAM peak ⇒
+   `p3_backbone` in `gates.rs` is DEAD code (no caller). README's "P1/P3 in-crate instruments" is
+   true for P1, false for P3.
+
+8. **CLI vs §7 knob table.** Absent: `--config first|mid|max`, `--matter-run`, `--warmup`,
+   `--cooldown-tokens`, `--age-min`, `--k-split`, `--k-prune`, `--save-every`,
+   `--reset-rates`/`--reset-trackers`, `--gen-seed` (dead TrainCfg field; gen seed ≡
+   savefile-seed ⊕ `--seed`), `-d` alias, train `--load` (warm-resume absent — gen/eval only),
+   `--freq-lr` (Zipf never written; tracker `m` dead-ends). Growth constants hard-coded at spec
+   defaults (`engine.rs:27-32`). **No unknown-flag rejection** — misspelled flags silently swallowed.
+
+9. **GPU Annex A.3: satisfied-with-documented-carve-outs, not fully.** Real: codec/RNG/
+   SR-at-cold-state bit-exact pins, RTNE f16 hand tables, three-way route equality, no-adapter +
+   hard gate, stream-ceiling fail-fast. Issues: (i) two pins LEFT WEAKENED by unreverted temp
+   instruments — `gt6_parity_tanh_grid_2ulp` asserts max_ulp ≤ **255** not ≤2
+   (`tests/gpu_codegen.rs:1000`, "TEMP-INSTRUMENT-RT5 (reverted before delivery)"; the revert
+   never happened) and `int8_state_pin` e_state rel ≤ **1.0** vs its own message 1e-4
+   (`tests/gpu_closeout.rs:555`); (ii) identity-multiply calibration never implemented;
+   (iii) R1 residual 2e-2 CE, outside the 2e-3 carve (README §11.9); (iv) no dynamic-offset
+   const-assert; (v) FMA audit implicit only; (vi) CE bit-identity conditional on identical fresh
+   fp32 inputs (ulp walk flips SR ties).
+
+10. **`BUILD_NOTES.md` absent** though ~20 files cite it; contract §6 makes it mandatory
+    (`tests/cli_exit_codes.rs:33` asserts its existence).
+
+11. **Misc:** `GPU_PORT_CONTRACT.md` §8 stale ("G-T7 NOT BUILT" vs shipped gpu_drift_trace.rs);
+    warm-gen session not wired (`bootstrap(warm_h)` exists, `cmd_gen` passes None); P1 L1 measures
+    end-of-run, not at-escape-tick; pruning/synaptogenesis/sustained-escape implemented but UNTESTED.
+
+---
+
+## Repair-wave order (with acceptance criteria)
+
+- [x] **0. Commit the pending wave.** DONE — commit `61144a3` ("U") on `improve` holds the
+      V-B + Annex C wave; working tree clean. Every later wave is a reviewable diff.
+
+- [x] **A. mask_h half-capacity init (§5.2).** DONE (2026-12-22): `src/model.rs` Exec::new inits
+      `mask_h` to the FIRST `nh/2` units active (N_init = N_max/2, §7 convention; odd N_h floors —
+      D-mask-init) ⇒ config #1 = 256 active/256 free headroom; fresh-model CE/gen goldens byte-stable
+      (forward pass is mask-blind; zero golden recaptures). Pins: `train.rs::init_law_half_capacity_
+      n_init_is_n_max_over_2` (256/512 + odd-N floor + non-power instances) and
+      `train.rs::real_run_mitosis_no_hand_edited_mask_half_capacity_birth` (a plain real run with
+      ZERO hand edits births into the free pool; the disclosed compression is the per-event cadence
+      past t_warm). En-route find (D-struct-burn): engine::structural_tick's empty-trigger early
+      return skipped the §5.1 per-tick age/cooldown burn, freezing age at 511 and making conjunct (3)
+      — hence every real-run birth — unreachable regardless of init; fixed (fall-through). **163/163
+      green** (was 161; +2 lib pins), zero lint delta, zero golden recaptures.
+
+- [x] **B. Re-strengthen the two weakened GPU pins.** DONE (2026-12-22, hardware re-measured):
+      `tests/gpu_codegen.rs` `gt6_parity_tanh_grid_2ulp` → max_ulp ≤ 2 (measured max **2 ulp** at
+      x = −0.3652, the |x|-crossover grid edge; 0 of 8194 points above 2; no kernel change needed)
+      and `tests/gpu_closeout.rs` `int8_state_pin` Fp16Sr arm → e_state rel ≤ 1e-4 (measured
+      **9.06e-5**; the int8 arm is **0.0**, bit-equal host EMAs; no mirror/kernel change). D- notes
+      in both files record the restrengthening; README §11.9 now carries the post-wave-B measured
+      numbers; the stale TEMP-INSTRUMENT comments are gone. Sweep result (tests/ + src/): only
+      these two unreverted leaks existed — no further temp-instrument assert leftovers. Out of
+      scope, left for later waves (Annex-A.3 gap-9 items (ii)–(vi) of this audit): identity-multiply
+      calibration, R1 2e-2 CE outside the 2e-3 carve, no dynamic-offset const-assert, implicit FMA
+      audit, conditional CE bit-identity.
+
+- [x] **C. Damage/replay wiring (§6.3, P4).** DONE (2026-12-22): `damage_benchmark` now
+      trains ONCE per invocation with the real trainer (`train_stream`, V-A spine; the
+      `let _ = train_stream_bytes;` defect is gone — the pre-wave-C `fresh Params/Exec/Adam`
+      per event characterized a random-init model), snapshots the trained point and REUSES a
+      clone per (class, p, learning_on) event (32 events from the identical trained point);
+      pre-damage CE = an in-arm 256-token pre-window (D-C3). `ReplayStore` is wired (fill
+      64 × 1,024 B at the 16-scheduled-eval-tick cadence from the past, seeded SplitMix64;
+      `orig_ce` = the measured d=0 replay row at the trained point; `forgetting_curve` drives
+      F(d) = CE_replay − CE_orig over d ∈ {2^15..2^21} + the d=0 reference — both §6.3 arms,
+      learning on/off). P4 (i) "all 4 classes recover within 2^17, learning on, p=25%" and
+      (ii) "quantized-matter+SR τ_rec ≤ 1.10× fp32-matter control, ≥3/4 classes" implemented
+      verbatim next to P4-H; `gates --gate p4` emits (i)/(ii)/P4-H + the comparator row, and
+      `damage` prints the F(d) table with per-row population disclosure. Pins (+9, lib 62 +
+      new tests/damage_replay.rs 2): trained-point CE beats a fresh random-init model
+      (0.239280 vs 3.742436 nats on the nh=12/4k-token fixture), bench + replay bit-identical
+      reruns, the 64 × 1,024 store law (seeded, cadence-geometry-checked), orig CE finite +
+      F(0) == +0.0 bit + the real 2^15 reach, P4 (i)/(ii) predicate literals + P4-H cap law,
+      CLI e2e (32 event rows + F(0)-law + 4 P4 rows). **172/172 green under
+      TEEN6_REQUIRE_GPU=1** (was 163; +9, zero recaptures, every golden byte-stable), lint
+      parity: 9 lib warnings vs the 10 pre-existing — the −1 is the rewired p4_h's own
+      `let mut c2` (now `let c2`); all other 9 untouched. Measured: P4-H SR=R N cap-law
+      τ_rec = 131,072.000 both arms (4-unit fixture); F(d) learn-on rises 0 → +2e-6 nats from
+      2^16 (real forgetting signature on a 3-cycle fixture), learn-off ≈ 0. D-C1..C10
+      interpretation notes live at the top of src/damage.rs (annexc registry style).
+
+- [x] **D. §5.5 calibration protocol** DONE (2026-12-22, wave D): `src/calib.rs` (the D-D1..D-D10
+      registry + the measured protocol) + wiring (train.rs collector seam / §5.2 gate consumes
+      cfg.theta_* unchanged; savefile.rs [1]-trailing calibrated-θ echo; model.rs Exec.echo slot;
+      cli.rs `calibrate` verb + `--struct-theta` retirement). C_cal = the caller's stream's first
+      min(2^20, len−1) tokens walked by the REAL trainer (learning on, D-D1: the spec is silent
+      on the stream; `--calibrate-source` offers a dedicated corpus), D_{act,max} recorded per
+      structural tick for t > 2^16 (D-D2), θ_split := p99.9 / θ_prune := p1.0 by the crate's
+      nearest-rank percentile (D-D3, exact + bit-reproducible), degeneracy = p99.9 < 10 × 64
+      f32::EPSILON (D-D4) → interim 0.05/0.01 + degenerate=true (D-D5); echo = the optional
+      28-byte "THZ0" trailing block of savefile section [1] (§A.2 line 1363; the echo-priority
+      + reproduce-mode wire; bit-identical roundtrip; truncated echo = exit 3), --struct-theta
+      is now the TWO-VALUE reproduce-only knob (cold/uncalibrated/mismatch ⇒ exit 1 with the
+      §5.5 message; the θ_prune = θ_split/5 ad-hoc is retired), P3+ enforcement point =
+      p3_backbone's θ-source row + the per-run `theta-source: interim|calibrated` stdout row
+      (D-D8/D-D10). Pins +21 (11 lib + 8 calib_cli + 1 savefile echo roundtrip): percentile hand
+      reference, degeneracy fallback + row, bit-identical Calibration, §A.2 echo roundtrip +
+      absence byte law, reproduce/mismatch/cold/uncalibrated/single-value CLI laws, [1]=32 B
+      no-echo default-save byte law, driver θ-row wiring (interim + calibrated + degenerate),
+      θ-pair-drives-structural-decisions proof, real-walk 2^16-exclusion + determinism (31
+      recorded ticks on the 68 KiB fixture; calibrate output bit-identical across runs).
+      **193/193 green under TEEN6_REQUIRE_GPU=1** (was 172), lint parity 9 (zero new), and
+      ZERO golden recaptures — every gold byte stayed byte-stable (D6: uncalibrated saves are
+      bit-identical; the echo home is the spec-literal [1] tail and only appears for runs that
+      carried a calibration). MEASURED on the 68 KiB / nh 8 'abcdefg' periodic fixture:
+      p99.9 = 6.101240, p1.0 = 6.001748 ⇒ θ_split = 6.101240, θ_prune = 6.001748
+      (degenerate=false; the interim 0.05 is ~2 decades below the measured distribution —
+      wave-A's d_act ≈ 5–25 regime, i.e. the interim anchor was over-firing, as §5.2's lesson-1
+      predicted); a ≤ 2^16-token corpus records 0 ticks ⇒ the honest degenerate fallback row
+      (calib: corpus_len=5119 tokens_recorded=0 ... degenerate=true → used 0.05/0.01).
+      Noticed-not-touched (other waves): θ to the GPU route (gpu/train.rs reads cfg.theta_* —
+      already wired); --config/--matter-run/--warmup/etc. (gap 8), unknown-flag rejection,
+      p3_backbone's CLI caller (gap 7), §6.5 cost rows, corpus_len not carried field-by-field
+      in the echo (the echo is 28 B = θ pair + recorded n + degenerate + (p999, p1); corpus_len
+      is derivable from source + seed, D-D8).
+
+- [x] **E. Implement-or-remove + parser honesty.** DONE (2026-12-22, wave E): (a) the
+      unknown-flag audit — EVERY verb path (train/gen/eval/gates/damage/vram/calibrate,
+      `audit_argv` at run() BEFORE dispatch) now rejects an unrecognized `--flag` (and any
+      lone `-x`-shaped token) with exit 1 + `unknown flag: --xyz (teen6 {verb}; see --help)`,
+      and a known flag with a value-flag-shaped/no successor value is the missing-value class
+      (exit 1, `missing value: --xyz`; negative NUMBERS stay legal values — `--gen-temp -1.0`
+      parses; the `-d` alias question stays wave-G: `-d` is simply not in any vocabulary
+      ⇒ loud unknown-flag, no silent swallow); (b) `--force-rung R0|R1|R2` is the REAL §A.1
+      law now: r0/r1/r2 case-insensitive (anything else = exit 1 usage), sets the START
+      weight rung (cfg.rung — the field Params::new consumes) + the additive cfg.force_rung
+      marker, ONE §4.7 interrupt log line from build_cfg ("--force-rung: matter-ladder manual
+      override to START rung R1 (logged §4.7 G-weight interrupt; gate timers reset at run
+      start: r_gate_tick = 0)" — the §A.1 interrupt-set membership is the flag itself per
+      line 611; the rung named in the log is the wave-E value-bearing extension, format
+      disclosed), r_gate window reset = Exec::new's r_gate_tick=0 (verified, not duplicated),
+      REFUSED exit 1 on `--variant vb` and `--backend gpu` train routes (both ship R0-only
+      matter; the §4.7 gate driver is wave G); bare `--force-rung` = missing-value exit 1;
+      (c) `ReplayStore::sample` REMOVED (zero-caller grep: `.sample\(` matches only
+      fill_from_past/fill-from-past doc refs; the live API = fill_from_past +
+      sample_cadence_tokens + forgetting_curve, now pinned by
+      tests/parser_honesty.rs::replay_store_live_api_is_fill_from_past_only);
+      p3_backbone STAYS with the `DEAD until wave G (§6.5 cost rows)` doc marker (wave-G
+      scope; measured VRAM/wall-time inputs do not exist — NOT fake-wired);
+      (d) USAGE + README §1 (rung row), §2 force-rung flag block and §4 exit-code table
+      aligned to the implemented law. Pins +10 (tests/parser_honesty.rs: unknown flag on all
+      7 verbs named+verb'd, --force-rung r1/r0 cold-CPU-train accept + interrupt line +
+      report rows + R1-start VRAM-table proof + R0 ≡ default-run byte law, bogus/missing
+      value, vb/gpu route refusals, flag-shaped-value missing-value class, negative-value
+      tolerance, ReplayStore live-API law). **203/203 green under TEEN6_REQUIRE_GPU=1**
+      (was 193; +10, ZERO golden recaptures — the track-off bits-golden, all GPU parity
+      byte laws, smoke/eval/damage/calib rows byte-stable), lint parity 9 lib warnings
+      (exactly the pre-existing list unchanged; the two full-literal TrainCfg test
+      initializers gained the additive `force_rung: false` field, wave-D precedent).
+      D-E notes: the §A.1 vs D-rgate-weights reconciliation lives in the src/cli.rs
+      --force-rung block (the CLI override ≠ the mid-run §4.7 gate ladder; the gates are
+      the wave-G driver item) and in the gates p0/p2 test doc (p0's internal fixture is
+      the one R0-hardcoded arm — disclosed, cfg-consumers keep the force).
+
+- [x] **F. Docs.** DONE (2026-12-22, wave F): `BUILD_NOTES.md` RESTORED (not repointed —
+      every citation now resolves; the file carries the r_gate-cited 'Deviations & decisions'
+      master index, the gate/perf/evidence law, the §6 GPU-port duty notes, the C2/repair-wave/
+      R-T/G-T13 log, the wave A–E status + measured numbers all quoted from ./target evidence
+      files, and the file-tree notes; §6 is the map, the in-code D- registries stay
+      authoritative). Post-F suite **206/206 green** (`cargo test` on the RADV RX 9070 XT;
+      73 lib + 27 annexc + 9 calib_cli + 13 cli + 10 parser_honesty + 10 vb + 12 gpu_codegen +
+      8 gpu_closeout + 8 gpu_batched + 4 gpu_rung + 5 gpu_engine_parity + 2 damage_replay +
+      3 docs_consistency + 2 gpu_drift_trace + 2 gpu_ladder + 2 eval_restore + 2 gen_utf8 +
+      3 ci_gpu_gate + 3 reference_loop + 7 savefile + 1 smoke = 206) — was 203; +3
+      tests/docs_consistency.rs pins (the BUILD_NOTES-cites-every-D-id anti-drift pin over a
+      46-id const list; the GPU_PORT_CONTRACT §8 no-'G-T7 NOT BUILT' staleness pin; the
+      BUILD_NOTES ≥ 4 KiB train-corpus law), plus the eta pin STRENGTHENED in place
+      (exit_train_bad_eta_is_1 now also asserts the config-class stderr line — the pin that
+      passed VACUOUSLY while BUILD_NOTES.md was absent, exit code unchanged, proven at the
+      intended η path). `GPU_PORT_CONTRACT.md` §8 refreshed: G-T7 = BUILT + SHIPPED (both
+      tests/gpu_drift_trace.rs arms hardware-green; the F7/G-T9 row notes the adapterless-only
+      exit-2 arm; deviation (2) RESOLVED via R-T3 — the climb + the mandatory e_state-spike
+      revert through the live scheduler at n=512 on device; a CE-spike-triggered GPU revert
+      stays the README §11.10 residual). README §9 reconciled (lib 55→73, savefile 6→7,
+      +parser_honesty 10 / damage_replay 2 / calib_cli 9 / docs_consistency 3, totals 206,
+      lint row 10→9), §1 Growth row + §3 USAGE block + §4 exit-1 rows aligned to the
+      implemented law (the `calibrate` verb, the RETIRED single-value --struct-theta form,
+      --calibrate-source), §2 test count. Lint parity 9 (zero new). No src/ changes. ZERO
+      golden recaptures — and the GOLDEN DISCIPLINE audit confirmed no golden depends on
+      BUILD_NOTES.md bytes: tests/cli_exit_codes.rs:33 consumes it only as a train --source
+      whose failure path (η validation) is content-blind; the goldens it guards assert exit
+      codes/messages, not file bytes.
+
+- [x] **G. CLI completion (§7).** `--config first|mid|max`, `--matter-run`, `--young-matter`,
+      `--warmup`, `--cooldown-tokens`, `--age-min`, `--k-split`, `--k-prune`, `--save-every`,
+      `--reset-rates`/`--reset-trackers`, `--gen-seed`, `-d`, train `--load` warm resume,
+      `--freq-lr` (write Zipf freq; wire tracker `m`). Also: warm-gen session
+      (`cmd_gen` → `bootstrap(warm_h)`), P1 L1 measurement at escape-tick, tests for
+      pruning/synaptogenesis/sustained-escape, §6.5 cost rows to make P3 live.
+
+      - [x] **G1 (2026-12-22): the §7 knob-table flag set + train --load warm resume +
+      warm-gen session + --freq-lr (the D-G1..D-G11 registry).** All 13 absent flags
+      implemented per the §7 table + the governing sections (the registry at the top of
+      src/cli.rs; engine side: `GrowthBounds` + `structural_tick_bounded`, `eta_zipf`;
+      train side: `train_stream_g(..., resume)` — the §A.1 warm-resume splice with the
+      nh shape law, the snapshot-callback seam for --save-every, the load-point reset
+      arms; gen side: `generate_warm` consuming the loaded exec.h via
+      bootstrap(warm_h)). --matter-run R1/R2 REFUSED exit 1 per the §7 row ("R1/R2 only
+      via §4.7 gates") — the gate drivers are the wave-G ladder item; --young-matter
+      REFUSED in both arms per §5.4's own wording (R0 = "vacuous — there is no finer
+      rung"; the per-unit rung read/write paths are the ladder item — a
+      silently-vacuous knob would be a fake-noop; D-G4). DEFAULT-PATH PROOF (STEP-0):
+      the flagless train run's 15-row report + the stderr summary + the lib
+      report/instrument bits (incl. the CE-window EMA bits 0x3f94a9ac) + the warm-gen
+      hex row are HARD-CODED pre-wave references in tests/cli_knobs.rs (captured from
+      the pre-edit binary by the temporary g1_baseline_capture probe, deleted after the
+      pins landed) — byte-identical post-change (and the full pre-existing 206 held:
+      annexc golden, GPU parity byte laws, smoke, calib 68k record, damage/replay,
+      savefile bytes). Pins +14 (tests/cli_knobs.rs) + the docs_consistency id list
+      46→57, BUILD_NOTES §6 wave-G registry block + the §12 preamble row. Suite
+      **220/220 green under TEEN6_REQUIRE_GPU=1** (was 206; +14; lints 9 — zero new).
+      REMAINING (G2): P1 L1 at-escape-tick,
+      pruning/synaptogenesis/sustained-escape TESTS, §6.5 cost rows + p3_backbone
+      revival, the §4.7 ladder driver itself.
+
+      - [x] **G2 (2026-12-22): §6.5 cost rows + P3 revival + P1 escape-tick L1 +
+      behavior-test programs (the G-checkbox's part 2).** (a) **§6.5 COST ROWS (gap
+      #7)**: new `src/cost.rs` (the D-G2a..D-G2f registry) — `cost_rows` emits the
+      §6.5 row set by NAME (bytes/param (storage, Q-matter) = 2 B at R0 at the rung
+      reached; bytes/param (data) = stream-bytes ÷ active-params with MEASURED
+      denominators; MFLOPs/byte = the §3.6 table CARRIED (D-G2d: the spec-pinned
+      anchors **2.0972 forward / 12.06 total** bit-pinned at d = 512, the d = 4096
+      column 75.5/412.2 + the ×36/×8/×40 footnote factors cross-pinned, other d
+      recompute from the §3.6 shape convention — never ad-hoc constants);
+      wall-time/byte + tokens/s = MEASURED via the additive §3.5 wall seam
+      (D-G2b: two Instant reads around `train_stream_g`'s existing step loop,
+      consumed by nothing — the wave-G1 flagless report-row/generation/lib-bits §0
+      pins stayed green UNTOUCHED, plausibility-pinned only per law 7); VRAM =
+      the computed 9,286,676 B + the published ±2 % band + the measured-peak row
+      honestly UNAVAILABLE (D-G2f: the §A.3 buffer-usage query is "not exposed
+      today — it is not a P3 VRAM peak"; never substituted). Rows ride the
+      additive TrainReport fields (`cost_rows`/`cost_measured`, D-G2e — the CLI
+      stdout stays byte-identical; the G1 pins prove it) + the `vram` verb tail
+      (additive `cost …` rows). (b) **P3 REVIVAL**: `p3_backbone` (src/gates.rs)
+      now takes its REAL inputs — `vram_measured: Option<u64>` (Some =
+      the band predicate; None = (iii) NOT-DECIDABLE with the unavailability
+      reason, never a computed-row substitution) + the measured wall report +
+      `wall_reported`; called from the gates CLI path (`gates --gate p3` runs a
+      real driver walk on the caller's stream and prints the §A.1 gate row + the
+      published P3 cost VRAM/MFLOPs rows; exit 0, a failed gate is a report); rows
+      per rung reached = the report's rung column (R0-shipped ladder; D-rgate-weights
+      stands). (c) **P1 L1 AT-ESCAPE-TICK (D-G2a)**: the report carries the
+      at-escape-tick ‖W_out‖₁ (`w_out_l1_at_escape`, read exactly at the
+      sustained-escape completing boundary) + the END-of-run read (the audit's
+      finding) UNCHANGED; `p1_within_budget` consumes the at-tick read (end-of-run
+      only as the pre-G2 fallback); the rows are provenance-named
+      (`w_out_l1_rows`), never conflated; the printed P1 row keeps its golden
+      bytes. (d) **BEHAVIOR-TEST PROGRAMS +8** (tests/behavior_programs.rs):
+      §5.3 pruning (all-4-conjuncts deactivate + one-conjunct survival per arm +
+      K_prune cap + row/col/bias/tracker-clear invariants + the v2.0 revolving
+      door — prunes-before-mitosis freed slots re-birthed in the SAME tick),
+      §5.3 synaptogenesis (+0.01 top-K_syn = 4 links with the θ_syn = 0.02 filter,
+      the wave-A birth pin's complement), §6.2 sustained escape (the completing-3-run
+      minimality + from-the-escape-point window on the GOLDEN 32-byte-cycle
+      fixture + the at-escape-tick L1 > 1e−2 + the non-escaping control), the P3
+      well-formed/honest pin (band edges enforced 9,100,942/9,472,410), the §6.5
+      cost-row pins (anchors bit-pinned, measured rows plausibility-pinned, the
+      measured denominators asserted = mask-active × per-unit + 256), the vram/gates-p3
+      CLI surfaces. Suite **234/234 green under TEEN6_REQUIRE_GPU=1** (was 220;
+      +14 = 5 src/cost.rs lib units + 9 behavior_programs pins; zero golden
+      recaptures — the wave-G1 §0 pins, the smoke/eval/damage/calib
+      rows byte-stable), lint parity 9 (zero new). D-G2a..D-G2g live at
+      src/cost.rs + BUILD_NOTES §6; docs_consistency id list 57→64.
+      NOT DONE here (out of scope by the wave law): the §4.7 ladder driver
+      (--matter-run R1/R2 + --young-matter refusals STAY as G1 set them),
+      GPU-Annex residuals, the measured-VRAM-peak instrument (harness-law 7).
+
+## Wave H (2026-12-22): §4.7 ladder driver + §5.4 young matter — COMPLETE, supervisor-verified
+- **H1** msg: `H1: §4.7 weight-matter ladder driver (R0→R1→R2 gated mid-run) + §4.4 state-gate weight-stability coupling`
+  files: src/ladder.rs (NEW; D-VH-1..14 registry + 11 module pins), src/model.rs (5 additive Exec
+  fields: weight_rung, w_gate_tick, w_ref_realized, w_gce_ref, w_r0_ref), src/r_gate.rs (new
+  weight_stable precondition param; promotion blocked when unsatisfied, window NOT reset),
+  src/train.rs (driver wiring at every shared interrupt-reset site; per-window stuck measurement;
+  7 new pins), src/savefile.rs (optional 32-B WLAD tail: [b"WLAD"][u64 w_gate_tick][u32 flags:
+  bit0 realized, bit1 gce_ref, bit2 r0_ref][u64 ref][u64 r0_ref] — written ONLY when a promotion
+  was realized; pre-wave files load; default-path saves byte-identical, STEP-0 hash 60,908 B /
+  FNV-1a 0x39818b7f pinned), src/cli.rs (route refusals + CLI-priority × loaded-rung law), src/vb.rs
+  + src/gpu/* (route invariants; GPU weight_stable = true per GPU_PORT_CONTRACT §5), tests/cli_ladder.rs
+  (NEW, 5 pins), tests/cli_knobs.rs (+1 hash pin), tests/docs_consistency.rs (64→78 ids),
+  BUILD_NOTES/README status rows. D-VH-3: weight_stable = (w_gate_tick ≥ 16) || rung==R2; forced-R1
+  counts its own 16 in-run ticks; a ladder G-CE restart resets the window. Verdict gap #2 CLOSED.
+  +24 pins (234→258; post-H1 tally later corrected to 256 by the H2 agent's inventory recount
+  — see NOTE below).
+- **H2** msg: `H2: §5.4 age-differentiated matter maturity (young matter) — per-unit rung dispatch + YNGM persistence`
+  files: src/young.rs (NEW ~1160 lines; D-VY-1..13 registry + 8 lib pins), src/engine.rs (step-2
+  dequant + step-5 writeback dispatch through the young state; unarmed path = pre-wave body
+  bit-for-bit; structural-tick maturation + mitosis born-young, draw-free post-pass),
+  src/model.rs (Params.young: Option<YoungState> + row_dequant/row_dequant_family dispatch),
+  src/eval.rs (forward_ce/next_state read dispatch), src/train.rs (arming, run-log,
+  ladder-transition hooks, +3 additive report fields), src/savefile.rs (optional YNGM tail:
+  [b"YNGM"][u32 flags bit0 armed][u64 mat_len][mat_len × u8 young-bitset][u32 fam_count=4]
+  [4 × [u64 len][codes][u64 len][alpha]] — armed-only, after WLAD; flagless load of an armed
+  file REFUSED exit 1 per the --struct-theta echo-priority pattern), src/ladder.rs
+  (promote_weights moves BOTH populations; young lands at R_new − 1; revert-to-R0 merges
+  bit-exactly + disarms), src/cli.rs (validate_young_matter rewritten: R0 → vacuous-law refusal;
+  V-B/GPU/gates/damage/calibrate → loud refusals; R1+ CPU → armed log; --matter-run message
+  refresh), tests/cli_young.rs (NEW, 7 pins), docs_consistency 78→95 ids.
+  Verdict gap "—young-matter machinery missing" CLOSED (CPU V-A; P5-flagged-run harness NOT built
+  = remaining posture per D-VY-12).
+  KEY LAWS REGISTERED: storage rows ARE output channels per §4.2 + §5.2 rule 1's copy convention
+  (unit c's incoming edges = row c in all four families; the per-token `W_hv[c, x_t]` column read
+  lives inside unit c's own row loop — no cross-unit column mixing exists in the shipped step);
+  A_YOUNG = 25,600 STANDS ALONE (does NOT track --age-min; §8.4 prices it as its own constant).
+  +15 pins. SUPERVISOR MEASURED FULL SUITE: **273/273 green** (NOT the reported "271"; the H2
+  agent's "256 measured pre-H2" baseline was also wrong — true pre-H2 = 258 per the H1-verified
+  tally; report arithmetic error only, artifact fully green).
+- Wave H verdict: the last two functional spec gaps (ladder driver, young matter) are CLOSED on
+  the CPU V-A route. Remaining knowns: GPU/V-B ladder+young dispatches (scope-refused by law),
+  §6.4 P5 mitosis-vs-fixed-size harness, measured-VRAM-peak instrument, GPU Annex residuals,
+  GPU throughput wall, commit-backlog for waves 0–H2.
+
+## Standing residual
+GPU throughput (0.36× CPU wall; ~43-dispatch host wall; stream ceiling ≈ 4.7k tokens at config #1)
+is the big perf lever, orthogonal to the correctness waves above.
+
+## Process laws (keep applying)
+- **Verify the ARTIFACT, not the report** — spot-check every sub-agent claim against source/tests.
+- Capture goldens from the PRE-refactor binary BEFORE refactoring hot paths; keep wrapper
+  signatures identical; default path must remain bit-identical (golden-pinned).
+- Grep `TEMP-INSTRUMENT` before accepting pin strength — weakened "reverted before delivery"
+  asserts are a classic unfixed-temp trap.
+- README over-states; audit gaps against src. Annex C interpretations live in the D-A1…D-A16
+  deviations registry (`src/annexc.rs`); put all new interpretations in a registry file too.
+- 161/161 green is the standing bar; every wave adds pins, never removes bars.

@@ -116,6 +116,21 @@ fn rt3_rgate_ladder_climb_fp32_to_fp16sr_live_stream_n512() {
         track_decoll: false,
         force_dt: 1,
         track_decoll_adamax: false,
+        calibrated_theta: None, // §5.5 (wave D): interim default (full-literal cfg)
+        force_rung: false, // §A.1 (wave E): additive default (full-literal cfg; default start rung)
+        // §7 (wave G1): knob-table defaults (full-literal cfg; historical §5 constants)
+        config_preset: None,
+        matter_run_named: false,
+        young_matter: false,
+        warmup: 65_536,
+        cooldown_tokens: 51_200,
+        age_min: 25_600,
+        k_split: 8,
+        k_prune: 8,
+        save_every: 0,
+        reset_rates: false,
+        reset_trackers: false,
+        freq_lr: false,
     };
     let corpus = cycle32_fixture(8192);
     let held = cycle32_fixture(4096);
@@ -233,7 +248,7 @@ fn rt3_rgate_mandatory_revert_restores_posture_bytes_n512() {
     let mut exec_dec = Exec::new(N, 5);
     exec_dec.state = StateMatter::Fp16Sr;
     exec_dec.e_state_ema = ge.e_state_ema;
-    let (ev, _) = teen6::r_gate::r_gate_tick(&mut exec_dec, 1.0, None, None, true);
+    let (ev, _) = teen6::r_gate::r_gate_tick(&mut exec_dec, 1.0, None, None, true, true);
     assert_eq!(ev, teen6::r_gate::RGateEvent::RevertEState,
         "the mandatory arm fired (ē_state {:.4} > 0.05)", ge.e_state_ema);
     assert_eq!(exec_dec.state, StateMatter::Fp32);

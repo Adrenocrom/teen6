@@ -6,6 +6,8 @@
 use crate::matter::{WTensor, Rung, VOCAB};
 use crate::state_matter::{state_writeback, state_dequant, StateMatter};
 use crate::u::{f16_to_f32, SplitMix64};
+/// §5.4 young-matter state (wave H2; crate::young carries the D-VY registry).
+use crate::young::YoungState;
 
 /// §7 config #1 defaults.
 pub const NH_DEFAULT: usize = 512;
@@ -92,6 +94,12 @@ pub struct Params {
     /// pre-activations (this is what makes the audited param count close; §8.4 B3).
     pub b: Vec<u16>,
     pub b_out: Vec<u16>,
+    /// §5.4 (wave H2): the young-matter state — `armed` == false on EVERY default path
+    /// (the flag-off bit-identity law: `None` here is never read by the armed dispatch,
+    /// and nothing else allocates at arm). The construction consumes the D-VY-5 law:
+    /// W_out + the bias families are NOT covered by the young law (no R1/R2 rung to be
+    /// finer than); the four matrix families are.
+    pub young: Option<YoungState>,
 }
 
 impl Params {
@@ -119,6 +127,7 @@ impl Params {
             w_out: WTensor::new(VOCAB, nh, slab, Rung::R0),
             b: vec![0u16; nh],
             b_out,
+            young: None, // §5.4 (wave H2): armed ONLY by validate_young_matter's R1+ arm (D-VY-1)
         }
     }
 
@@ -142,6 +151,51 @@ impl Params {
             *o = f16_to_f32(*c);
         }
     }
+
+    /// §5.4 read dispatch (wave H2, D-VY-3/D-VY-13): dequantize ONE ROW of a
+    /// matrix-family slot (0..4 = hv/hh/ina/hha) through the per-unit ownership
+    /// law — the row comes from the YOUNG population when the unit is young
+    /// (armed) and from the MAIN tensor otherwise. The §6.1/§6.2/§6.3 forward
+    /// walks (eval.rs/gene/gen.rs) and the engine's step-2 reads share THIS one
+    /// dispatch (un-armed states consume the plain §4.2 row read — bit-identical
+    /// to the pre-wave body: the same value, the same single dequant multiply).
+    /// W_out (slot 4, readout, D-VY-5) is NOT dispatched — this helper covers
+    /// slots 0..4 of the four matrix families ONLY.
+    pub fn dequant_family_row(&self, slot: usize, r: usize, out: &mut [f32]) {
+        let main = crate::young::params_family_main(self, slot);
+        match &self.young {
+            Some(ys) if ys.armed => match &ys.tensors {
+                Some(y) => {
+                    if !ys.mature[r] {
+                        y.slot_ref(slot).dequant_row_into(r, out);
+                        return;
+                    }
+                    main.dequant_row_into(r, out);
+                }
+                None => main.dequant_row_into(r, out),
+            },
+            _ => main.dequant_row_into(r, out),
+        }
+    }
+
+    /// §5.4 read dispatch (wave H2, D-VY-3/D-VY-13): the SINGLE-ELEMENT §4.2 dequant
+    /// of a matrix-family slot's element (row = the unit's storage row). The eval/gen
+    /// loop sites (eval.rs's per-element reads) and any single-element structural
+    /// read share THIS one dispatch; un-armed states consume the plain §4.2 read.
+    pub fn row_dequant(&self, slot: usize, r: usize, j: usize) -> f32 {
+        let main = crate::young::params_family_main(self, slot);
+        match &self.young {
+            Some(ys) if ys.armed => match &ys.tensors {
+                Some(y) if !ys.mature[r] => y.slot_ref(slot).dequant(r, j),
+                Some(y) if ys.mature[r] && y.slot_ref(slot).rows == main.rows => {
+                    let _ = y;
+                    main.dequant(r, j)
+                }
+                _ => main.dequant(r, j),
+            },
+            _ => main.dequant(r, j),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -159,6 +213,12 @@ pub struct Exec {
     pub d_act: Vec<f32>,
     pub d_gate: Vec<f32>,
     pub d_out: Vec<f32>,
+    /// §5.2/§7 growth-accounting mask M_h: true = active unit; false = free headroom
+    /// slot (§5.3 pruning sets it false). §5.2 birth-cap honesty law: growth headroom =
+    /// N_max − N_active, exactly. D-mask-init (§5.2 "half-capacity initialization"
+    /// [NEW-default]; §7 N_init/N_max = 256/512 at config #1): Exec::new activates the
+    /// FIRST nh/2 units (N_init) and leaves the rest as free mitosis headroom — exactly
+    /// one full §5.2 birth wave. Integer floor for odd nh (D-mask-init note).
     pub mask_h: Vec<bool>,
     pub ce_window: Vec<f32>,
     pub ce_pos: usize,
@@ -181,6 +241,34 @@ pub struct Exec {
     /// §4.4 R_gate window counter: consecutive scheduled eval ticks the weight rung has sat
     /// at the SAME rung (window arm), 0 on any rung change/interrupt.
     pub r_gate_tick: u64,
+    // ---------------------------------------------------------------- wave H1 (§4.7):
+    // the weight-matter ladder's state (src/ladder.rs carries the D-VH registry).
+    /// §4.7 weight-matter rung (the ladder's single global knob; §4.1 uniformity — the
+    /// four matrix families W_hv/W_hh/W_inα/W_hhα move together; w_out stays R0, D-VH-1).
+    /// Mirrors params.w_hv.rung at every transition (the driver keeps them in lockstep).
+    pub weight_rung: Rung,
+    /// §4.7 G-weight window: consecutive scheduled eval ticks the weight rung has sat
+    /// at the SAME rung (the ladder's own counter; D-VH-10: it resets at exactly the
+    /// same interrupt sites as r_gate_tick and ONLY ITSELF at a weight transition).
+    pub w_gate_tick: u64,
+    /// §4.7/D-VH-7: true exactly while the ladder's carried G-CE reference belongs to a
+    /// REALIZED rung (a promotion consumed the window) — the realized-reference G-CE
+    /// violation class is the MANDATORY one-rung revert; the candidacy class is the
+    /// refuse-and-restart. Cleared at WGCERestart and at reverting to the bottom rung.
+    pub w_ref_realized: bool,
+    /// §4.7/D-VH-7: the ladder's carried G-CE reference (the candidacy's pre-transition
+    /// reference; the realized rung's reference after a promotion/revert). None until
+    /// the run's first scheduled eval tick (armed at the window's first tick).
+    pub w_gce_ref: Option<f64>,
+    /// §4.7/D-VH-5: the R0-ablation in-run reference — the CE recorded at the last
+    /// R0 eval tick (armed at every scheduled tick while the rung is R0); the R1→R2
+    /// parity extra consumes it (a forced-R1 start has none: the climb is refused).
+    pub w_r0_ref: Option<f64>,
+    /// §5.5 (wave D): the calibrated-θ echo, when this engine's savefile carries one
+    /// (Annex A.2 config echo, "[1] header: ... config echo (§5.5 calibrated θ, §7
+    /// fields)"). ABSENT on uncalibrated engines — the default path stays untouched
+    /// (D-D6: no savefile byte changes for a caller who never calibrates).
+    pub calibrated_theta: Option<crate::calib::Calibration>,
     /// §3.4 V-B (additive): true when the engine carries the RWKV-7 delta-rule state S_t
     /// (false in V-A; set by vb::train_stream_vb / vb_step and by savefile section [10]).
     pub vb: bool,
@@ -209,7 +297,19 @@ impl Exec {
             d_act: vec![0.0; nh],
             d_gate: vec![0.0; nh],
             d_out: vec![0.0; 256],
-            mask_h: vec![true; nh],
+            // §5.2 N_init = N_max/2 (§7 "half-capacity initialization convention scaled to
+            // each instance"): the first N_init units are active, the rest are the pool's
+            // free slots — exactly one full mitosis wave of headroom. The vec itself stays
+            // N_max-long (the mask indexes the full N_h geometry; false = free slot).
+            // D-mask-init: §5.2 N_init = N_max/2 — FLOOR for odd N_h (integer division).
+            mask_h: {
+                let n_init = nh / 2;
+                let mut mask_h = vec![false; nh];
+                for m in mask_h.iter_mut().take(n_init) {
+                    *m = true;
+                }
+                mask_h
+            },
             ce_window: vec![f32::NAN; 1 << eval_shift],
             ce_pos: 0,
             eval_shift,
@@ -221,6 +321,15 @@ impl Exec {
             e_state_ema: 0.0,
             ce_decay_ema: f32::NAN,
             r_gate_tick: 0,
+            // wave H1 (§4.7): the ladder state — the default rung is the §7 start rung R0
+            // (the run's own --force-rung START is applied by the driver after construction;
+            // D-VH-9: a savefile load overrides all five fields per the WLAD tail + [1]).
+            weight_rung: Rung::R0,
+            w_gate_tick: 0,
+            w_ref_realized: false,
+            w_gce_ref: None,
+            w_r0_ref: None,
+            calibrated_theta: None, // §5.5 echo absent until a calibrated savefile is loaded (D-D6)
             vb: false,
             s_state: Vec::new(),
             s_q: Vec::new(),

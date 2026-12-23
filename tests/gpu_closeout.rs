@@ -552,7 +552,14 @@ fn int8_state_pin_step_lockstep_estate_hq_and_posture_repack() {
         assert!(rel <= 1e-5, "Fp16Sr step CE: gpu={ce_gpu} cpu={ce_cpu} rel={rel:e}");
         assert_eq!(ge.rng.true_draws(), cpu_draws, "Fp16Sr draws lockstep (incl. the n-draw state tail)");
         let rel_es = (ge.e_state_ema - exec0.e_state_ema).abs() / exec0.e_state_ema.abs().max(1e-9);
-        assert!(rel_es <= 1.0, "Fp16Sr e_state ≤ 1e-4 (gpu={}, cpu={})", ge.e_state_ema, exec0.e_state_ema); // TEMP-INSTRUMENT-RT5 (reverted before delivery)
+        // Wave-B re-strengthening (2026-12-22): the assert was found at the temp-instrument bar
+        // (rel_es <= 1.0, "TEMP-INSTRUMENT-RT5 (reverted before delivery)" — the revert never
+        // happened) while its own failure message already claimed 1e-4. Restored to rel_es <= 1e-4
+        // (the int8 arm below + gpu_ladder_climb's R-T3(b) pin already hold this bar);
+        // task.md wave B. The 1e-4 is a RELATIVE diff of the two 0.999-decayed host EMAs
+        // (contract G-T11: the K9 device per-step rel feeds a byte-identical host decay vs
+        // engine.rs's 0.999·EMA + 0.001·state_rel).
+        assert!(rel_es <= 1e-4, "Fp16Sr e_state ≤ 1e-4 (gpu={}, cpu={})", ge.e_state_ema, exec0.e_state_ema);
     }
     // ---- PROMOTE to int8 (the §1 repack: sync_posture) + one step at Int8Sr.
     // (single-device law: the Fp16Sr posture arm ends here; the int8 arm gets its

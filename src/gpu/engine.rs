@@ -1610,6 +1610,7 @@ impl GpuEngine {
             w_out: crate::matter::WTensor::new(VOCAB, n, self.slab, Rung::R0),
             b: vec![0u16; n],
             b_out: vec![0u16; VOCAB],
+            young: None, // §5.4 (wave H2): the GPU shells never arm the young law (D-VY-11)
         }
     }
 
