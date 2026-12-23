@@ -997,7 +997,13 @@ fn gt6_parity_tanh_grid_2ulp() {
         "G-T6 tanh: max ulp = {max_ulp} at x = {}, gpu = {}, cpu = {}; points > 2 ulp: {discontinuities}/{n_total}",
         where_max.0, where_max.1, where_max.2
     );
-    assert_le_u32(max_ulp, 255, "parity_tanh <= 2 ulp vs libm over the grid"); // TEMP-INSTRUMENT-RT5 (reverted before delivery)
+    // Wave-B re-strengthening (2026-12-22): the assert below was found at the temp-instrument
+    // bar (max_ulp <= 255, "TEMP-INSTRUMENT-RT5 (reverted before delivery)" — the revert never
+    // happened). Restored to the spec/contract bar max_ulp <= 2 over the SAME 8194-point grid;
+    // task.md wave B. The pin measures the DEVICE-side parity_tanh_one (codec.wgsl/codec_lib.wgsl
+    // exp-form + 0.35-crossover Taylor leg) against libm f32::tanh — README §11.9's documented
+    // single-ulp residual is the budget this assert enforces.
+    assert_le_u32(max_ulp, 2, "parity_tanh <= 2 ulp vs libm over the grid");
     let _ = discontinuities;
     // exact ±0 law: sign preservation + exact zero
     assert_eq!(out[0] & 0x7FFF_FFFF, 0, "exact +0");

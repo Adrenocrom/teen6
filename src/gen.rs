@@ -142,3 +142,29 @@ pub fn generate(params: &Params, prompt: &[u8], n: usize, gen_softcap: bool, tem
     let _ = last;
     out
 }
+
+/// Warm-session generation (§6.1 mode (b), wave G1): the prompt is streamed FROM a
+/// restored state (the savefile's §A.2 [5] h_t + trackers) instead of from h_0 = 0.
+/// The mask/decoding loop is the `generate` body verbatim with ONLY the bootstrap
+/// replaced (warm_h := Some(loaded exec.h)) — the §6.1 "then the prompt prepended and
+/// streamed the same way" law. Determinism law: same savefile + same prompt ⇒ the same
+/// bytes (pinned).
+pub fn generate_warm(params: &Params, warm_h: Vec<f32>, prompt: &[u8], n: usize, gen_softcap: bool, temp: Option<f32>, gen_seed: u64) -> Vec<u8> {
+    let mut h = bootstrap(params, prompt, Some(warm_h));
+    let mut mask = Utf8Mask::new();
+    for &b in prompt {
+        mask.advance(b);
+    }
+    let mut gen_rng = ChaCha8::from_u64_seed(gen_seed);
+    let mut out = Vec::with_capacity(n);
+    let mut last = *prompt.last().unwrap_or(&0u8);
+    for _ in 0..n {
+        let b = sample_byte(params, &h, gen_softcap, temp, &mut gen_rng, &mask);
+        out.push(b);
+        mask.advance(b);
+        h = next_state(params, &h, b);
+        last = b;
+    }
+    let _ = last;
+    out
+}

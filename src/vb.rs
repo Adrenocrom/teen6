@@ -38,7 +38,7 @@ use crate::gen::Utf8Mask;
 use crate::matter::{VOCAB, WritebackRule};
 use crate::model::{param_count, vram_table_bytes, AdamMoments, Exec, Params};
 use crate::state_matter::StateMatter;
-use crate::train::{TrainCfg, TrainReport, w_out_l1};
+use crate::train::{TrainCfg, TrainReport, w_out_l1, cost_rows_unmeasured};
 use crate::u::{f16_to_f32, sigmoid, ChaCha8, SplitMix64};
 use crate::vbytes::{h1_unigram, h2_bigram};
 
@@ -776,6 +776,15 @@ pub fn train_stream_vb(
     let mut adam = AdamMoments::new(n_params);
     let mut exec = Exec::new(cfg.nh, cfg.eval_shift);
     exec.vb = true;
+    // wave H1 (§4.7/D-VH-3): the V-B route is the R0-only posture ("R0 only", §3.4/
+    // §2.3-row-4) — the ladder is scope-refused at the CLI (LADDER_SCOPE_VB_MSG, exit 1)
+    // and this driver asserts the invariant (§A.1: exit 5 is the assertion class; the CLI
+    // refusals make the surface unreachable).
+    debug_assert!(
+        matches!(cfg.rung, crate::matter::Rung::R0),
+        "§4.7 weight-ladder scope: the V-B route is the R0-only posture; a non-R0 START rung must be refused at the CLI (src/cli.rs cmd_train)"
+    );
+    exec.weight_rung = cfg.rung;
     exec.s_state = vec![0.0f32; cfg.nh * cfg.nh]; // S₀ = 0 (paper eq 16)
     exec.s_q = vec![0u16; cfg.nh * cfg.nh];
     // posture: S lives at a FIXED f16+SR posture (the audited N²·2 B V-B VRAM row); the h
@@ -900,6 +909,21 @@ pub fn train_stream_vb(
         struct_run_log: Vec::new(), // no structural ticks in VB mode
         gpu_ce_series: Vec::new(), // the CPU-only VB route has no G13 accessor
         gpu_batch_len_log: Vec::new(), // no GPU batches (VB is CPU-path only)
+        calibrated_theta: cfg.calibrated_theta.clone(), // §5.5 (wave D): unchanged (VB has no structural gate)
+        save_every_snapshots: 0, // the VB route: no D-G5 snapshot seam (CLI refuses the arm)
+        // wave G2: the V-B route carries no wall seam either (honest un-measured rows).
+        w_out_l1_at_escape: None,
+        w_out_l1_rows: Vec::new(),
+        cost_measured: None,
+        cost_rows: cost_rows_unmeasured(cfg.nh, cfg.rung, cfg.slab, cfg.eval_shift),
+        // ---- wave H1 (§4.7): the V-B route carries NO ladder driver (scope-refused at
+        // the CLI; D-VH-3) — the outcome fields honestly report the R0 posture and no
+        // events; the last-window instrument is un-measured here (report field, not a
+        // CLI row — the row only prints on event runs).
+        ladder_rung: cfg.rung,
+        ladder_w_gate_tick: 0,
+        ladder_events: 0,
+        stuck_frac_last_window: 0.0,
     };
     (rep, params, exec)
 }

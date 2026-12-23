@@ -1,6 +1,7 @@
 //! §6.4 preregistered gate table (P0–P3 + P4-H), each as a CLI-runnable mode on synthetic
-//! fixtures. A tripping gate is a *report* (exit 0 + row emitted); exit 5 is reserved for
-//! assertion-class internal invariant failures (§A.1).
+//! fixtures. A tripping gate is a *report* (§A.1: exit 0 + row emitted); a FAILED gate is
+//! reported as failed — never re-thresholded post hoc (§6.4 gate discipline). Exit 5 is
+//! reserved for assertion-class internal invariant failures only.
 
 use crate::matter::WritebackRule;
 use crate::model::Exec;
@@ -64,22 +65,62 @@ pub fn p1_readout_escape(escaped: bool, w1: f32, escape_within_budget: bool) -> 
     }
 }
 
-/// P3-backbone: (i) sustained escape achieved; (iii) measured VRAM peak within ±2 % of the
-/// computed §2.2 table (band 9,100,942 … 9,472,410 at config #1); (iv) wall-time/byte
-/// reported (measurement, never a prediction).
-pub fn p3_backbone(escaped: bool, vram_measured: u64, vram_computed: u64, wall_time_report: &str) -> GateRow {
+/// P3-backbone (§6.4 P3 row; wave G2 revival — task.md gap #7): the gate consumes
+/// its REAL inputs, the §6.5 cost-row measurements.
+///
+/// Predicate (the §6.4 P3 row verbatim):
+/// - (i) sustained escape achieved — `escaped` (the crate's §6.2 instrument).
+/// - (iii) measured VRAM peak within ±2 % of the computed §2.2 table. The band edges
+///   are the crate's audited OUTWARD-rounded band (src/model.rs p3_band_lo/hi: config #1
+///   9,100,942 … 9,472,410). A harness WITHOUT a measured peak CANNOT satisfy this arm
+///   by a computed row (§6.4's "(iii) measured VRAM peak" is a MEASUREMENT; §6.5
+///   "measured peak (wgpu buffer audit)") — vram_measured=None ⇒ the arm prints
+///   NOT-DECIDABLE with the unavailability reason (law 7's honest fallback, never a
+///   computed-row substitution), making the FULL-law pass false.
+/// - (iv) measured wall-time/byte reported (no prediction, §3.6). A NON-EMPTY
+///   `wall_time_report` satisfies the REPORT obligation. The report string carries the
+///   measured row when the harness measured (the CPU §3.5 seam, wave G2), or the honest
+///   un-measured disclosure on routes without a wall seam.
+///
+/// Unchanged from the pre-G2 predicate: (i) escape + (iii) band membership decide
+/// `pass` exactly for a MEASURED input (vram_measured = Some now legal end-to-end —
+/// the pre-G2 body always received the computed total in its position, making the arm
+/// pass trivially on a non-measurement; wave G2 fixes the honesty by typing the
+/// measured input as Option<u64> and never passing the computed row in its place).
+/// The detail row publishes the θ-source sentence (wave D's P3-enforcement point) UNCHANGED.
+pub fn p3_backbone(
+    escaped: bool,
+    vram_measured: Option<u64>,
+    vram_computed: u64,
+    wall_time_reported: bool,
+    wall_time_report: &str,
+) -> GateRow {
     // §6.5 (BLK-5): the audited band is rounded OUTWARD — floor on the low edge,
     // ceiling on the high edge (9,100,942.48 → 9,100,942; 9,472,409.52 → 9,472,410).
     let lo = crate::model::p3_band_lo(vram_computed);
     let hi = crate::model::p3_band_hi(vram_computed);
-    let in_band = vram_measured >= lo && vram_measured <= hi;
-    GateRow {
-        gate: Gate::P3,
-        pass: escaped && in_band,
-        detail: format!(
-            "escape: {escaped}; VRAM measured={vram_measured} B in [{lo}, {hi}] = {in_band}; wall-time/byte: {wall_time_report}"
+    // (iii): measured peak in band, or NOT-DECIDABLE when no measurement exists.
+    let (in_band, band_verdict) = match vram_measured {
+        Some(m) => (m >= lo && m <= hi, format!("{m} B in [{lo}, {hi}]")),
+        None => (
+            false,
+            format!(
+                "NOT-DECIDABLE — NO MEASURED PEAK: {}",
+                crate::cost::vram_measured_unavailable_reason()
+            ),
         ),
-    }
+    };
+    // (iv): the measured wall-time/byte row is reported (a non-empty report row);
+    // the wall_reported flag is the CLI's honest measurement presence (true = the CPU
+    // §3.5 seam measured; false = the GPU/V-B un-measured disclosure).
+    let row = GateRow {
+        gate: Gate::P3,
+        pass: escaped && in_band && wall_time_reported,
+        detail: format!(
+            "escape (i): {escaped}; VRAM (iii): {band_verdict} = {in_band}; wall-time/byte (iv): {wall_time_report}; θ: calibrated-θ required for P3+ (§5.5): interim θ_split=0.05 θ_prune=0.01"
+        ),
+    };
+    row
 }
 
 /// P4-H (hypothesis H, §6.4): mean τ_rec under SR (learning on) ≤ mean τ_rec under RN
@@ -177,8 +218,86 @@ pub fn damage_class_apply(params: &mut crate::model::Params, exec: &mut Exec, cl
     }
 }
 
+// ---- §6.3 constants (wave C: the ReplayStore wire + the P4 (i)/(ii) predicates).
+/// "64 segments of 1,024 contiguous bytes" (§6.3 verbatim).
+pub const REPLAY_SEGS: usize = 64;
+pub const REPLAY_SEG_BYTES: usize = 1024;
+/// "sampled every 16 scheduled eval ticks" (§6.3; the §4.4 scheduled-eval-tick = W_eval law).
+pub const REPLAY_CADENCE_TICKS: u64 = 16;
+/// F(d) ladder: "at distances d ∈ {2^15, 2^16, …, 2^21} tokens after the segment was first
+/// streamed" (§6.3 verbatim; entry 0 of an exposed F table is the bench's d = 0 reference row).
+pub const REPLAY_D_LADDER: [u64; 7] = [1u64 << 15, 1 << 16, 1 << 17, 1 << 18, 1 << 19, 1 << 20, 1 << 21];
+
+/// P4 (i) (§6.4 verbatim): "all 4 classes recover within 2^17 tokens with learning on at
+/// p = 25 %". The row reads the P4 bench's P = 25 % / learning-on events; a class is
+/// RECOVERED iff tau_rec is Some and ≤ 2^17. An event AT the cap that recovered (Some(2^17))
+/// still qualifies (the "tokens until … or a capped horizon" recovery value IS a time within
+/// the window); a capped-without-recovery event (None) does not. No p = 25 % learning-on event
+/// for a class ⇒ fail (never a silent skip), and the pass requires EXACTLY the 4 classes —
+/// extra rows for other values are ignored (the same class at p ≠ 25 % is not evidence).
+pub fn p4_i(results: &[crate::damage::DamageResult]) -> GateRow {
+    use crate::gates::DamageClass::*;
+    let classes = [ZeroUnits, RandomSynapse, StateReset, KillTopSyn];
+    let within = |t: Option<u64>| matches!(t, Some(t) if t <= crate::damage::HORIZON_TOKENS as u64);
+    let mut recovered: Vec<bool> = Vec::with_capacity(classes.len());
+    for (ci, &cls) in classes.iter().enumerate() {
+        recovered.push(false);
+        for r in results.iter() {
+            if r.class == cls && r.p_pct == 25 && r.learning_on {
+                recovered[ci] = within(r.tau_rec);
+                break;
+            }
+        }
+    }
+    let per_class = format!("recovered={:?}", recovered);
+    GateRow {
+        gate: Gate::P4,
+        pass: recovered.iter().all(|&b| b),
+        detail: format!("P4 (i): all 4 classes recover within 2^17 tokens (learning on, p=25%): {}", per_class),
+    }
+}
+
+/// P4 (ii) (§6.4 verbatim): the "quantized-matter+SR run recovers within 1.10× of the
+/// fp32-matter control's τ_rec for ≥ 3 of 4 classes (robustness comparison — *not* a claim
+/// that quantization helps)". Per class, τ_rec(quantized) ≤ 1.10 × τ_rec(control) — with a
+/// capped arm counting AT the §6.3 cap (2^17) in the ratio (wave-C D-C9; the mean law fixes
+/// the cap as the τ value) — counted toward the ≥ 3-of-4 majority.
+pub fn p4_ii(quant: &[crate::damage::DamageResult], ctrl: &[crate::damage::DamageResult]) -> GateRow {
+    use crate::gates::DamageClass::*;
+    let classes = [ZeroUnits, RandomSynapse, StateReset, KillTopSyn];
+    let val = |t: Option<u64>| -> f64 { t.unwrap_or(crate::damage::HORIZON_TOKENS as u64) as f64 }; // capped ⇒ AT the cap
+    let mut within: Vec<bool> = Vec::with_capacity(classes.len());
+    for (ci, &cls) in classes.iter().enumerate() {
+        within.push(false);
+        let q = quant.iter().find(|r| r.class == cls && r.p_pct == 25 && r.learning_on);
+        let c = ctrl.iter().find(|r| r.class == cls && r.p_pct == 25 && r.learning_on);
+        if let (Some(q), Some(c)) = (q, c) {
+            // τ_capped vs τ_ctrl ≤ 1.10 exactly (f64 ratio); a capped control makes every
+            // quantized arm within (ratio ≤ 1; the cap is the τ value, not a missing number).
+            // The "control capped, quant fine" shape is a real bench outcome, and the
+            // predicate is the RATIO.
+            within[ci] = val(q.tau_rec) <= 1.10 * val(c.tau_rec);
+        }
+    }
+    let count = within.iter().filter(|&&b| b).count();
+    GateRow {
+        gate: Gate::P4,
+        pass: count >= 3,
+        detail: format!(
+            "P4 (ii): quantized-matter+SR τ_rec within 1.10× of the fp32-matter control on {count}/4 classes (within={:?})",
+            within
+        ),
+    }
+}
+
 /// §6.3 replay store: 64 segments × 1,024 contiguous bytes, sampled every 16 scheduled eval
 /// ticks (2^18 bytes) from the already-streamed past (seeded; d in {2^15..2^21} re-injections).
+///
+/// Wave C: the store is WIRED (task.md gap 6) — `fill_from_past` samples the whole 64-segment
+/// population from the already-streamed slice with the §6.3 cadence replicated, then
+/// `orig_ce` carries the measured trained-point segment CE (the d = 0 replay row, D-C7) and
+/// `forgetting_curve` runs F(d) = CE_replay − CE_orig against the measured CE_replay rows
+/// (the shipped zero-filled skeleton left orig_ce = 0.0 forever, making F meaningless).
 pub struct ReplayStore {
     pub segs: Vec<Vec<u8>>,
     pub orig_ce: Vec<f32>,
@@ -189,19 +308,47 @@ impl ReplayStore {
     pub fn new() -> Self {
         Self { segs: Vec::new(), orig_ce: Vec::new(), first_token: Vec::new() }
     }
-    pub fn sample(&mut self, past: &[u8], at_tick: u64, n_tokens: u64, sm: &mut crate::u::SplitMix64) {
-        if past.len() < 1024 {
-            return;
-        }
-        if at_tick % 16 != 0 {
-            return;
-        }
-        let idx = (sm.next() as usize) % (past.len() - 1024);
-        self.segs.push(past[idx..idx + 1024].to_vec());
-        self.orig_ce.push(0.0);
-        self.first_token.push(n_tokens);
+    /// THE CADENCE LAW (wave C, explicit): the τ of one scheduled-eval-tick mark in tokens —
+    /// 16 × W_eval = 16 × 2^eval_shift (§6.3 "sampled every 16 scheduled eval ticks",
+    /// W_eval = 2^k = the §6.2 cadence; the §4.4 16-tick R_gate window is the same 16).
+    #[inline]
+    pub fn sample_cadence_tokens(eval_shift: u32) -> u64 {
+        REPLAY_CADENCE_TICKS * (1u64 << eval_shift)
     }
-    /// F(d) = CE_replay(d) − CE_orig (forgetting curve; the runner fills in CE values).
+    /// THE 64-SEGMENT POPULATION LAW (wave C): fill the whole store from the
+    /// already-streamed slice with the §6.3 cadence replicated — sampler j fires at the j-th
+    /// 16-tick mark m_j = j·16·W_eval tokens and draws its segment start (seeded, no
+    /// replacement) from the past [0, m_j − 1,024]. Marks shorter than the segment window are
+    /// skipped (the spec's cadence reaches 1,024-byte reachability after the first mark);
+    /// the population stops at the FIRST mark without a fresh in-past start (the
+    /// already-streamed past exhausted) — i.e. the "already-streamed past" boundary.
+    pub fn fill_from_past(&mut self, streamed: &[u8], cadence_tokens: u64, sm: &mut crate::u::SplitMix64, max_segs: usize) {
+        self.segs.clear();
+        self.first_token.clear();
+        self.orig_ce.clear();
+        let t_total = streamed.len() as u64;
+        let mut j: u64 = 1;
+        while self.segs.len() < max_segs {
+            let mark = j.saturating_mul(cadence_tokens);
+            if mark > t_total {
+                break; // the mark is beyond the streamed past (the warehouse is bounded by the stream)
+            }
+            // segment start range: [0, mark − 1,024] (inside the already-streamed past);
+            // a mark of EXACTLY 1,024 shrinks the range to the single start 0 (legal).
+            if mark < REPLAY_SEG_BYTES as u64 {
+                j += 1;
+                continue;
+            }
+            let hi = mark.saturating_sub(REPLAY_SEG_BYTES as u64);
+            let idx = (sm.next() as usize) % (hi as usize + 1); // uniform [0, mark − 1,024] inclusive
+            self.segs.push(streamed[idx..idx + REPLAY_SEG_BYTES].to_vec());
+            self.first_token.push(idx as u64);
+            self.orig_ce.push(0.0);
+            j += 1;
+        }
+    }
+    /// F(d) = CE_replay(d) − CE_orig (forgetting curve); `ce_replay` = the measured CE_replay
+    /// vector (one row per segment; the driver fills it from the measure walks).
     pub fn forgetting_curve(&self, ce_replay: Vec<f32>) -> Vec<f32> {
         ce_replay.iter().zip(self.orig_ce.iter()).map(|(r, o)| r - o).collect()
     }

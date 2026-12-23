@@ -143,6 +143,82 @@ fn corrupt_magic_is_rejected() {
     assert!(teen6::savefile::load(&bytes).is_err());
 }
 
+/// Wave D (§5.5/A.2): the calibrated-θ config echo persists into section [1] as a
+/// trailing block, roundtrips BIT-IDENTICALLY (f32::to_bits on every field), ABSENT on
+/// uncalibrated saves (the pre-wave-D byte law: [1] stays the 32-byte shapes layout),
+/// and a TRUNCATED echo (checksum intact, body short) is an integrity error — never a
+/// silent partial-echo load.
+#[test]
+fn theta_echo_roundtrip_bit_exact_and_absent_by_default() {
+    use teen6::calib::Calibration;
+    let mut sm = SplitMix64::new(0xE1B);
+    // ---- absent by default (pre-wave-D byte law)
+    let params = Params::new(32, 8, Rung::R0, &mut sm);
+    let exec = Exec::new(32, 10);
+    let meta = EvalMeta { heldout_start: 0, eval_shift: 10, seed_chain: 1, gen_seed: 0, runlog_digest: 0 };
+    let adam = AdamMoments::new(param_count(32));
+    let plain = save(&params, &exec, &meta, &adam);
+    let h1_plain = &plain[8 + 20..8 + 20 + 32];
+    assert_eq!(h1_plain.len(), 32, "the uncalibrated [1] is the 32-byte shapes layout");
+    let (_p2, e2, _m2) = load(&plain).expect("plain loads");
+    assert!(e2.calibrated_theta.is_none(), "no echo without calibration");
+    // ---- present + bit-identical (non-degenerate)
+    let cal = Calibration {
+        theta_split: 0.3,
+        theta_prune: 0.02,
+        p999: 0.3,
+        p1: 0.02,
+        n_tokens_recorded: 4096,
+        degenerate: false,
+        corpus_len: 1 << 20,
+    };
+    let mut exec_c = Exec::new(32, 10);
+    exec_c.calibrated_theta = Some(cal.clone());
+    let with = save(&params, &exec_c, &meta, &adam);
+    let (_p3, e3, _m3) = load(&with).expect("echo file loads");
+    let back = e3.calibrated_theta.as_ref().expect("echo recovered");
+    assert_eq!(back.theta_split.to_bits(), cal.theta_split.to_bits());
+    assert_eq!(back.theta_prune.to_bits(), cal.theta_prune.to_bits());
+    assert_eq!(back.p999.to_bits(), cal.p999.to_bits());
+    assert_eq!(back.p1.to_bits(), cal.p1.to_bits());
+    assert_eq!(back.n_tokens_recorded, cal.n_tokens_recorded);
+    assert_eq!(back.degenerate, cal.degenerate);
+    // the [1] header grew by EXACTLY the echo block (28 B): [1] = 60 B
+    let h1_len = u64::from_le_bytes(with[12..20].try_into().expect("len")) as usize;
+    assert_eq!(h1_len, 32 + 28, "the echo adds exactly 28 B to [1]");
+    // ---- the degraded case (degenerate=true) also roundtrips the flag bit
+    let degen = Calibration { degenerate: true, theta_split: 0.05, theta_prune: 0.01, p999: 1e-6, p1: 1e-7, n_tokens_recorded: 8, corpus_len: 1 << 20 };
+    let mut exec_d = Exec::new(32, 10);
+    exec_d.calibrated_theta = Some(degen.clone());
+    let with_d = save(&params, &exec_d, &meta, &adam);
+    let (_p4, e4, _m4) = load(&with_d).expect("degenerate echo loads");
+    let back_d = e4.calibrated_theta.as_ref().expect("degenerate echo recovered");
+    assert!(back_d.degenerate);
+    assert_eq!(back_d.theta_split.to_bits(), 0.05f32.to_bits());
+    assert_eq!(back_d.p999.to_bits(), degen.p999.to_bits());
+    assert_eq!(back_d.n_tokens_recorded, 8);
+    // ---- a TRUNCATED echo = integrity error (checksum intact, the block is short)
+    let mut truncated = with.clone();
+    let cut_at = 8 + 20 + 32 + 14; // [1] header length field still says 60 ⇒ the read runs past
+    let removed = truncated.split_off(8 + 20 + 60); // keep [1] intact, drop everything after
+    let _ = removed;
+    truncated.truncate(cut_at);
+    // rebuild the trailer checksum so ONLY the echo's integrity is broken
+    let cs = teen6::u::fnv1a32(&truncated);
+    truncated.extend_from_slice(&cs.to_le_bytes());
+    // section [1]'s body must be complete (60) but the payload is truncated ⇒ the
+    // reader must reject the SHORT echo (Truncated/Checksum class, exit 3 semantics)
+    match load(&truncated) {
+        Err(_) => {}
+        Ok((_, e5, _)) => {
+            // if load somehow succeeded, no PARTIAL echo may exist (the silent-partial law)
+            if e5.calibrated_theta.is_some() {
+                panic!("a truncated echo must never load as a partial Calibration");
+            }
+        }
+    }
+}
+
 #[test]
 fn corrupt_checksum_is_rejected_via_cli() {
     // §A.1: --load integrity failure maps to exit 3 (no adapter in the path; CPU only)

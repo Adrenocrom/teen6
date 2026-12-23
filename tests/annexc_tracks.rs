@@ -146,7 +146,7 @@ fn wrapper_equals_impl_none() {
     let (mut p1, mut e1, mut a1, mut r1, [x_t, x_t1]) = build(1);
     let (mut p2, mut e2, mut a2, mut r2, [_, _]) = build(1);
     let c1 = teen6::engine::engine_step(&mut p1, &mut e1, &mut a1, WritebackRule::SR, true, 1e-4, 100.0, x_t, x_t1, 1, &mut r1);
-    let c2 = teen6::engine::engine_step_impl(&mut p2, &mut e2, &mut a2, WritebackRule::SR, true, 1e-4, 100.0, x_t, x_t1, 1, &mut r2, None);
+    let c2 = teen6::engine::engine_step_impl(&mut p2, &mut e2, &mut a2, WritebackRule::SR, true, 1e-4, 100.0, x_t, x_t1, 1, &mut r2, None, false);
     assert_eq!(c1.to_bits(), c2.to_bits(), "wrapper == impl(None)");
     assert_eq!(p1.w_hv.codes, p2.w_hv.codes, "wrapper == impl(None): Q-codes");
     assert_eq!(bits(&e1.h), bits(&e2.h), "state bits");
@@ -201,7 +201,7 @@ fn eprop_trace_hand_reference_two_units() {
     let mut rng = ChaCha8::from_u64_seed(1);
     let _ce = teen6::engine::engine_step_impl(
         &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 0.0, 0.0,
-        x_t, x_t1, 1, &mut rng, Some(&mut ctx),
+        x_t, x_t1, 1, &mut rng, Some(&mut ctx), false,
     );
     // ---- the trace comparisons (bit-exact)
     let hot = x_t as usize;
@@ -288,7 +288,7 @@ fn eprop_three_factor_exact_pipeline() {
     // moments are then exact).
     teen6::engine::engine_step_impl(
         &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 0.0, 0.0,
-        corpus[0], corpus[1], 1, &mut rng, Some(&mut ctx),
+        corpus[0], corpus[1], 1, &mut rng, Some(&mut ctx), false,
     );
     // the ctx's traces are now the LAW's post-step-1 values (the engine is the reference
     // for the recursion's own input state); snapshot them — the engine arm needs the
@@ -507,7 +507,7 @@ fn eprop_three_factor_exact_pipeline() {
     // the law's, and the realized core codes must equal the twin's exactly.
     let _ce2 = teen6::engine::engine_step_impl(
         &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 1.0, 1.0,
-        x_t, x_t1, 2, &mut rng, Some(&mut ctx),
+        x_t, x_t1, 2, &mut rng, Some(&mut ctx), false,
     );
     // (a) the traces: the engine's post-step recursion must equal the law's snapshot
     assert_eq!(bits(&ctx.eprop_tr_hv), bits(&exp_tr_hv), "ε̄_hv trace bits (2-unit law recursion)");
@@ -680,7 +680,7 @@ fn force_bout_stays_on_adam_path() {
         };
         teen6::engine::engine_step_impl(
             &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 1e-4, 100.0,
-            corpus[0], corpus[1], 1, &mut rng, ctx.as_mut(),
+            corpus[0], corpus[1], 1, &mut rng, ctx.as_mut(), false,
         );
         (params.b.to_vec(), params.b_out.to_vec())
     };
@@ -725,7 +725,7 @@ fn decoll_g_frozen_during_training() {
     for t in 0..100 {
         teen6::engine::engine_step_impl(
             &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 1e-4, 100.0,
-            corpus[t % 256], corpus[(t + 1) % 256], (t + 1) as u64, &mut rng, Some(&mut ctx),
+            corpus[t % 256], corpus[(t + 1) % 256], (t + 1) as u64, &mut rng, Some(&mut ctx), false,
         );
     }
     assert_eq!(bits(&ctx.g), bits(&g_before), "G byte-identical across 100 live engine steps (FROZEN)");
@@ -953,7 +953,7 @@ fn decoll_core_delta_is_eg_not_wout_t() {
     // the engine arm: the REAL step (engine_step_impl at η = 1, t = 1; fresh moments)
     let _ce = teen6::engine::engine_step_impl(
         &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 1.0, 1.0,
-        x_t, x_t1, 1, &mut rng, Some(&mut ctx),
+        x_t, x_t1, 1, &mut rng, Some(&mut ctx), false,
     );
     // the realized core codes == the e^G twin (the δ replacement is EXACT)
     assert_eq!(params.w_hv.codes, twin.w_hv.codes, "core W_hv: the e^G fed (NOT the W_outᵀ fed)");
@@ -1091,7 +1091,7 @@ fn decoll_adamax_swaps_readout_arm_only() {
     let mut ctx_a = teen6::annexc::TrackCtx::with_adamax(teen6::annexc::TrackCtx::decoll_new(n, 0xC3_A1));
     teen6::engine::engine_step_impl(
         &mut params_a, &mut exec_a, &mut adam_a, WritebackRule::RN, true, 1e-4, 100.0,
-        corpus[0], corpus[1], 1, &mut rng_a, Some(&mut ctx_a),
+        corpus[0], corpus[1], 1, &mut rng_a, Some(&mut ctx_a), false,
     );
     // arm B: the plain-Adam readout group (same decoll ctx WITHOUT with_adamax)
     let mut sm_b = SplitMix64::new(0xC3_A1);
@@ -1105,7 +1105,7 @@ fn decoll_adamax_swaps_readout_arm_only() {
     let mut ctx_b = teen6::annexc::TrackCtx::decoll_new(n, 0xC3_A1);
     teen6::engine::engine_step_impl(
         &mut params_b, &mut exec_b, &mut adam_b, WritebackRule::RN, true, 1e-4, 100.0,
-        corpus[0], corpus[1], 1, &mut rng_b, Some(&mut ctx_b),
+        corpus[0], corpus[1], 1, &mut rng_b, Some(&mut ctx_b), false,
     );
     // (1) the AdaMax swap is real: the readout W codes DIFFER (lr 1e-9 ≠ Adam's 1e-4×100)
     assert_ne!(params_a.w_out.codes, params_b.w_out.codes, "AdaMax != Adam on the readout rows (the substitution acts)");
@@ -1285,7 +1285,7 @@ fn savefile_roundtrip_of_a_track_run() {
     for t in 0..4 {
         teen6::engine::engine_step_impl(
             &mut params, &mut exec, &mut adam, WritebackRule::RN, true, 1e-4, 100.0,
-            corpus[t % 2], corpus[(t + 1) % 2], (t + 1) as u64, &mut rng, Some(&mut ctx),
+            corpus[t % 2], corpus[(t + 1) % 2], (t + 1) as u64, &mut rng, Some(&mut ctx), false,
         );
     }
     exec.n_tokens = 4;

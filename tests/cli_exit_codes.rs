@@ -30,8 +30,19 @@ fn exit_train_missing_source_is_1() {
 #[test]
 fn exit_train_bad_eta_is_1() {
     // source exists (BUILD_NOTES.md is present and long enough); η must be finite > 0
+    // Wave-F path strengthening (the pin was passing VACUOUSLY while BUILD_NOTES.md
+    // was absent — a missing --source also exits 1, so the eta path was unexercised;
+    // the file's restoration makes the η-validation path the reachable exit here):
+    // the code is still 1, and stderr must now name the config class. The eta-validation
+    // path lives in build_cfg (`--eta-core x` fails the finite->0 law → Err(1) →
+    // cmd_train's `config error (1)` line) — asserted below; §A.1: usage/config class.
     let out = bin().args(["train", "--source", "BUILD_NOTES.md", "--eta-core", "x"]).output().expect("spawn");
     assert_eq!(out.status.code(), Some(1));
+    let m = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        m.contains("config error"),
+        "the exit-1 must come from build_cfg's η-validation path (the config-class message); stderr: {m}"
+    );
 }
 
 #[test]

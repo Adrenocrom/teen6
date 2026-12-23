@@ -10,11 +10,19 @@
 
 pub mod u;
 pub mod matter;
+/// §6.5 cost accounting (paper §8 row set): the cost rows (bytes/param storage + data
+/// senses, MFLOPs/byte, wall-time/byte) + the P3 cost predicates (wave G2).
+pub mod cost;
+pub mod gpu;
 pub mod state_matter;
 pub mod model;
 pub mod engine;
 pub mod train;
 pub mod r_gate;
+/// §4.7 weight-matter ladder driver (wave H1): the gated mid-run upgrades R0→R1→R2 on
+/// the CPU V-A route + the §4.4 state-gate weight-stability coupling. Its D-VH registry
+/// carries the wave's interpretations (BUILD_NOTES §6 indexes the ids).
+pub mod ladder;
 pub mod gen;
 pub mod eval;
 pub mod damage;
@@ -23,6 +31,5 @@ pub mod savefile;
 pub mod vbytes;
 pub mod vb;
 pub mod annexc;
+pub mod calib;
 pub mod cli;
-// GPU port module wiring (§0): pack + K_rng now, K1-K10 in later phases.
-pub mod gpu;

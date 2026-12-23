@@ -187,6 +187,34 @@ pub struct Exec {
     /// §4.4 R_gate window counter: consecutive scheduled eval ticks the weight rung has sat
     /// at the SAME rung (window arm), 0 on any rung change/interrupt.
     pub r_gate_tick: u64,
+    // ---------------------------------------------------------------- wave H1 (§4.7):
+    // the weight-matter ladder's state (src/ladder.rs carries the D-VH registry).
+    /// §4.7 weight-matter rung (the ladder's single global knob; §4.1 uniformity — the
+    /// four matrix families W_hv/W_hh/W_inα/W_hhα move together; w_out stays R0, D-VH-1).
+    /// Mirrors params.w_hv.rung at every transition (the driver keeps them in lockstep).
+    pub weight_rung: Rung,
+    /// §4.7 G-weight window: consecutive scheduled eval ticks the weight rung has sat
+    /// at the SAME rung (the ladder's own counter; D-VH-10: it resets at exactly the
+    /// same interrupt sites as r_gate_tick and ONLY ITSELF at a weight transition).
+    pub w_gate_tick: u64,
+    /// §4.7/D-VH-7: true exactly while the ladder's carried G-CE reference belongs to a
+    /// REALIZED rung (a promotion consumed the window) — the realized-reference G-CE
+    /// violation class is the MANDATORY one-rung revert; the candidacy class is the
+    /// refuse-and-restart. Cleared at WGCERestart and at reverting to the bottom rung.
+    pub w_ref_realized: bool,
+    /// §4.7/D-VH-7: the ladder's carried G-CE reference (the candidacy's pre-transition
+    /// reference; the realized rung's reference after a promotion/revert). None until
+    /// the run's first scheduled eval tick (armed at the window's first tick).
+    pub w_gce_ref: Option<f64>,
+    /// §4.7/D-VH-5: the R0-ablation in-run reference — the CE recorded at the last
+    /// R0 eval tick (armed at every scheduled tick while the rung is R0); the R1→R2
+    /// parity extra consumes it (a forced-R1 start has none: the climb is refused).
+    pub w_r0_ref: Option<f64>,
+    /// §5.5 (wave D): the calibrated-θ echo, when this engine's savefile carries one
+    /// (Annex A.2 config echo, "[1] header: ... config echo (§5.5 calibrated θ, §7
+    /// fields)"). ABSENT on uncalibrated engines — the default path stays untouched
+    /// (D-D6: no savefile byte changes for a caller who never calibrates).
+    pub calibrated_theta: Option<crate::calib::Calibration>,
     /// §3.4 V-B (additive): true when the engine carries the RWKV-7 delta-rule state S_t
     /// (false in V-A; set by vb::train_stream_vb / vb_step and by savefile section [10]).
     pub vb: bool,
@@ -239,6 +267,15 @@ impl Exec {
             e_state_ema: 0.0,
             ce_decay_ema: f32::NAN,
             r_gate_tick: 0,
+            // wave H1 (§4.7): the ladder state — the default rung is the §7 start rung R0
+            // (the run's own --force-rung START is applied by the driver after construction;
+            // D-VH-9: a savefile load overrides all five fields per the WLAD tail + [1]).
+            weight_rung: Rung::R0,
+            w_gate_tick: 0,
+            w_ref_realized: false,
+            w_gce_ref: None,
+            w_r0_ref: None,
+            calibrated_theta: None, // §5.5 echo absent until a calibrated savefile is loaded (D-D6)
             vb: false,
             s_state: Vec::new(),
             s_q: Vec::new(),
