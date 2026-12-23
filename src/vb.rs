@@ -924,6 +924,11 @@ pub fn train_stream_vb(
         ladder_w_gate_tick: 0,
         ladder_events: 0,
         stuck_frac_last_window: 0.0,
+        // wave H2 (§5.4/D-VY-11): the V-B route never arms the young law (the "R0 only"
+        // posture, scope-refused at the CLI) — honest false/0s.
+        young_matter_armed_end: false,
+        young_matter_units_end: 0,
+        young_matter_a_young: 0,
     };
     (rep, params, exec)
 }

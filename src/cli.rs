@@ -367,12 +367,19 @@ common flags:
                       --hidden/--slab/--eval-every/--warmup/--variant beats it; the LR
                       pair is NEVER preset, §7 preset governance - logged one row)
   --matter-run R0    (§7 rung-column knob: R0 is the accepted explicit-default
-                      restatement (logged); R1/R2 are §4.7-gate-driven only and are
-                      REFUSED exit 1 - --force-rung remains the logged CLI override)
-  --young-matter     (§5.4 age-differentiated matter; opt-in per §7. REFUSED exit 1 in
-                      both arms: at the default R0 the §5.4 exception is "vacuous -
-                      there is no finer rung", and the per-unit rung read/write paths
-                      are the matter-ladder wave item; never a silently-vacuous knob)
+                      restatement (logged); R1/R2 arrive only via the §4.7 gates
+                      (the wave-H1 driver exists) and are REFUSED exit 1 as a START
+                      choice — --force-rung remains the logged CLI override)
+  --young-matter     (§5.4 age-differentiated matter maturity, default off, wave H2:
+                      units with age_act < A_young = 25,600 tokens [NEW-default,
+                      independent of --age-min] are held ONE RUNG FINER than the
+                      global rung while it is R1/R2; the §4.1-registered exception.
+                      Lawful on the CPU V-A train route at rung ≥ R1 (a --force-rung
+                      R1|R2 start or a train --load of an R1+ savefile): REFUSED
+                      exit 1 at R0 (the §5.4 vacuous law), on --variant vb, on
+                      --backend gpu, and on gates/damage/calibrate (train-session
+                      scope); a loaded young-matter savefile REQUIRES the flag
+                      (CLI-priority restatement of the persisted posture))
   --warmup N --cooldown-tokens N --age-min N   (§5.2/§5.3 growth thresholds in TOKENS;
                       defaults 65536/51200/25600; the warmup override logs one row at
                       the conjunct opening)
@@ -647,13 +654,13 @@ fn build_cfg(argv: &Argv) -> Result<TrainCfg, i32> {
             }
             "r1" | "r2" => {
                 eprintln!(
-                    "--matter-run: REFUSED — the §7 rung column words \"R1/R2 ONLY via the §4.7 gates (--force-rung is the logged CLI-priority override)\"; the §4.7 gate drivers are the wave-G matter-ladder item, so a mid-ladder rung start is not a present CLI surface — refused (exit 1), never a silent R0 start"
+                    "--matter-run: REFUSED — the §7 rung column admits ONLY R0 as a START choice (\"R1/R2 ONLY via the §4.7 gates (--force-rung is the logged CLI-priority override)\"); the §4.7 gate driver EXISTS (wave H1), so the refusal is the §7 column's start-choice law, not a missing surface — refused (exit 1), never a silent R0 start"
                 );
                 return Err(1);
             }
             _ => {
                 eprintln!(
-                    "--matter-run: value must be R0 (R1/R2 are §4.7 gate-driven, the wave-G ladder item) — got '{v}'"
+                    "--matter-run: value must be R0 (R1/R2 arrive only via the §4.7 gates; --force-rung remains the CLI-priority override) — got '{v}'"
                 );
                 return Err(1);
             }
@@ -735,39 +742,56 @@ fn build_cfg(argv: &Argv) -> Result<TrainCfg, i32> {
         cfg.gen_seed = v.parse::<u64>().map_err(|_| 1)?;
     }
     // the §5.4 validator runs LAST (the rung knobs are final here)
-    validate_young_matter(argv, &cfg)?;
+    validate_young_matter(argv, &mut cfg)?;
     Ok(cfg)
 }
 
-/// §5.4 opt-in validation (wave G1, D-G4): `--young-matter` is lawful ONLY where the
-/// §5.4 law can actually consume it — the global weight rung ≥ R1 AND a per-unit rung
-/// read/write path. Neither exists in the shipped crate (the §4.1 rung-uniformity law
-/// holds in every dequant/write path; the R1 matter itself arrives via the §4.7 gates,
-/// the wave-G ladder driver item). The §7 row: "--young-matter (§5.4), --k-split,
-/// --k-prune | off / 8 / 8". Refusal message names the §5.4 clause + the honest
-/// surface state (the R0-vacuous sentence is quoted so the law lives where the flag
-/// lives).
-fn validate_young_matter(_argv: &Argv, cfg: &TrainCfg) -> Result<(), i32> {
+/// §5.4 opt-in validation (wave H2, D-VY-1/D-VY-11): `--young-matter` is lawful on the
+/// CPU V-A route AT global rung ≥ R1 (the §5.4 sentence + the per-unit rung paths
+/// shipped with this wave), and REFUSED in every other posture:
+/// (a) R0 → the §5.4 vacuous law (the spec's own sentence — "there is no finer rung";
+///     now with the note the machinery EXISTS: the refusal is the vacuous-LAW refusal,
+///     not a missing-surface one);
+/// (b) V-B route → D-VY-11's scope refusal (§3.4/§2.3 row 4: V-B is the "R0 only"
+///     posture — the §5.4 law consumes rung ≥ R1, which V-B cannot carry);
+/// (c) GPU backend → D-VY-11's scope refusal (GPU_PORT_CONTRACT §5: the GPU stream
+///     fixes matter at its construction rung; a per-unit rung is a CPU mechanism);
+/// (d) a non-R0 rung on CPU V-A → ARM (the run logs the flag, the rung, A_young and
+///     the at-arm young count inside the driver's builder — D-VY-3's arm seam).
+fn validate_young_matter(_argv: &Argv, cfg: &mut TrainCfg) -> Result<(), i32> {
     if !cfg.young_matter {
         return Ok(());
     }
-    // THE REFUSAL LAW (both arms refuse — the honest surface state; wave G1, D-G4):
-    // at R0 the §5.4 exception is explicitly VACUOUS (the spec's own sentence); at a
-    // forced R1/R2 start the rung is ≥ R1 but the §5.4 per-unit rung READ/WRITE paths
-    // do not exist in any shipped dequant/writeback site (the §4.1 rung-uniformity law
-    // holds there) — and the §4.7 gate-driven ladder that produces real R1 matter is
-    // the wave-G driver item. A run with the flag silently inert (or silently vacuous)
-    // would be a fake-noop, not a consumed law — so the flag is refused loudly in both
-    // arms with the exact §5.4 wording.
-    let reason = if cfg.rung == Rung::R0 {
-        "the §5.4 law consumes the flag only when the global weight rung ≥ R1 (§5.4: \"only when the global weight rung ≥ R1\"; at the default R0 configuration \"the exception is vacuous — there is no finer rung\")"
-    } else {
-        "the rung is ≥ R1 as §5.4 requires, but the §5.4 per-unit rung lookup (§3.5 step-2 dequantize read + §4.3 unit-own-rung write) is the wave-G matter-ladder driver item; the §4.1 rung-uniformity law holds in every shipped read/write path"
-    };
+    // (b)/(c) the ROUTE refusals first (the track-flag annexc pattern: the routes the
+    // law cannot live on are refused BEFORE the rung law is consulted).
+    if cfg.variant_vb {
+        eprintln!(
+            "--young-matter: REFUSED — {} (D-VY-11)",
+            crate::ladder::LADDER_SCOPE_VB_MSG
+        );
+        return Err(1);
+    }
+    if _argv.value("--backend").as_deref() == Some("gpu") {
+        eprintln!(
+            "--young-matter: REFUSED — {} (D-VY-11)",
+            crate::ladder::YOUNG_SCOPE_GPU_MSG
+        );
+        return Err(1);
+    }
+    // (a) the R0-vACUOUS refusal (§5.4's own sentence, exact wording; the machinery's
+    // existence noted so the refusal reads as the LAW's, not a missing surface).
+    if matches!(cfg.rung, Rung::R0) {
+        eprintln!(
+            "--young-matter: REFUSED — the §5.4 law consumes the flag only when the global weight rung ≥ R1 (§5.4: \"only when the global weight rung ≥ R1\"; at the default R0 configuration \"the exception is vacuous — there is no finer rung\"). The machinery is implemented (the per-unit rung dispatch); the R0 refusal is the vacuous LAW."
+        );
+        return Err(1);
+    }
+    // (d) the ARM: the run consumes the flag at the CLI-priority rung (⇒ ≥ R1 here).
     eprintln!(
-        "--young-matter: refused — {reason}. The full §5.4 age-differentiated matter machinery lands with the wave-G ladder driver."
+        "--young-matter: ARMED (the §5.4 law at global rung {:?} — units with age_act < A_young = {} tokens [NEW-default, independent of --age-min; D-VY-2] are held one rung finer; the at-arm young count follows the driver's arm log)",
+        cfg.rung, crate::young::A_YOUNG
     );
-    Err(1)
+    Ok(())
 }
 
 /// §5.5 reproduce gate (wave D, D-D7): the --struct-theta law. The flag is a REPRODUCE
@@ -885,6 +909,13 @@ fn read_source(argv: &Argv) -> Result<Vec<u8>, i32> {
 /// prints the same row content; a `train --save` carries the θ into the §A.2 config echo
 /// via a subsequent calibrated run, D-D6).
 fn cmd_calibrate(argv: &Argv) -> i32 {
+    // wave H2 (§5.4/D-VY-1): --young-matter has no read on a calibration pass (the
+    // protocol measures the θ pair; the §5.4 matter law is a train-session concept,
+    // the same train-session scope the track flags and the gates/damage verbs keep).
+    if argv.present("--young-matter") {
+        eprintln!("calibrate: --young-matter is unavailable on a calibration pass (§5.5 measures the θ pair; the §5.4 matter law is a train-session concept: train only)");
+        return 1;
+    }
     let src = argv.value("--calibrate-source").or_else(|| argv.value("--source"));
     let src = match src {
         Some(p) => p,
@@ -1052,14 +1083,58 @@ fn cmd_train(argv: &Argv) -> i32 {
             }
             // CLI-priority × the savefile's rung (D-VH-8): an explicit --force-rung that
             // conflicts with the LOADED rung is refused (a matter rung is not a timer:
-            // honoring the flag would need a lossy load-time re-quantization OUTSIDE the
-            // §4.4/§4.7 gated transition mechanic; doing nothing would fake the noop).
+            // honoring the flag would need a load-time re-quantization (a lossy §4.2
+            // rewrite OUTSIDE the §4.4/§4.7 gated transition mechanic), and doing
+            // nothing would silently run the CLI's flag as a fake-noop).
             if cfg.force_rung && cfg.rung != state.0.w_hv.rung {
                 eprintln!(
                     "train --load: refused — the savefile's weight rung {:?} does not match the run's explicit --force-rung {:?} (§A.1 CLI-priority re-derives TIMERS, never matter through a lossy outside-the-gates re-quantization; resume at the savefile's rung without the mismatched flag or load the matching checkpoint)",
                     state.0.w_hv.rung, cfg.rung
                 );
                 return 1;
+            }
+        }
+        // ---- §5.4 (wave H2, D-VY-10): the loaded-young state's resume law. A savefile
+        // carrying the armed young state loaded WITHOUT --young-matter is REFUSED loudly
+        // (the §A.1 CLI-priority echo pattern — "--struct-theta-style: the flag restates
+        // the persisted posture"): never a silent young-rows-as-main treatment (it would
+        // corrupt every subsequent read — the young codes live ONLY in the §A.2 tail).
+        // A loaded young state WITH the flag resumES the persisted posture verbatim.
+        // The GPU/VB routes are refused ABOVE on the rung (a young file's rung is ≥ R1);
+        // the CPU V-A route is the ONLY lawful consumer.
+        if state.0.young.as_ref().map_or(false, |y| y.armed) {
+            if !cfg.young_matter {
+                eprintln!(
+                    "train --load: refused — the savefile carries the ARMED §5.4 young-matter state (the YNGM tail) but the run did not pass --young-matter (§A.1 CLI priority: the flag RESTATES the persisted posture, like --struct-theta; a young state resumed flag-less would silently treat its young rows as main matter and corrupt every read — never a silent posture mismatch)"
+                );
+                return 1;
+            }
+            // the rung the persisted posture rides must equal the file's rung (the
+            // D-VY-3 own_rung law; a hand-edited tail is the integrity class)
+            let fine = crate::young::own_rung(true, state.0.w_hv.rung);
+            let ym = state.0.young.as_ref().expect("armed");
+            if ym.tensors.as_ref().map_or(true, |t| t.rung_fine != fine) {
+                eprintln!(
+                    "train --load: savefile integrity failure — the YNGM tail's fine rung {:?} does not match the [1] rung's own_rung {:?} (exit 3)",
+                    ym.tensors.as_ref().map(|t| t.rung_fine), fine
+                );
+                return 3;
+            }
+            eprintln!(
+                "train --load (young matter): the persisted §5.4 posture resumes (A_young = {} tokens; the run's flag restates it)",
+                crate::young::A_YOUNG
+            );
+        } else if cfg.young_matter {
+            // a flag-on run loading a young-ABSENT savefile: the flag ARMS fresh at the
+            // LOADED rung (the same rung-entry law as a cold run's promotion into R1+;
+            // the loaded trackers drive the maturity seeding — the D-VY-3 arm seam).
+            // The R0 arm is the D-VH-8 mismatch class above (the CLI's non-R0-loaded
+            // surface); a loaded R0 with the flag is the vacuous law, refused below at
+            // c2's rung via validate_young_matter's START-rung R0 arm (the flag's rung).
+            if !matches!(state.0.w_hv.rung, crate::matter::Rung::R0) {
+                eprintln!(
+                    "train --load (young matter): the flag arms at the LOADED rung (the §5.4 rung-entry law; the loaded trackers seed the maturity)"
+                );
             }
         }
         println!("train --load (warm resume): {p} (the §A.1 law: m,v ← 0 on load; t/SR-seed/trackers from the file)");
@@ -1465,6 +1540,13 @@ fn cmd_gates(argv: &Argv) -> i32 {
         eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
         return 1;
     }
+    // wave H2 (§5.4/D-VY-1): --young-matter is a TRAIN-session concept (a growth/
+    // matter law of the streaming loop) — gates/damage run full-engine A/Bs on the
+    // DEFAULT (flag-free) engine; the flag has no read here (the track-flag precedent).
+    if argv.present("--young-matter") {
+        eprintln!("--young-matter: unavailable for gates/damage (§5.4 age-differentiated matter is a train-session concept: train only)");
+        return 1;
+    }
     let cfg = match build_cfg(argv) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1628,6 +1710,12 @@ fn cmd_damage(argv: &Argv) -> i32 {
     // Annex C scope (D-A14): the gates/damage track refusal (train-session scope).
     if ["--track-eprop", "--track-force", "--track-decoll"].iter().any(|f| argv.present(f)) {
         eprintln!("--track-: Annex C learning tracks are unavailable for gates/damage (train-session scope: train only)");
+        return 1;
+    }
+    // wave H2 (§5.4/D-VY-1): --young-matter is a TRAIN-session concept (the gates/
+    // damage track-flag precedent; the streaming-loop law has no read here).
+    if argv.present("--young-matter") {
+        eprintln!("--young-matter: unavailable for gates/damage (§5.4 age-differentiated matter is a train-session concept: train only)");
         return 1;
     }
     let cfg = match build_cfg(argv) {

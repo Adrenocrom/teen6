@@ -556,9 +556,11 @@ fn age_min_threshold_tracker_clear_and_reset_trackers_law() {
 
 /// The §7 rung-column law: --matter-run R0 is the accepted explicit-default restatement
 /// (byte-identical to the plain run modulo the logged row); R1/R2 are REFUSED exit 1
-/// ("R1/R2 only via §4.7 gates"; never a silent R0 start); --young-matter is refused in
-/// BOTH arms (the §5.4 law needs the R1+ per-unit rung paths — the wave-G ladder item;
-/// a silently-vacuous or silently-inert flag is not a consumed law).
+/// ("R1/R2 only via §4.7 gates"; never a silent R0 start — the post-H1 reason refresh
+/// names the EXISTING driver, the §7 start-choice law unchanged); --young-matter at R0
+/// is refused exit 1 with the §5.4 VACUOUS wording (the D-VY-1 law, now with the
+/// machinery-existence note); the ARMED posture is proven at the wave-H2 lib pins
+/// (src/young.rs) and the CLI-arm surface in tests/cli_young.rs.
 #[test]
 fn matter_run_r0_r1_r2_and_young_matter_laws() {
     let corpus = corpus();
@@ -579,7 +581,7 @@ fn matter_run_r0_r1_r2_and_young_matter_laws() {
         String::from_utf8_lossy(&r0.stdout),
         "the R0 restatement's report must be byte-identical to the plain run"
     );
-    // (b) R1/R2: refused with the §7 semantics
+    // (b) R1/R2: refused with the §7 semantics (the refreshed post-H1 reason)
     for r in ["r1", "R2"] {
         let out = bin()
             .args(["train", "--source", &corpus, "--max-tokens", "64", "--hidden", "8", "--slab", "2", "--matter-run", r])
@@ -597,27 +599,16 @@ fn matter_run_r0_r1_r2_and_young_matter_laws() {
         .expect("spawn");
     assert_eq!(bad.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("value must be R0"));
-    // (d) --young-matter: refused on the default rung (the §5.4 vacuous-R0 sentence)...
+    // (d) --young-matter at the DEFAULT R0: refused exit 1 — the §5.4 vacuous LAW
+    // (wave H2 refreshed the wording: the machinery exists; the R0 refusal is the law).
     let ym = bin()
         .args(["train", "--source", &corpus, "--max-tokens", "64", "--hidden", "8", "--slab", "2", "--young-matter"])
         .output()
         .expect("spawn");
-    assert_eq!(ym.status.code(), Some(1), "--young-matter at the default rung must be refused (D-G4)");
+    assert_eq!(ym.status.code(), Some(1), "--young-matter at the default rung must be refused (the §5.4 vacuous law)");
     let m = String::from_utf8_lossy(&ym.stderr);
-    assert!(m.contains("--young-matter: refused"));
+    assert!(m.contains("--young-matter: REFUSED"));
     assert!(m.contains("vacuous"), "the §5.4 R0-vacuous sentence in the refusal: {m}");
-    // ... and refused on a FORCED R1 start (the per-unit rung paths are the wave-G item)
-    let ym2 = bin()
-        .args([
-            "train", "--source", &corpus, "--max-tokens", "64", "--hidden", "8", "--slab", "2",
-            "--force-rung", "R1", "--young-matter",
-        ])
-        .output()
-        .expect("spawn");
-    assert_eq!(ym2.status.code(), Some(1), "--young-matter at a forced R1 start must be refused (the §5.4 read/write paths are wave-G)");
-    let m2 = String::from_utf8_lossy(&ym2.stderr);
-    assert!(m2.contains("per-unit rung lookup"), "the §5.4 read-path law in the refusal: {m2}");
-    assert!(m2.contains("wave-G"), "the honest surface state: {m2}");
     // (e) young-matter's missing-value class: the §7 row is BARE (a value is refused by
     // the missing-value law, not silently swallowed)
     let ymv = bin()

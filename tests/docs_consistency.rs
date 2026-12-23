@@ -22,7 +22,7 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
     // the Annex C registry D-A1..D-A16 (src/annexc.rs), the damage registry D-C1..C10
     // (src/damage.rs), the calibration registry D-D1..D-D10 (src/calib.rs) and the
     // parser-honesty note D-E2 (tests/parser_honesty.rs).
-    const IDS: [&str; 78] = [
+    const IDS: [&str; 95] = [
         "D-alpha",
         "D-twn",
         "D-init",
@@ -43,6 +43,10 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
         // wave H1 (§4.7 ladder driver; the registry lives in src/ladder.rs)
         "D-VH-1", "D-VH-2", "D-VH-3", "D-VH-4", "D-VH-5", "D-VH-6", "D-VH-7", "D-VH-8",
         "D-VH-9", "D-VH-10", "D-VH-11", "D-VH-12", "D-VH-13", "D-VH-14",
+        // wave H2 (§5.4 young matter; the registry lives in src/young.rs)
+        "D-VY-1", "D-VY-2", "D-VY-3", "D-VY-3a", "D-VY-4", "D-VY-4a", "D-VY-5",
+        "D-VY-6", "D-VY-7", "D-VY-7a", "D-VY-8", "D-VY-9", "D-VY-9b", "D-VY-10",
+        "D-VY-11", "D-VY-12", "D-VY-13",
     ];
     let mut missing: Vec<&str> = Vec::new();
     for id in IDS {

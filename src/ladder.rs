@@ -232,6 +232,12 @@ pub const LADDER_SCOPE_VB_MSG: &str =
 pub const LADDER_SCOPE_GPU_MSG: &str =
     "--backend gpu: the §4.7 weight-matter ladder is scope-refused on the GPU route (GPU_PORT_CONTRACT §5: the GPU stream fixes matter at its construction rung; the gated upgrades are the CPU V-A driver)";
 
+/// The wave-H2 young-matter route-scope refusal texts (D-VY-11; same law family).
+pub const YOUNG_SCOPE_VB_MSG: &str =
+    "--variant vb: --young-matter is scope-refused on the V-B route (§3.4/§2.3-row-4: V-B is the \"R0 only\" posture — the §5.4 exception consumes global rung ≥ R1, which V-B cannot carry)";
+pub const YOUNG_SCOPE_GPU_MSG: &str =
+    "--backend gpu: --young-matter is scope-refused on the GPU route (GPU_PORT_CONTRACT §5: the GPU stream fixes matter at its construction rung — a per-unit rung is a CPU mechanism)";
+
 /// The §4.4 G-weight coupling read the state gate consumes at each promotion moment
 /// (D-VH-3): the weight rung has sat at the same rung for the full window, or the
 /// ladder is at its top rung (its own hygiene zeroing is a mirror of r_gate's).
@@ -244,6 +250,13 @@ pub fn ladder_weight_stable(exec: &Exec) -> bool {
 /// re-deriving the per-(row, slab) scales from the dequantized values. Scales are
 /// NEVER inherited (§5.2 rule 6's law applied at the transition). W_out stays R0
 /// (D-VH-1); biases/adam/state untouched.
+///
+/// Wave H2 (D-VY-9, §5.4×§4.7): with a YOUNG population riding the params (the
+/// `--young-matter` machinery), the SAME law moves BOTH populations — the matured
+/// (main) tensors at `target` above, and the young tensors at the (target − 1) rung
+/// ("one rung finer", §5.4) via the young.rs `retune_ladder` (the young population's
+/// fp16 content dequantizes → the §4.2 re-derivation at the fine rung). The flag-off
+/// path (no young state) is the pre-wave H1 body, byte-identical.
 pub fn promote_weights(params: &mut Params, target: Rung) {
     for slot in 0..4 {
         let t: &mut WTensor = match slot {
@@ -260,6 +273,25 @@ pub fn promote_weights(params: &mut Params, target: Rung) {
         }
         *t = nw;
     }
+    // ---- wave H2 (D-VY-9): the young population follows the ladder transitions.
+    // (A REVERT's demotion of the young rows is lossy like D-VH-13 — the registered
+    // cost of the downward direction; the registered young.rs header carries the law.)
+    if let Some(young) = params.young.as_mut() {
+        young.retune_ladder(target);
+    }
+}
+
+/// Wave H2 (§5.4/D-VY-9, test-side helper): the MAIN-half of a ladder transition for
+/// ONE family given the pre-transition dequantized values — exactly the §4.2/D-VH-12
+/// law `promote_weights` applies to the main tensors (the module pins drive this to
+/// separate the main-population's law from the young-population's law).
+pub fn promote_weights_family_only(main: &mut WTensor, deq_before: &[f32], target: Rung) {
+    let (rows, cols, slab) = (main.rows, main.cols, main.slab);
+    let mut nw = WTensor::new(rows, cols, slab, target);
+    for r in 0..rows {
+        nw.quantize_row(r, &deq_before[r * cols..(r + 1) * cols]);
+    }
+    *main = nw;
 }
 
 /// One scheduled-tick consultation of the weight-matter ladder (§4.7 table).

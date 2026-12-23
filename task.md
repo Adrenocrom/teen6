@@ -1,19 +1,19 @@
 # task.md — teen6 spec v6.0 completion backlog
 
  Last updated: 2026-12-22 (post gap-audit; successor of the V-B + Annex C build waves; gap-audit
-waves 0/A/B/C/D/E/F/G1/G2 ALL COMPLETE — backlog complete)
-Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–G2 sit in
+waves 0/A/B/C/D/E/F/G1/G2 complete; wave H (H1+H2) COMPLETE — ladder driver + young matter landed)
+Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–H2 sit in
 the working tree UNCOMMITTED (per-wave messages + file split in the ledger below; only wave G2's
 message survives in .git/COMMIT_EDITMSG; the host's snapshot commits stopped at `99145dd`).
-Build state: `cargo build` clean at exactly the 9 pre-existing benign lints (wave-C disclosure:
-−1 vs the earlier "10" row — the rewired p4_h's own unused-mut disappeared with the defect it
-was flagged in). **234/234 tests green** (78 lib + 27 annexc + 9 calib_cli + 9 behavior_programs
-+ 10 vb + 13 cli + 14 cli_knobs + 10 parser_honesty + 3 ci_gpu_gate + 8 gpu_batched_stream +
-8 gpu_closeout + 12 gpu_codegen + 2 gpu_drift_trace + 5 gpu_engine_parity + 2 gpu_ladder_climb +
-4 gpu_rung_parity + 3 docs_consistency + 2 damage_replay + 3 reference + 7 savefile + 1 smoke +
-2 eval + 2 gen; post-wave-G2 count, all wave pins re-executed by the supervisor on hardware).
+Build state: `cargo build` clean at exactly the 9 pre-existing benign lints. **273/273 tests green**
+(supervisor-tallied post-H2 full suite: 104 lib + 27 annexc_tracks + 9 behavior + 9 calib_cli +
+10 vb + 13 cli_exit + 15 cli_knobs + 5 cli_ladder + 7 cli_young + 10 parser_honesty + 3 ci_gpu_gate
++ 8 gpu_batched_stream + 8 gpu_closeout + 12 gpu_codegen + 2 gpu_drift_trace + 5 gpu_engine_parity
++ 2 gpu_ladder_climb + 4 gpu_rung_parity + 3 docs_consistency + 2 damage_replay + 3 reference + 7
+savefile + 1 smoke + 2 eval + 2 gen; rt3 GPU ladder climb 212s hardware-executed).
 All GPU pins hardware-executed on the RX 9070 XT (RADV GFX1201, Vulkan); `TEEN6_REQUIRE_GPU=1`
-hard-gates.
+hard-gates. NOTE: the wave-H2 report's "271/256" figures were miscounted — true pre-H2 baseline
+258 (H1-verified tally), true post-H2 count 273 (+15: 8 young::tests + 7 h2_* CLI pins).
 
 ## Commit ledger (per-wave staged messages; .git/COMMIT_EDITMSG holds only the LAST)
 The environment's checkpoint commits stopped at `99145dd` ("update"); waves A–D were executed by
@@ -58,6 +58,7 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
 2. **Weight-matter ladder dead above R0.** Weight rung hardcoded R0 (`src/r_gate.rs`,
    D-rgate-weights note). R1 int8 / R2 TWN laws + GPU rung kernels exist and are unit-test-pinned
    but unreachable by driver/CLI; §4.7 weight-rung gated upgrades never happen in a real run.
+   **[CLOSED by wave H1, 2026-12-22 — see the Wave H ledger block; src/ladder.rs + WLAD tail.]**
 
 3. **`--force-rung` is a stub.** `src/cli.rs:211-213` prints the §4.7 interrupt log line, parses no
    value, resets no TrainCfg/r_gate state. §A.1 override law unimplemented.
@@ -69,6 +70,8 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
 
 5. **§5.4 `--young-matter`: absent entirely.** grep "young" → comment-only; per-unit rung lookup
    does not exist in any dequant path.
+   **[CLOSED by wave H2, 2026-12-22 — see the Wave H ledger block; src/young.rs + YNGM tail;
+   CPU V-A route (GPU/V-B scope-refused); P5-flagged-run harness remains open posture.]**
 
 6. **§6.3 replay F(d): skeleton only.** `ReplayStore`/`forgetting_curve` (`src/gates.rs:182-205`)
    have ZERO callers. Damage benchmark builds FRESH UNTRAINED models per event
@@ -347,6 +350,50 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
       NOT DONE here (out of scope by the wave law): the §4.7 ladder driver
       (--matter-run R1/R2 + --young-matter refusals STAY as G1 set them),
       GPU-Annex residuals, the measured-VRAM-peak instrument (harness-law 7).
+
+## Wave H (2026-12-22): §4.7 ladder driver + §5.4 young matter — COMPLETE, supervisor-verified
+- **H1** msg: `H1: §4.7 weight-matter ladder driver (R0→R1→R2 gated mid-run) + §4.4 state-gate weight-stability coupling`
+  files: src/ladder.rs (NEW; D-VH-1..14 registry + 11 module pins), src/model.rs (5 additive Exec
+  fields: weight_rung, w_gate_tick, w_ref_realized, w_gce_ref, w_r0_ref), src/r_gate.rs (new
+  weight_stable precondition param; promotion blocked when unsatisfied, window NOT reset),
+  src/train.rs (driver wiring at every shared interrupt-reset site; per-window stuck measurement;
+  7 new pins), src/savefile.rs (optional 32-B WLAD tail: [b"WLAD"][u64 w_gate_tick][u32 flags:
+  bit0 realized, bit1 gce_ref, bit2 r0_ref][u64 ref][u64 r0_ref] — written ONLY when a promotion
+  was realized; pre-wave files load; default-path saves byte-identical, STEP-0 hash 60,908 B /
+  FNV-1a 0x39818b7f pinned), src/cli.rs (route refusals + CLI-priority × loaded-rung law), src/vb.rs
+  + src/gpu/* (route invariants; GPU weight_stable = true per GPU_PORT_CONTRACT §5), tests/cli_ladder.rs
+  (NEW, 5 pins), tests/cli_knobs.rs (+1 hash pin), tests/docs_consistency.rs (64→78 ids),
+  BUILD_NOTES/README status rows. D-VH-3: weight_stable = (w_gate_tick ≥ 16) || rung==R2; forced-R1
+  counts its own 16 in-run ticks; a ladder G-CE restart resets the window. Verdict gap #2 CLOSED.
+  +24 pins (234→258; post-H1 tally later corrected to 256 by the H2 agent's inventory recount
+  — see NOTE below).
+- **H2** msg: `H2: §5.4 age-differentiated matter maturity (young matter) — per-unit rung dispatch + YNGM persistence`
+  files: src/young.rs (NEW ~1160 lines; D-VY-1..13 registry + 8 lib pins), src/engine.rs (step-2
+  dequant + step-5 writeback dispatch through the young state; unarmed path = pre-wave body
+  bit-for-bit; structural-tick maturation + mitosis born-young, draw-free post-pass),
+  src/model.rs (Params.young: Option<YoungState> + row_dequant/row_dequant_family dispatch),
+  src/eval.rs (forward_ce/next_state read dispatch), src/train.rs (arming, run-log,
+  ladder-transition hooks, +3 additive report fields), src/savefile.rs (optional YNGM tail:
+  [b"YNGM"][u32 flags bit0 armed][u64 mat_len][mat_len × u8 young-bitset][u32 fam_count=4]
+  [4 × [u64 len][codes][u64 len][alpha]] — armed-only, after WLAD; flagless load of an armed
+  file REFUSED exit 1 per the --struct-theta echo-priority pattern), src/ladder.rs
+  (promote_weights moves BOTH populations; young lands at R_new − 1; revert-to-R0 merges
+  bit-exactly + disarms), src/cli.rs (validate_young_matter rewritten: R0 → vacuous-law refusal;
+  V-B/GPU/gates/damage/calibrate → loud refusals; R1+ CPU → armed log; --matter-run message
+  refresh), tests/cli_young.rs (NEW, 7 pins), docs_consistency 78→95 ids.
+  Verdict gap "—young-matter machinery missing" CLOSED (CPU V-A; P5-flagged-run harness NOT built
+  = remaining posture per D-VY-12).
+  KEY LAWS REGISTERED: storage rows ARE output channels per §4.2 + §5.2 rule 1's copy convention
+  (unit c's incoming edges = row c in all four families; the per-token `W_hv[c, x_t]` column read
+  lives inside unit c's own row loop — no cross-unit column mixing exists in the shipped step);
+  A_YOUNG = 25,600 STANDS ALONE (does NOT track --age-min; §8.4 prices it as its own constant).
+  +15 pins. SUPERVISOR MEASURED FULL SUITE: **273/273 green** (NOT the reported "271"; the H2
+  agent's "256 measured pre-H2" baseline was also wrong — true pre-H2 = 258 per the H1-verified
+  tally; report arithmetic error only, artifact fully green).
+- Wave H verdict: the last two functional spec gaps (ladder driver, young matter) are CLOSED on
+  the CPU V-A route. Remaining knowns: GPU/V-B ladder+young dispatches (scope-refused by law),
+  §6.4 P5 mitosis-vs-fixed-size harness, measured-VRAM-peak instrument, GPU Annex residuals,
+  GPU throughput wall, commit-backlog for waves 0–H2.
 
 ## Standing residual
 GPU throughput (0.36× CPU wall; ~43-dispatch host wall; stream ceiling ≈ 4.7k tokens at config #1)

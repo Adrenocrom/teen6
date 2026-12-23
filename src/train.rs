@@ -5,7 +5,7 @@
 //! tick (BLK-9); maintains the §6.4 P2 stuck instrumentation (changed-code ratio over the
 //! writeback sweep) and the ‖W_out‖₁ P1 instrument (M-2).
 
-use crate::engine::{structural_tick, structural_tick_bounded, GrowthBounds, TEVO, TWARM};
+use crate::engine::{structural_tick, structural_tick_bounded, structural_tick_young, structural_tick_bounded_young, GrowthBounds, TEVO, TWARM};
 use crate::eval::{EvalTick, sustained_escape, sustained_escape_tick};
 use crate::matter::WritebackRule;
 use crate::matter::Rung;
@@ -304,6 +304,17 @@ pub struct TrainReport {
     /// window (the writeback-sweep deltas of the most recent interval; 0.0 when the run
     /// completed no tick; NaN-never: routes without the ladder driver report 0.0).
     pub stuck_frac_last_window: f64,
+    // -------------------------------------------------------------------- wave H2
+    /// §5.4 (wave H2): the run's `--young-matter` posture at end of run (false on
+    /// every default-path run — the flag-off 17-row report remains untouched; the
+    /// field is additive and never printed by the CLI outside an armed run's block).
+    pub young_matter_armed_end: bool,
+    /// §5.4 (wave H2): the young-unit count at end of run (0 when unarmed — the
+    /// vacuous law; the arm/maturation/disarm line set logs the mid-run shape).
+    pub young_matter_units_end: usize,
+    /// §5.4 (wave H2/D-VY-2): the A_young the run consumed (the registered constant —
+    /// the honest echo of the [NEW-default] constant's value; 0 when unarmed).
+    pub young_matter_a_young: u32,
 }
 
 /// Logit-space L1 of W_out (§6.4 P1 instrument; ‖W_out‖₁ over dequantized values).
@@ -392,6 +403,19 @@ pub fn train_stream_g(
     // law: the CLI --force-rung overrides it, the §4.7 gates climb it mid-run; the
     // ladder state otherwise rests at its defaults).
     exec.weight_rung = cfg.rung;
+    // wave H2 (§5.4/D-VY-1): the CLI's arming law — with cfg.young_matter the run ARMS
+    // at rung ≥ R1 (validate_young_matter refuses exit 1 at R0, so a train
+    // --young-matter run reaching the driver is always ≥ R1; this driver-side guard
+    // keeps the honest refusal at the lib surface too). At the §7 default R0 (and any
+    // unarmed flag-off run) params.young stays None — the pre-wave layout, byte-law.
+    if cfg.young_matter {
+        if matches!(cfg.rung, Rung::R0) {
+            eprintln!("--young-matter: refused — the §5.4 law consumes the flag only when the global weight rung ≥ R1 (§5.4: at the default R0 configuration \"the exception is vacuous — there is no finer rung\")");
+            std::process::exit(1);
+        }
+        let (young, _count) = crate::young::YoungState::arm(&params, &exec, quiet);
+        params.young = Some(young); // (YoungState::arm logged its arm line when !quiet)
+    }
     if let Some(m) = cfg.state_rung_override {
         if m != StateMatter::Fp32 {
             // §4.7: a matter-ladder manual override is a logged unscheduled G-weight interrupt.
@@ -651,9 +675,35 @@ pub fn train_stream_g(
             let noops_before = exec.birth_limited_noops;
             let t_now = base_t + (t as u64) + 1;
             let (b, p_) = if bounds_eq_default {
-                structural_tick(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng)
+                // wave H2 (§5.4/D-VY-8): the young-aware tick drives the armed state
+                // (a None stays the pre-wave call, byte-identical)
+                let mut young_taken = params.young.take();
+                match young_taken.as_mut() {
+                    Some(ys) => {
+                        let (bb, pp) = structural_tick_young(&mut params, ys, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng);
+                        params.young = young_taken;
+                        (bb, pp)
+                    }
+                    None => {
+                        let r = structural_tick(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng);
+                        params.young = young_taken;
+                        r
+                    }
+                }
             } else {
-                structural_tick_bounded(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng, &bounds)
+                let mut young_taken = params.young.take();
+                match young_taken.as_mut() {
+                    Some(ys) => {
+                        let (bb, pp) = structural_tick_bounded_young(&mut params, ys, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng, &bounds);
+                        params.young = young_taken;
+                        (bb, pp)
+                    }
+                    None => {
+                        let r = structural_tick_bounded(&mut params, &mut exec, cfg.theta_split, cfg.theta_prune, t_now, struct_salt, step_rng, &bounds);
+                        params.young = young_taken;
+                        r
+                    }
+                }
             };
             // ---- §A.1 (D-G6, wave G1): the reset-knob events were applied AT THE LOAD
             // POINT (the resume splice; §A.1's "--load never resets t ... unless
@@ -669,6 +719,22 @@ pub fn train_stream_g(
             }
             births_t += b as u64;
             prunes_t += p_ as u64;
+            // ---- wave H2 (D-VY-7): the maturation run-log row (ONE line per
+            // structural tick THAT MIGRATED units; the young state's last_migrated
+            // is the per-tick count). Quiet-mode aware like the H1 ladder lines.
+            if let Some(ys) = &params.young {
+                if ys.armed && ys.last_migrated > 0 {
+                    let mline = format!(
+                        "young-matter maturation: units={} (the §4.2 law: the young rows dequantize and re-quantize at the global rung with FRESH per-(row, slab) scales — §5.2 rule 6's law; young remaining {})",
+                        ys.last_migrated,
+                        ys.young_count()
+                    );
+                    struct_run_log.push(mline.clone());
+                    if !quiet {
+                        eprintln!("{mline}");
+                    }
+                }
+            }
             // D5 (§5.2): EVERY structural tick is logged to the run log (persisted;
             // noop_pool = this tick's fire-limited no-ops, cum_noops = the cumulative
             // persisted counter). The stdout aggregate stays end-of-run (law > spam).
@@ -804,6 +870,40 @@ pub fn train_stream_g(
                     }
                 }
                 ladder_block_logged = ladder_is_block;
+                // ---- wave H2 (§5.4/D-VY-1/D-VY-8): the ladder-transition young hooks.
+                // (a) the flag-on ENTRY into R1+ (a gate-driven promotion; a
+                //     --force-rung start armed at construction): the young tensors are
+                //     allocated at the (rung − 1) rung and seeded from the trackers.
+                // (b) the revert TO R0: the exception is VACUOUS — the young rows merge
+                //     into the unified R0 (bit-exact) and the state DISARMS.
+                if cfg.young_matter {
+                    match exec.weight_rung {
+                        Rung::R1 | Rung::R2 => {
+                            if params.young.is_none() {
+                                let (young, _count) = crate::young::YoungState::arm(&params, &exec, quiet);
+                                params.young = Some(young);
+                                let line = format!(
+                                    "young-matter: armed at the §4.7 promotion (global rung {:?}; A_young = {} tokens [NEW-default])",
+                                    exec.weight_rung, crate::young::A_YOUNG
+                                );
+                                struct_run_log.push(line.clone());
+                                if !quiet {
+                                    eprintln!("{line}");
+                                }
+                            }
+                        }
+                        Rung::R0 => {
+                            if let Some(mut ys) = params.young.take() {
+                                ys.merge_into_main_and_disarm(&mut params);
+                                let line = "young-matter: DISARMED at the §4.7 revert to R0 (the §5.4 exception is vacuous at R0 — the young rows merged into the unified FP16 matter; the flag-off layout restored)".to_string();
+                                struct_run_log.push(line.clone());
+                                if !quiet {
+                                    eprintln!("{line}");
+                                }
+                            }
+                        }
+                    }
+                }
             }
             held_ce_prev = Some(et.ce as f64);
             // P1 window guard (M-2): the FIRST sustained escape must complete within 2^21
@@ -913,6 +1013,10 @@ pub fn train_stream_g(
         ladder_w_gate_tick: exec.w_gate_tick,
         ladder_events,
         stuck_frac_last_window: last_stuck_window,
+        // ---- wave H2 (§5.4): the young-matter posture echo (additive; flag-off 0/false).
+        young_matter_armed_end: params.young.as_ref().map_or(false, |y| y.armed),
+        young_matter_units_end: params.young.as_ref().map_or(0, |y| y.young_count()),
+        young_matter_a_young: if params.young.as_ref().map_or(false, |y| y.armed) { crate::young::A_YOUNG } else { 0 },
         // ---- wave G2 (D-G2b/D-G2e): the §6.5 measured + computed cost rows.
         cost_measured: Some(measured),
         cost_rows: cost_rows_print,

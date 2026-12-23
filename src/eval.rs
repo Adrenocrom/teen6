@@ -127,16 +127,16 @@ pub fn forward_ce(params: &Params, h: &[f32], x_t: u8, x_t1: u8) -> f32 {
         let mut s = 0.0f32;
         let mut ga = 0.0f32;
         for j in 0..256 {
-            let w = params.w_hv.dequant(r, j);
-            let wa = params.w_ina.dequant(r, j);
+            let w = params.row_dequant(0, r, j);
+            let wa = params.row_dequant(2, r, j);
             if oh[j] != 0.0 {
                 s += w;
                 ga += wa;
             }
         }
         for j in 0..n {
-            s += params.w_hh.dequant(r, j) * h[j];
-            ga += params.w_hha.dequant(r, j) * h[j];
+            s += params.row_dequant(1, r, j) * h[j];
+            ga += params.row_dequant(3, r, j) * h[j];
         }
         cand[r] = (g2 * (s + crate::u::f16_to_f32(params.b[r]))).tanh();
         gate[r] = crate::u::sigmoid(ga + crate::u::f16_to_f32(params.b[r]));
@@ -179,13 +179,13 @@ pub fn next_state(params: &Params, h: &[f32], x_t: u8) -> Vec<f32> {
         let mut ga = crate::u::f16_to_f32(params.b[r]);
         for j in 0..256 {
             if oh[j] != 0.0 {
-                s += params.w_hv.dequant(r, j);
-                ga += params.w_ina.dequant(r, j);
+                s += params.row_dequant(0, r, j);
+                ga += params.row_dequant(2, r, j);
             }
         }
         for j in 0..n {
-            s += params.w_hh.dequant(r, j) * h[j];
-            ga += params.w_hha.dequant(r, j) * h[j];
+            s += params.row_dequant(1, r, j) * h[j];
+            ga += params.row_dequant(3, r, j) * h[j];
         }
         let cand = (crate::engine::GAMMA_CAND * s).tanh();
         let gate = crate::u::sigmoid(ga);

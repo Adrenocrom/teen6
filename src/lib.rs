@@ -23,6 +23,11 @@ pub mod r_gate;
 /// the CPU V-A route + the §4.4 state-gate weight-stability coupling. Its D-VH registry
 /// carries the wave's interpretations (BUILD_NOTES §6 indexes the ids).
 pub mod ladder;
+/// §5.4 age-differentiated matter maturity (wave H2): the `--young-matter` per-unit
+/// rung dispatch on the CPU V-A route (units with age_act < A_young held one rung
+/// finer than the global rung — THE §4.1-registered exception). Its D-VY registry
+/// carries the wave's interpretations (BUILD_NOTES §6 indexes the ids).
+pub mod young;
 pub mod gen;
 pub mod eval;
 pub mod damage;

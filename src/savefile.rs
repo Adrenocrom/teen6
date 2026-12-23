@@ -177,6 +177,40 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMome
         put_u64(&mut s6, exec.w_r0_ref.unwrap_or(0.0_f64).to_bits());
         debug_assert_eq!(s6.len() % 1, 0); // (the tail is 32 B on top of the prior layout)
     }
+    // -- §5.4 wave-H2 OPTIONAL young-matter tail (D-VY-10, crate::savefile the YNGM
+    // block): written EXACTLY when the young matter was ARMED at save time — every
+    // default-path save (unarmed) keeps the exact H1-era [6] layout (the D-VH-9
+    // absence law re-established here). Shape: [b"YNGM"][u32 flags (bit0 armed;
+    // bits 1.. reserved ZERO)][u64 mat_len][mat_len × u8 young-bitset (bit set =
+    // young)][u32 fam_count = 4][for fam in 0..4: [u64 codes_len][codes][u64
+    // alpha_len][alpha]] — the codes/alpha payloads are the full-shape young
+    // tensors' VERBATIM byte arrays (the §A.2 little-endian law; the young tensor
+    // byte layouts match matter.rs's row-major conventions at the fine rung).
+    if let Some(ym) = &params.young {
+        if ym.armed {
+            s6.extend_from_slice(crate::young::YOUNG_MAGIC);
+            put_u32(&mut s6, crate::young::YOUNG_FLAG_ARMED);
+            let n = params.nh;
+            put_u64(&mut s6, ((n + 7) / 8) as u64);
+            let mut bitset = vec![0u8; (n + 7) / 8];
+            for (c, m) in ym.mature.iter().enumerate() {
+                if !*m {
+                    bitset[c / 8] |= 1 << (c % 8); // bit set = YOUNG
+                }
+            }
+            s6.extend_from_slice(&bitset);
+            put_u32(&mut s6, 4); // fam_count
+            if let Some(yt) = &ym.tensors {
+                for idx in 0..4 {
+                    let t = yt.slot_ref(idx);
+                    put_u64(&mut s6, t.codes.len() as u64);
+                    s6.extend_from_slice(&t.codes);
+                    put_u64(&mut s6, t.alpha.len() as u64);
+                    s6.extend_from_slice(&t.alpha);
+                }
+            }
+        }
+    }
     section(&mut out, 6, &s6);
 
     // [7] SR seed + t + eval carve metadata (start offset + seed chain)
@@ -455,6 +489,64 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
             if rung == Rung::R0 {
                 exec.w_ref_realized = false;
             }
+        }
+        // -- §5.4 wave-H2 OPTIONAL young-matter tail (D-VY-10): present exactly when
+        // the writer armed the flag; ABSENT on every pre-wave/H1-era file and on
+        // every default-path save (byte law). Shape matches the writer; any
+        // inconsistency is the RANGE-VIOLATION class (exit 3, never a silent
+        // partial-tail load). Fixed header = magic(4) + flags(4) + mat_len(8) = 16;
+        // the young bitset + the fam_count + the family blocks follow.
+        const YNGM_FIXED: usize = 4 + 4 + 8;
+        if s6.len() >= o + YNGM_FIXED && &s6[o..o + 4] == crate::young::YOUNG_MAGIC {
+            let flags = u32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
+            if flags != crate::young::YOUNG_FLAG_ARMED {
+                return Err(SaveError::RangeViolation); // reserved bits are ZERO
+            }
+            let mat_len = u64::from_le_bytes(s6[o + 8..o + 16].try_into().unwrap()) as usize;
+            if mat_len != (nh + 7) / 8 {
+                return Err(SaveError::RangeViolation);
+            }
+            let bit_off = o + YNGM_FIXED;
+            if bit_off + mat_len > s6.len() {
+                return Err(SaveError::Truncated);
+            }
+            let fam_count = u32::from_le_bytes(s6[bit_off + mat_len..bit_off + mat_len + 4].try_into().unwrap());
+            if fam_count != 4 {
+                return Err(SaveError::RangeViolation);
+            }
+            let mut p2 = o + YNGM_FIXED + mat_len + 4;
+            // the fine rung derived from the [1] rung (the D-VY-3 own_rung law): the
+            // tail's tensors are re-derived at fine = (rung − 1); the codes ride the
+            // length-prefixed blocks verbatim.
+            let fine = crate::young::own_rung(true, rung);
+            let mut yparams = crate::young::YoungParams::new(&params, fine);
+            for idx in 0..4 {
+                let t = yparams.slot(idx);
+                let expected_codes = t.codes.len();
+                let expected_alpha = t.alpha.len();
+                let clen = rd_u64q(&s6, p2)? as usize;
+                if p2 + 8 + clen > s6.len() || clen != expected_codes {
+                    return Err(SaveError::RangeViolation);
+                }
+                t.codes.copy_from_slice(&s6[p2 + 8..p2 + 8 + clen]);
+                p2 += 8 + clen;
+                let alen = rd_u64q(&s6, p2)? as usize;
+                if p2 + 8 + alen > s6.len() || alen != expected_alpha {
+                    return Err(SaveError::RangeViolation);
+                }
+                t.alpha.copy_from_slice(&s6[p2 + 8..p2 + 8 + alen]);
+                p2 += 8 + alen;
+            }
+            let mut mature = vec![true; nh];
+            for c in 0..nh {
+                mature[c] = s6[bit_off + c / 8] & (1 << (c % 8)) == 0;
+            }
+            params.young = Some(crate::young::YoungState {
+                armed: true,
+                mature,
+                tensors: Some(yparams),
+                last_migrated: 0,
+            });
         }
     }
     // Adam m ← 0, v ← 0 on load (moments NOT persisted; documented first-window boost)

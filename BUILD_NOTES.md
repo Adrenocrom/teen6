@@ -63,7 +63,7 @@ The authoritative source of per-target counts is `cargo test` itself and the
 
 | Target | Tests | Laws the pins enforce |
 |---|---|---|
-| lib (unit, `src/`) | 78 | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)** |
+| lib (unit, `src/`) | 104 (96 + 8 wave-H2) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5 — the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac arms, the parity/R0-refusal arms, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable shape, the driver wiring, the shared-interrupt-site resets, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume, the §4.4 coupling blocked/satisfied arms — D-VH-1..D-VH-14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — the A_YOUNG independence, the ownership dispatch element-exact, the writeback-sweep ownership, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young + parent-untouched byte law, the ladder promotion/revert both-populations law + the RTNE(dequant) young golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge — D-VY-1..D-VY-13)** |
 | annexc_tracks.rs | 27 | Annex C law pins incl. the track-off bit-identity golden (values live hard-coded in the file; captured by the retired zz_golden_probe), mutual-exclusion/gpu/damage refusals, AdaMax reference |
 | vb_variant.rs | 10 | §3.4 V-B law pins (hand refs, contraction law, spectral radius, savefile [10], UTF-8 mask, held-out non-vacuity) |
 | cli_exit_codes.rs | 13 | §A.1 exit-class mapping (0/1/2/3), η-core validation, η_out ≤ 100, P0 non-vacuity/vacuous exit-3, vram audited totals (918,272 params / 9,286,676 B strict), the V-B scope refusals |
@@ -84,7 +84,8 @@ The authoritative source of per-target counts is `cargo test` itself and the
 | eval_restore.rs | 2 | snapshot/restore bit-identical continuation; interleaved eval leaves the online stream untouched |
 | gen_utf8.rs | 2 | UTF-8 continuation mask never emits torn sequences; cold bootstrap + greedy determinism |
 | smoke_train.rs | 1 | the §6.2 smoke demonstration run (§4's row) — CE below the uniform reference on the deterministic fixture |
-| cli_knobs.rs | 14 | wave G1: the §7 knob laws per flag + the STEP-0 no-default-change proof (the flagless train/gen report/generation rows are the pre-wave-G1 hard-coded reference bytes; the lib §0 bits pin incl. `0x3f94a9ac`) |
+| cli_knobs.rs | 15 | wave G1: the §7 knob laws per flag + the STEP-0 no-default-change proof (the flagless train/gen report/generation rows are the pre-wave-G1 hard-coded reference bytes; the lib §0 bits pin incl. `0x3f94a9ac`) + the wave-H1 savefile-hash form (the pre-edit artifact h1_step0_capture.txt: 60,908 B / FNV-1a 0x39818b7f) |
+| cli_ladder.rs | 5 | wave H1 (§4.7): the STEP-0 no-default-change proof report-row+stderr+savefile-byte form (the pre-edit artifact h1_step0_capture.txt: 60,908 B / FNV-1a 0x39818b7f); the two EXACT ladder-scope route refusals (V-B/GPU via a loaded R1 rung savefile — D-VH-3); the D-VH-8 CLI-priority × loaded-rung mismatch refusal; the CPU-route R1 warm resume + gen forward walk |
 | behavior_programs.rs | 9 | wave G2: §5.3 pruning conjuncts/cap/invariants + the revolving door; §5.3 synaptogenesis +0.01 links + θ filter (the birth side rides wave-A's pins); §6.2 sustained-escape criterion + the §6.4 P1 AT-ESCAPE-TICK L1 (D-G2a; the golden 32-byte-cycle fixture, ~66 s) with a non-escaping control; the P3 revival well-formed + honest-unmeasurable pin; the §6.5 cost-row pins (anchors bit-pinned, measured rows plausibility-pinned); the vram/gates-p3 CLI surfaces; the wave-G1 report-shape continuation law |
 | docs_consistency.rs | 3 | wave F: BUILD_NOTES.md must exist + cite every D- registry id (the anti-drift pin, §12); GPU_PORT_CONTRACT §8 must not carry a stale G-T7 "NOT BUILT"; the eta-validation message pin (CLI stderr class) |
 
@@ -371,15 +372,19 @@ engine/train seams carry the consumption notes):
   the burn cadence stays per tick — `engine::GrowthBounds` carries the bundle
   (field-for-field the historical constants at default; `structural_tick_bounded`).
 - **D-G3** — `--matter-run R0`: the §7 rung column's knob. R0 = the accepted
-  explicit-default restatement (a logged row); R1/R2 REFUSED exit 1 ("R1/R2 only via
-  §4.7 gates; --force-rung is the override" — the §4.7 gate drivers are the wave-G
-  ladder item; never a silent R0 start).
-- **D-G4** — `--young-matter`: §5.4's consumed law needs the global rung ≥ R1 AND the
-  per-unit rung read/write paths (neither exists in the shipped crate: §4.1
-  rung-uniformity holds in every dequant/write path; R1 matter rides the §4.7 gates,
-  wave-G). At R0 the §5.4 sentence itself calls the exception "vacuous"; a run with a
-  silently-vacuous/inert flag would be a fake-noop — the flag is REFUSED in both arms
-  (exit 1 with the §5.4 wording). Full machinery = the wave-G ladder driver item.
+  explicit-default restatement (a logged row); R1/R2 REFUSED exit 1 as a START choice
+  ("R1/R2 only via §4.7 gates; --force-rung is the override"). Post-wave-H1/2 refresh
+  (the reason, not the refusal): the §4.7 gate DRIVER exists (src/ladder.rs) — the
+  refusal is the §7 COLUMN's start-choice law, never a missing-surface claim.
+- **D-G4** — `--young-matter` (the §5.4 flag; wave H1's comment-only refusal is
+  SUPERSEDED by wave H2's CONSUMED law — this entry is the H1-era record and the
+  wave-H2 refresh reads D-VY-1..D-VY-13, src/young.rs): at R0 the §5.4 sentence itself
+  calls the exception "vacuous"; the flag refused exit 1 at R0 with that wording (the
+  vacuous-LAW refusal, the machinery-existence note added), REFUSED on the V-B route
+  and the GPU backend at any rung (the per-unit rung dispatch is a CPU mechanism),
+  and REFUSED on gates/damage/calibrate (train-session scope). At ≥ R1 on CPU V-A
+  the flag ARMS (the R1 matter arrives via --force-rung, the §4.7 gates, or a
+  resumed savefile). Full machinery = src/young.rs (waves H2).
 - **D-G5** — `--save-every N`: the §7 row names no unit; the driver counts streamed
   tokens, so N = the token interval (clamped ≥ T_evo; snapshots ride the structural
   tick block). Snapshots = regular TEENV600 saves `<save>.snap<token>` (digest slot
@@ -546,6 +551,124 @@ r_gate.rs D-rgate-weights note carries its wave-H1 update):
   per-tick hygiene zeroing; R3 is the state machinery's rung, never the
   ladder's).
 
+Wave-H2 §5.4-young-matter registry — `src/young.rs` (the header carries the full
+texts with the verbatim spec quotes; the engine/dispatch seams carry the
+consumption notes):
+
+- **D-VY-1** — the §5.4 consumed law, verbatim: `--young-matter` (default off);
+  units with `age_act < A_young = 25,600` are held ONE RUNG FINER than the global
+  rung while it is ≥ R1 (global R1 ⇒ young at R0 fp16, global R2 ⇒ young at R1
+  int8); Read path: per-unit rung lookup in the dequantize (§3.5 step 2); write
+  path: SR (§4.3) at the unit's own rung; per-(row, slab) scales remain per-rung;
+  at R0 the exception is vacuous (the CLI's R0 refusal quotes it); the §4.1
+  uniformity sentence names the exception ("EXCEPT the age-differentiated
+  exception of §5.4").
+- **D-VY-2** — A_YOUNG stands ALONE at 25,600 (the §8.4 [NEW-default] pricing:
+  "young-matter age" is its OWN reviewable constant; the §7 row maps NO knob to
+  it) and does NOT track `--age-min`; the equality with the §5 A_min DEFAULT is
+  the coincidental §8.3 token conversion (pinned by the module pin; two
+  constants).
+- **D-VY-3** — THE unit↔storage element-ownership law (the per-family crux):
+  matter.rs's storage rows are OUTPUT channels, so unit c's INCOMING edges are
+  row c in all four families (the §5.2 rule-1 child-copy convention already
+  pins it); the engine's §3.5 step reads each family's row WHOLLY per token
+  (`for r in 0..n { W_hv[r,:]; W_hh[r,:·h]; W_inα[r,:]; W_hhα[r,:·h] }`) — NO
+  column read mixes units at different rungs anywhere in the shipped step (the
+  `W_hv[c, x_t]` column worry is resolved by the engine's actual access shape).
+  Implemented as full-shape parallel tensors (MAIN at the global rung + YOUNG
+  at rung − 1) with per-ELEMENT ownership = f(maturity[unit]) at every
+  dequantize (Params::dequant_family_row / row_dequant — the engine step-2
+  reads, eval.rs's forward_ce/next_state, gen via next_state) and SR-writeback
+  site (the engine step-5 sweep). Both tensors ALWAYS full-shape (§2.4); the
+  young tensors allocated at rung-entry (forced-R1 start, the §4.7 promotion
+  into R1/R2, a young savefile's warm resume).
+- **D-VY-3a** — VRAM accounting: the young tensors add the second copy's codes +
+  alphas while armed — disclosed, NOT folded into `vram_table_bytes` (the
+  audited §2.2/§2.3 table is the flag-off contract table; the P3 band and
+  every vram pin untouched; an armed engine's Q-matter carries the young copy
+  additively, like the §2.3 research-max row's V-B S_t term).
+- **D-VY-4** — maturity's only variable is the age tracker (`exec.age[c*4]`, the
+  §2.1 N_h×4 vector's first family slot = age_act); the materialized VIEW
+  (YoungState.mature) is recomputed FROM THE TRACKERS at every structural event
+  (arm/birth/prune/maturation) — free §5.2 pool slots own no matter
+  (view mature). The view exists so the mitosis interplay can hold born-young
+  across the same tick's burn; the equivalence is pinned.
+- **D-VY-4a** — why a materialized view: the born-young law must hold even
+  though the newborn's tracker burn only reaches 1 — the view's coherence
+  points are exactly the structural events, and the pin
+  `young_view_tracks_the_age_trackers` asserts the tracker equivalence.
+- **D-VY-5** — W_out and both bias families are EXCLUDED (D-VH-1's law extends):
+  no R1/R2 rung exists to be finer than (the §2.1 readout row has no R1/R2
+  arrow; the 1-D bias law does not exist in §4). The young law covers the four
+  matrix families ONLY (registered so a future family cannot silently absorb).
+- **D-VY-6** — the write path: ONE sweep, every changed code counted (young rows
+  land in the YOUNG tensor, mature rows in the MAIN; both accumulate into
+  wb_changed), so wb_writes/wb_changes keep measuring the REAL sweep (writes ==
+  param_count/step; the P2 instrument law) — the young codes participate;
+  matter.rs's SR laws are reused verbatim (fp16 SR/RTNE at R0; int8 SR with
+  fresh per-(row, slab) alphas at R1, never inherited).
+- **D-VY-7** — maturation: a unit whose age_act crosses A_YOUNG (checked at the
+  structural gate's granularity — §5.1's tracker burn) migrates young→main:
+  the §4.2 law per row (dequant the fine-rung rows — exact — re-quantize at
+  the GLOBAL rung via quantize_row, FRESH per-(row, slab) scales, never
+  inherited — the promote_weights/D-VH-12 mechanic per-row), deterministic
+  host-side, logged ONE line per migrating structural tick, quiet-aware.
+- **D-VY-7a** — the migration's rung direction: maturation ALWAYS moves to the
+  global rung (never coarser than the fine rung by construction —
+  own_rung); the lossy demotion direction exists only at the ladder
+  transitions (D-VY-9's retune) and the bottom-rung merge (D-VY-9b).
+- **D-VY-8** — the mitosis interplay (§5.2 rule 6 + §5.4): the born child
+  (age 0 < A_YOUNG) is YOUNG — its rows are BORN into the young tensors (the
+  pre-wave §5.2 machinery writes the child's rows on the MAIN copies verbatim;
+  the young post-pass moves every born row at the §4.2 copy law — DRAW-FREE:
+  quantize_row/zero_row consume no SR draws, so the structural RNG stream is
+  the pre-wave one bit-for-bit); rule 3's outgoing columns zero in BOTH
+  populations; rules 1–3 operate on the young copies; the item-6 "recomputes
+  the per-(row, slab) scales" clause is int8/TWN-specific (VACUOUS for the
+  fp16 young rows at a global R1 — the code-level re-store is the whole
+  recompute; registered).
+- **D-VY-9** — the ladder interplay (§4.7 × §5.4): `promote_weights` moves BOTH
+  populations (main R_old→R_new per the H1 §4.2 law verbatim; young ends at
+  (R_new − 1), the fp16 content dequantizing → the §4.2 re-derivation at the
+  new fine rung); a REVERT mirrors downward (lossy like D-VH-13 — the
+  registered cost; the young R1→R0 golden == RTNE(dequant), the module pin);
+  `ladder_weight_stable` is UNCHANGED (§4.4's conjunct is about the GLOBAL
+  rung's stability time; §4.1's "single global knob" reads the global rung; the
+  exception's lawfulness during windows is §4.1's own exception sentence).
+- **D-VY-9b** — the bottom-rung merge: a revert TO R0 makes the exception
+  vacuous — the young rows merge into the unified R0 (fp16→fp16 bit-exact via
+  the §4.2 read law) and the state DISARMS (params.young → None; the flag-off
+  layout restored; a later R1+ promotion re-arms through the promotion seam).
+- **D-VY-10** — savefile compat: the OPTIONAL YNGM tail of §A.2 [6]
+  ([b"YNGM"][u32 flags bit0 armed, reserved ZERO][u64 mat_len][mat_len × u8
+  young-bitset, bit set = young][u32 fam_count = 4][4 × [u64 codes_len][codes]
+  [u64 alpha_len][alpha]]) written EXACTLY when armed at save time; the
+  default-path (unarmed) saves keep the H1-era bytes (the D-VH-9 absence law
+  re-established; the STEP-0 hash pins close it); the loader accepts pre-wave
+  files (tail absent ⇒ unarmed), refuses arm-inconsistent tails loudly
+  (RangeViolation), derives the fine rung from the [1] rung (own_rung), and
+  rebuilds the young state. RESUME LAW: a young savefile loaded WITHOUT
+  --young-matter is REFUSED loudly (exit 1, the §A.1 CLI-priority restatement
+  pattern — like --struct-theta; never a silent young-rows-as-main treatment);
+  with the flag the persisted posture resumes verbatim.
+- **D-VY-11** — route discipline: GPU backend and V-B route REFUSED exit 1
+  (GPU_PORT_CONTRACT §5's construction-rung law / §3.4-§2.3-row-4's "R0 only"
+  posture — both quoted verbatim in the messages, the track-flag annexc
+  precedent); gates/damage/calibrate refuse the flag BEFORE build_cfg
+  (train-session scope).
+- **D-VY-12** — the §6.4 P5-flagged-run posture is the registered residual: the
+  CONSUMED §5.4 law ships (machinery + dispatch + persistence); the P5 gate
+  rows and the mitosis-growth-vs-fixed-size comparison harness do NOT (the
+  honest residual the task's scopes law requires; the report's additive young
+  fields + the run-log lines are the shipped observability).
+- **D-VY-13** — the gen/eval read dispatch (the task's read-path deliverable):
+  eval.rs's forward_ce/next_state (the §6.1/§6.2 walks, gen rides next_state)
+  read the four matrix families through Params::row_dequant / the row loop —
+  the SAME per-unit ownership law as the train step; un-armed callers consume
+  the plain §4.2 read (same values, same single multiply — bit-identical);
+  the dispatch liveness is pinned end-to-end (a young-row rewrite moves the
+  gen walk's state evolution).
+
 ## 7. Perf numbers (C2 close-out + R-T4 + G-T13; profile-labeled)
 
 Method (the R-T4 release-profile resolution): `std::time::Instant` around the
@@ -698,6 +821,58 @@ task.md's orthogonal residual. The post-wave-F measured counts are recorded in
 the task.md F entry (206/206 with docs_consistency; the wave-E 203 plus the 3
 docs pins).
 
+**Wave-H1 addendum (§4.7 ladder driver; task.md's "the §4.7 ladder driver itself" item):**
+the §4.7 gated mid-run upgrades (R0→R1→R2) shipped as `src/ladder.rs` on the CPU V-A
+route with the §4.4 state-gate weight-stability coupling (`r_gate_tick`'s promotion
+precondition), the D-VH-1..14 interpretations (§6 above + the full registry at the
+module header), the shared-interrupt-site counter resets, and the §A.2 optional WLAD
+tail persistence (D-VH-9). The wave-H1 STEP-0 proof: a flagless run that CANNOT reach
+the 16-tick gate is byte-identical to the pre-edit binary — the stdout rows, the stderr
+summary AND the savefile bytes (60,908 B, FNV-1a 0x39818b7f, pre-edit artifact
+`target/h1_step0_capture.txt`, captured by the temporary `g1_baseline_capture` probe
+that was re-used once and restored to its comment stub — the wave-G1 protocol).
+Pins +21 (11 lib ladder + 7 lib driver + 1 cli_knobs hash + 5 cli_ladder minus the
+2 pre-existing r_gate test pins' signature re-expression — the 234 → 258 count row:
+234 + 16 lib + 1 cli_knobs + 5 cli_ladder + 2 wave-H1 re-expressions folded into the
+existing 2 pin bodies = 258). Lints stay 9 (zero new). NOT built here (the honest
+residuals, README §11.11): the GPU/V-B route ladders (scope-refused), the R3 state-rung
+side of the ladder (the §4.4 state machinery's own post-Int8Sr territory), a device-side
+weight repack at a live GPU gate, and an end-to-end real-run promotion fixture (the
+<1%-stuck window needs a ~converged stream; the module pins drive the gate state
+directly — the honest in-suite shape).
+
+**Wave-H2 addendum (§5.4 young matter; the task's "the §5.4 age-differentiated
+matter maturity (young matter) machinery on the CPU V-A train path" item):** the
+§5.4 law ships as `src/young.rs` (the D-VY-1..13 registry, §6 above) on the CPU
+V-A route: the per-unit rung dispatch at every dequantize (engine §3.5 step-2,
+eval.rs/gene §6.1/§6.2/§6.3 walks — D-VY-3/D-VY-13) and SR-writeback site (the
+step-5 sweep; the REAL-sweep instrumentation holds — D-VY-6), the structural
+maturation (D-VY-7, one run-log line per migrating tick), the mitosis interplay
+(D-VY-8, born-young, draw-free), the ladder interplay (D-VY-9: both populations
+move at every promotion/revert; D-VY-9b: the bottom-rung merge/disarm), and the
+§A.2 optional YNGM tail (D-VY-10: armed-only persistence + the flagless-load
+refusal). CLI: `validate_young_matter` rewritten (R0 refusal keeps the §5.4
+vacuous wording; V-B/GPU/gates/damage/calibrate refusals exact — D-VY-11);
+`--matter-run` R1/R2 refusal refresh (the driver exists — the START-choice law
+unchanged); the loaded-young savefile resume law (flag-less load refused exit 1;
+flag-on restates). W_out + bias exclusions, A_YOUNG's independence, own_rung,
+the element-ownership mapping: D-VY-2..5. NOT built here (the honest residuals,
+D-VY-12): the §6.4 P5-flagged-run gate rows and the mitosis-growth-vs-fixed-size
+comparison harness; the GPU/V-B route young dispatches (their routes are
+scope-refused); the maturation line is emitted at the structural-tick cadence's
+granularity (the §5.1 tracker's cadence — no separate sub-tick instrument).
+The wave-H2 STEP-0 proof: the flagless run cannot reach a young arm (no flag —
+the savefile's YNGM tail is ABSENT by default, the D-VY-10 absence law) — the
+byte-identity is the same run the H1 STEP-0 pin holds (60,908 B / 0x39818b7f,
+unchanged: the armed path writes the tail ADDITIVELY, never on a default run).
+Pins +15 (src/young.rs 8 + tests/cli_young.rs 7; the savefile YNGM roundtrip lives
+in tests/cli_young.rs's roundtrip pin and src/young.rs's merge/ladder pins) = 256
+→ 271 (plus the two pre-existing pin bodies' honest refreshes: the cli_knobs
+young-matter pin (d)'s forced-R1 refusal arm became the R0-vacuous + the R1 ARm law,
+its (b)'s R1/R2 reason refreshed — the message-law updates, NOT golden shifts).
+Lints stay 9 (zero new; the eval/gen dequant dispatch reuses the existing warning
+set's sites).
+
 ## 11. File tree notes (the contract's "documented in BUILD_NOTES file tree")
 
 The two Phase-B1 probe-stub targets (`tests/a_probe_scratch.rs`,
@@ -731,8 +906,9 @@ a pinned artifact, not prose:
    D- registry id (the const list = exactly the ids catalogued in §6: the
    core/rgate ids, D-alpha/D-twn/D-init/D-core-bias/D-softcap-grad, the Annex C
    D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D10, the
-   parser-honesty D-E2, the wave-G1 §7-knob D-G1..D-G11, and the wave-G2 §6.5-cost
-   D-G2a..D-G2g). The in-code registry
+   parser-honesty D-E2, the wave-G1 §7-knob D-G1..D-G11, the wave-G2 §6.5-cost
+   D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, and the wave-H2
+   §5.4-young-matter D-VY-1..D-VY-13 — 95 ids). The in-code registry
    is authoritative; this index is the
    map. A new registry id added in code MUST land in this file — the pin fails
    the suite otherwise.

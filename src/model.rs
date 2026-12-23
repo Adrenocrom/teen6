@@ -6,6 +6,8 @@
 use crate::matter::{WTensor, Rung, VOCAB};
 use crate::state_matter::{state_writeback, state_dequant, StateMatter};
 use crate::u::{f16_to_f32, SplitMix64};
+/// §5.4 young-matter state (wave H2; crate::young carries the D-VY registry).
+use crate::young::YoungState;
 
 /// §7 config #1 defaults.
 pub const NH_DEFAULT: usize = 512;
@@ -92,6 +94,12 @@ pub struct Params {
     /// pre-activations (this is what makes the audited param count close; §8.4 B3).
     pub b: Vec<u16>,
     pub b_out: Vec<u16>,
+    /// §5.4 (wave H2): the young-matter state — `armed` == false on EVERY default path
+    /// (the flag-off bit-identity law: `None` here is never read by the armed dispatch,
+    /// and nothing else allocates at arm). The construction consumes the D-VY-5 law:
+    /// W_out + the bias families are NOT covered by the young law (no R1/R2 rung to be
+    /// finer than); the four matrix families are.
+    pub young: Option<YoungState>,
 }
 
 impl Params {
@@ -119,6 +127,7 @@ impl Params {
             w_out: WTensor::new(VOCAB, nh, slab, Rung::R0),
             b: vec![0u16; nh],
             b_out,
+            young: None, // §5.4 (wave H2): armed ONLY by validate_young_matter's R1+ arm (D-VY-1)
         }
     }
 
@@ -140,6 +149,51 @@ impl Params {
     pub fn dequant_bias(&self, codes: &[u16], out: &mut [f32]) {
         for (o, c) in out.iter_mut().zip(codes.iter()) {
             *o = f16_to_f32(*c);
+        }
+    }
+
+    /// §5.4 read dispatch (wave H2, D-VY-3/D-VY-13): dequantize ONE ROW of a
+    /// matrix-family slot (0..4 = hv/hh/ina/hha) through the per-unit ownership
+    /// law — the row comes from the YOUNG population when the unit is young
+    /// (armed) and from the MAIN tensor otherwise. The §6.1/§6.2/§6.3 forward
+    /// walks (eval.rs/gene/gen.rs) and the engine's step-2 reads share THIS one
+    /// dispatch (un-armed states consume the plain §4.2 row read — bit-identical
+    /// to the pre-wave body: the same value, the same single dequant multiply).
+    /// W_out (slot 4, readout, D-VY-5) is NOT dispatched — this helper covers
+    /// slots 0..4 of the four matrix families ONLY.
+    pub fn dequant_family_row(&self, slot: usize, r: usize, out: &mut [f32]) {
+        let main = crate::young::params_family_main(self, slot);
+        match &self.young {
+            Some(ys) if ys.armed => match &ys.tensors {
+                Some(y) => {
+                    if !ys.mature[r] {
+                        y.slot_ref(slot).dequant_row_into(r, out);
+                        return;
+                    }
+                    main.dequant_row_into(r, out);
+                }
+                None => main.dequant_row_into(r, out),
+            },
+            _ => main.dequant_row_into(r, out),
+        }
+    }
+
+    /// §5.4 read dispatch (wave H2, D-VY-3/D-VY-13): the SINGLE-ELEMENT §4.2 dequant
+    /// of a matrix-family slot's element (row = the unit's storage row). The eval/gen
+    /// loop sites (eval.rs's per-element reads) and any single-element structural
+    /// read share THIS one dispatch; un-armed states consume the plain §4.2 read.
+    pub fn row_dequant(&self, slot: usize, r: usize, j: usize) -> f32 {
+        let main = crate::young::params_family_main(self, slot);
+        match &self.young {
+            Some(ys) if ys.armed => match &ys.tensors {
+                Some(y) if !ys.mature[r] => y.slot_ref(slot).dequant(r, j),
+                Some(y) if ys.mature[r] && y.slot_ref(slot).rows == main.rows => {
+                    let _ = y;
+                    main.dequant(r, j)
+                }
+                _ => main.dequant(r, j),
+            },
+            _ => main.dequant(r, j),
         }
     }
 }

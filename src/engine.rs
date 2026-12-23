@@ -194,11 +194,27 @@ pub fn engine_step_impl(
     let mut oh = vec![0.0f32; VOCAB];
     onehot(x_t, &mut oh);
 
-    // ---- Step 2: dequantize all Q-matter read this step (§4.2; exact)
-    let mut w_hv = parameters_dequant(&params.w_hv, n, VOCAB);
-    let mut w_ina = parameters_dequant(&params.w_ina, n, VOCAB);
-    let mut w_hh = parameters_dequant(&params.w_hh, n, n);
-    let mut w_hha = parameters_dequant(&params.w_hha, n, n);
+    // ---- Step 2: dequantize all Q-matter read this step (§4.2; exact).
+    // Wave H2 (§5.4, D-VY-3): with the young-matter armed the four matrix families
+    // dequantize per-unit (unit r's row from the YOUNG tensor iff the unit is young);
+    // W_out and the bias families are NOT dispatched (D-VY-5). Flag-off (the default):
+    // the plain §4.2 reads, byte-identical to the pre-wave path.
+    let mut w_hv = match &params.young {
+        Some(ys) => dequant_young(&params.w_hv, 0, ys, n, VOCAB),
+        None => parameters_dequant(&params.w_hv, n, VOCAB),
+    };
+    let mut w_ina = match &params.young {
+        Some(ys) => dequant_young(&params.w_ina, 2, ys, n, VOCAB),
+        None => parameters_dequant(&params.w_ina, n, VOCAB),
+    };
+    let mut w_hh = match &params.young {
+        Some(ys) => dequant_young(&params.w_hh, 1, ys, n, n),
+        None => parameters_dequant(&params.w_hh, n, n),
+    };
+    let mut w_hha = match &params.young {
+        Some(ys) => dequant_young(&params.w_hha, 3, ys, n, n),
+        None => parameters_dequant(&params.w_hha, n, n),
+    };
     let mut w_out = parameters_dequant(&params.w_out, VOCAB, n);
     let mut b_h = vec![0.0f32; n];
     let mut b_out = vec![0.0f32; VOCAB];
@@ -549,12 +565,36 @@ pub fn engine_step_impl(
     // ---- Step 5: SR writeback (§4.3; one draw per written scalar, j-ascending per row).
     // §6.4 P2 instrumentation: the changed-code count is accumulated across the whole
     // writeback sweep — writes per step == param_count (one writeback per weight + bias).
+    // Wave H2 (§5.4, D-VY-6): with the young-matter armed the sweep writes EACH UNIT'S
+    // OWN RUNG per family (young rows into the YOUNG tensor, mature rows into the MAIN
+    // tensor — both populations' changed codes accumulate into the same wb_changed
+    // counter, so the P2 stuck instrumentation keeps measuring the REAL sweep): the
+    // writes stay param_count per step (D-VY-6). Flag-off: the plain family loop.
+    let young_armed = params.young.as_ref().map_or(false, |ys| ys.armed);
     let mut wb_changed = 0u64;
-    for r in 0..n {
-        wb_changed += params.w_hv.writeback_row(r, &w_hv_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
-        wb_changed += params.w_ina.writeback_row(r, &w_ina_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
-        wb_changed += params.w_hh.writeback_row(r, &w_hh_f[r * n..(r + 1) * n], rng, rule);
-        wb_changed += params.w_hha.writeback_row(r, &w_hha_f[r * n..(r + 1) * n], rng, rule);
+    if young_armed {
+        let ys = params.young.as_mut().expect("armed");
+        let young_t = ys.tensors.as_mut().expect("armed young tensors");
+        for r in 0..n {
+            if ys.mature[r] {
+                wb_changed += params.w_hv.writeback_row(r, &w_hv_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+                wb_changed += params.w_ina.writeback_row(r, &w_ina_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+                wb_changed += params.w_hh.writeback_row(r, &w_hh_f[r * n..(r + 1) * n], rng, rule);
+                wb_changed += params.w_hha.writeback_row(r, &w_hha_f[r * n..(r + 1) * n], rng, rule);
+            } else {
+                wb_changed += young_t.w_hv.writeback_row(r, &w_hv_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+                wb_changed += young_t.w_ina.writeback_row(r, &w_ina_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+                wb_changed += young_t.w_hh.writeback_row(r, &w_hh_f[r * n..(r + 1) * n], rng, rule);
+                wb_changed += young_t.w_hha.writeback_row(r, &w_hha_f[r * n..(r + 1) * n], rng, rule);
+            }
+        }
+    } else {
+        for r in 0..n {
+            wb_changed += params.w_hv.writeback_row(r, &w_hv_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+            wb_changed += params.w_ina.writeback_row(r, &w_ina_f[r * VOCAB..(r + 1) * VOCAB], rng, rule);
+            wb_changed += params.w_hh.writeback_row(r, &w_hh_f[r * n..(r + 1) * n], rng, rule);
+            wb_changed += params.w_hha.writeback_row(r, &w_hha_f[r * n..(r + 1) * n], rng, rule);
+        }
     }
     for r in 0..VOCAB {
         wb_changed += params.w_out.writeback_row(r, &w_out_f[r * n..(r + 1) * n], rng, rule);
@@ -622,12 +662,38 @@ pub fn softcap_jacobian(logits: &[f32], softcap: bool) -> Vec<f32> {
     jac
 }
 
+/// §4.2 dequantize of all Q-matter read this step (§3.5 step 2, exact) — wave H2 (§5.4,
+/// D-VY-3/D-VY-6): with the young-matter armed state the FOUR matrix families dequantize
+/// with the per-unit ownership dispatch (unit r's row from the YOUNG tensor when r is
+/// young, from the MAIN tensor otherwise). Flag-off: the pre-wave body verbatim.
+/// W_out + the bias families are NOT dispatched (D-VY-5).
 fn parameters_dequant(t: &WTensor, rows: usize, cols: usize) -> Vec<f32> {
     debug_assert_eq!(t.rows, rows);
     debug_assert_eq!(t.cols, cols);
     let mut out = vec![0.0f32; rows * cols];
     for r in 0..rows {
         t.dequant_row_into(r, &mut out[r * cols..(r + 1) * cols]);
+    }
+    out
+}
+
+/// The young-armed row dispatch (D-VY-3): dequantize `t`'s full shape with the per-unit
+/// ownership law. `young` = Some when armed; unit r's row from the YOUNG tensor iff
+/// mature[r] == false. (young.rs carries the registry + the young-state machinery.)
+fn dequant_young(t: &WTensor, slot: usize, young: &crate::young::YoungState, rows: usize, cols: usize) -> Vec<f32> {
+    let yt = match &young.tensors {
+        Some(y) if young.armed => y.slot_ref(slot),
+        _ => return parameters_dequant(t, rows, cols), // an un-armed state cannot be read through the dispatch
+    };
+    debug_assert_eq!(yt.rows, rows, "the young tensor's full-shape law (slot {slot})");
+    debug_assert_eq!(yt.cols, cols, "the young tensor's full-shape law (slot {slot})");
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        if young.mature[r] {
+            t.dequant_row_into(r, &mut out[r * cols..(r + 1) * cols]);
+        } else {
+            yt.dequant_row_into(r, &mut out[r * cols..(r + 1) * cols]);
+        }
     }
     out
 }
@@ -647,9 +713,49 @@ pub fn structural_tick_bounded(
     rng: &mut ChaCha8,
     bounds: &GrowthBounds,
 ) -> (usize, usize) {
+    structural_tick_inner(params, None, exec, theta_split, theta_prune, t_now, salt, rng, bounds)
+}
+
+/// The internal structural pass (wave H2 seam): with a young-matter state Some'd,
+/// every §5.2 birth absorbs the child into the YOUNG population AFTER the pre-wave
+/// mitosis machinery wrote its rows (D-VY-8: the child is born young, age 0 < A_young;
+/// the jitter/partition writes ALREADY ran on the MAIN row copies — the absorb's
+/// re-quantization at the fine rung then carries those values into the young tensors,
+/// byte-exact at an fp16 fine rung), every §5.3-pruned slot's young shadow zeroes, and
+/// the maturation pass runs LAST (D-VY-7). With young = None the call is the exact
+/// pre-wave body (the armed-only invariant; no params.young read whatsoever).
+#[allow(clippy::too_many_lines)]
+fn structural_tick_inner(
+    params: &mut Params,
+    mut ys: Option<&mut crate::young::YoungState>,
+    exec: &mut Exec,
+    theta_split: f32,
+    theta_prune: f32,
+    t_now: u64,
+    salt: u64,
+    rng: &mut ChaCha8,
+    bounds: &GrowthBounds,
+) -> (usize, usize) {
     let n = params.nh;
     let mut pruned = 0usize;
     let mut births = 0usize;
+    // wave H2: the young-aware post-pass needs the MAIN rows' PRE-TICK bytes (only an
+    // armed state snapshots — the unarmed body stays allocation-free/pre-wave).
+    let main_before: Vec<Vec<u8>> = match ys.as_ref() {
+        Some(y) if y.armed => (0..4)
+            .map(|slot| {
+                let t = match slot {
+                    0 => &params.w_hv,
+                    1 => &params.w_hh,
+                    2 => &params.w_ina,
+                    _ => &params.w_hha,
+                };
+                t.codes.clone()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut born_this_tick: Vec<usize> = Vec::new();
 
     // ---- §5.3 pruning (before mitosis so freed slots are immediately reusable, ≤ K_prune)
     let mut cand_prune: Vec<usize> = (0..n)
@@ -660,8 +766,10 @@ pub fn structural_tick_bounded(
                 && exec.d_gate[c] < theta_prune
         })
         .filter(|&c| {
-            let rho_hv = (0..VOCAB).map(|j| params.w_hv.dequant(c, j).abs()).fold(0.0f32, f32::max);
-            let rho_hh = (0..n).map(|j| params.w_hh.dequant(c, j).abs()).fold(0.0f32, f32::max);
+            // wave H2 (D-VY-3): the weak-edge dequant reads the OWNING population
+            // (the unit's own rung — the unarmed path is the plain §4.2 read)
+            let rho_hv = (0..VOCAB).map(|j| params.row_dequant(0, c, j).abs()).fold(0.0f32, f32::max);
+            let rho_hh = (0..n).map(|j| params.row_dequant(1, c, j).abs()).fold(0.0f32, f32::max);
             rho_hv.max(rho_hh) < W_MIN
         })
         .collect();
@@ -681,6 +789,16 @@ pub fn structural_tick_bounded(
         exec.d_act[c] = 0.0;
         exec.d_gate[c] = 0.0;
         exec.cooldown[c] = 0;
+        // wave H2 (D-VY-4): a pruned slot re-enters only via a fresh birth — its young
+        // shadow (if any) must hold the zero shape the fresh-birth absorb overwrites.
+        if let Some(y) = ys.as_mut() {
+            if let Some(yt) = y.tensors.as_mut() {
+                for slot in 0..4 {
+                    yt.slot(slot).zero_row(c);
+                }
+                y.mature[c] = true;
+            }
+        }
         pruned += 1;
     }
 
@@ -734,6 +852,7 @@ pub fn structural_tick_bounded(
                         mitosis(params, exec, parent, child, bounds.tcool, salt, rng);
                         synaptogenesis(params, exec, child, rng);
                         consumed.push(child);
+                        born_this_tick.push(child);
                         // rule 5 (BLK-1): BOTH cooldowns ← T_cool — twin cooldowns stop the
                         // same parent from re-splitting every structural tick.
                         exec.cooldown[parent] = bounds.tcool as i32;
@@ -761,6 +880,53 @@ pub fn structural_tick_bounded(
             exec.cooldown[c] -= 1;
         }
     }
+    // -- wave H2 (§5.4/D-VY-8): the young post-pass. The PRE-WAVE machinery above wrote
+    // the §5.2/§5.3 events on the MAIN tensors verbatim (the pre-wave byte path); THIS
+    // pass moves every touched row into its OWNING population at the §4.2 copy law —
+    // DRAW-FREE (quantize_row/zero_row consume no SR draws, so the engine's SR stream
+    // is the pre-wave one bit-for-bit): (a) the born children (age 0 < A_YOUNG, D-VY-8)
+    // are BORN YOUNG — their fresh rows move into the young tensors; (b) rule 3's
+    // outgoing columns are zeroed on the young copies too (the MAIN half mitosis
+    // already zeroed its half; the young half zeroes in the moved copy). Un-armed
+    // states skip the whole pass (the pre-wave behaviour, byte-identical).
+    if let Some(y) = ys.as_mut() {
+        for &child in born_this_tick.iter() {
+            // rule 3's young half: the child's outgoing column zeroes in the young
+            // copies (the §5.2 receive-only-at-birth law across BOTH populations).
+            if let Some(yt) = y.tensors.as_mut() {
+                yt.w_hh.zero_col(child);
+                yt.w_hha.zero_col(child);
+            }
+            y.mature[child] = false; // born young (D-VY-8)
+        }
+        for slot in 0..4 {
+            let t = crate::young::params_family_main_mut(params, slot);
+            let rl = t.row_code_len();
+            let before = &main_before[slot];
+            for r in 0..t.rows {
+                let changed = t.codes[r * rl..(r + 1) * rl] != before[r * rl..(r + 1) * rl];
+                if !changed {
+                    continue;
+                }
+                // a changed MAIN row whose OWNER is the young population moves (the
+                // §4.2 copy law: exact dequant → quantize at the fine rung; the
+                // shadow zeroes). A changed MATURE row's write WAS its population.
+                let owned_young = born_this_tick.contains(&r) || r < y.mature.len() && !y.mature[r];
+                if owned_young {
+                    if let Some(yt) = y.tensors.as_mut() {
+                        let mut deq = vec![0.0f32; t.cols];
+                        t.dequant_row_into(r, &mut deq);
+                        yt.slot(slot).quantize_row(r, &deq);
+                    }
+                    t.zero_row(r); // the shadow zeroes (the live matter moved)
+                }
+            }
+        }
+    }
+    // wave H2 (D-VY-7): the maturation pass LAST (the burn may have crossed A_YOUNG).
+    if let Some(y) = ys.as_mut() {
+        y.materialize_aged(params, exec);
+    }
     (births, pruned)
 }
 
@@ -779,6 +945,43 @@ pub fn structural_tick(
 ) -> (usize, usize) {
     let bounds = GrowthBounds::default();
     structural_tick_bounded(params, exec, theta_split, theta_prune, t_now, salt, rng, &bounds)
+}
+
+/// Wave H2 (§5.4/D-VY-7/D-VY-8): the young-matter-aware structural tick — the
+/// §5.2/§5.3 structural tick WITH the young maturation + birth absorption. Draw
+/// ORDER: the structural machinery consumes ITS chain positions first (the pre-wave
+/// draw order is untouched — the young absorption's re-quantizations are draw-free)
+/// and the maturation pass runs AFTER the machinery, so the writeback/structural RNG
+/// streams stay byte-identical to the unarmed path on every fixture. Returns
+/// (births, pruned) exactly like structural_tick.
+pub fn structural_tick_young(
+    params: &mut Params,
+    ys: &mut crate::young::YoungState,
+    exec: &mut Exec,
+    theta_split: f32,
+    theta_prune: f32,
+    t_now: u64,
+    salt: u64,
+    rng: &mut ChaCha8,
+) -> (usize, usize) {
+    let bounds = GrowthBounds::default();
+    structural_tick_inner(params, Some(ys), exec, theta_split, theta_prune, t_now, salt, rng, &bounds)
+}
+
+/// Wave H2 (§5.4/D-VY-9): the young-matter-aware structural tick with bounded growth
+/// (the same shape as structural_tick_bounded + the maturation/birth pass).
+pub fn structural_tick_bounded_young(
+    params: &mut Params,
+    ys: &mut crate::young::YoungState,
+    exec: &mut Exec,
+    theta_split: f32,
+    theta_prune: f32,
+    t_now: u64,
+    salt: u64,
+    rng: &mut ChaCha8,
+    bounds: &GrowthBounds,
+) -> (usize, usize) {
+    structural_tick_inner(params, Some(ys), exec, theta_split, theta_prune, t_now, salt, rng, bounds)
 }
 
 /// §5.2 child construction: (1) copy rows + jitter; (2) exclusive 50/50 partition w/ bridge
