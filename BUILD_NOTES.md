@@ -1107,7 +1107,7 @@ UNI_ROW_ALIGN_BYTES + build_bgl_dyn's assert + the row-sliced hardware pin — t
 RADV min_uniform_buffer_offset_alignment MEASURED 32 B, the 256-B-class phrasing
 corrected); (5) the CE bit-identity conditionality pinned both arms (D-J-4;
 gpu_engine_parity.rs — identical-fresh-input bit-equality + the non-vacuous
-perturbation flip with its SR-tie mechanism). Suite: +9 pins (gpu_calib.rs 4 new,
+perturbation flip with its SR-tie mechanism). Suite: +7 test pins (gpu_calib.rs 4 new,
 gpu_engine_parity.rs +2, gpu_rung_parity.rs +1, docs_consistency 1 refresh of its
 id-list const — the same 3-test target), lints stay 9 (zero new), zero golden
 recaptures (all pre-existing pins byte-stable; see the wave-J full registry in

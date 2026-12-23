@@ -437,9 +437,11 @@ fn probe_registry_always_on_feed_table() {
     // computed host-side per contract §4 K5 — the in-kernel exp feeds p's VALUE)
     let exp_sites = ENGINE_WGSL.matches("let e = exp(z_log[k] - mx);").count();
     assert!(exp_sites >= 2, "K5 exp sites (k5_b_softmax mode-1 arm + k5_b_zsum): expected ≥ 2, got {exp_sites} — the softmax e = exp(z−mx) lowering moved; re-register the A.3 feed table");
-    // --- K7: the sqrt site (value-parity: Adam fp32 moments, G-T2 ≤ 1e-4 budget)
-    let sqrt_sites = ENGINE_WGSL.matches("sqrt(vh) + 1e-8").count();
-    assert!(sqrt_sites == 2, "K7 Adam dw = lr·mh/(sqrt(vh)+1e-8) sites (out + core): expected exactly 2, got {sqrt_sites}");
+    // --- K7: the sqrt site (value-parity: Adam fp32 moments, G-T2 ≤ 1e-4 budget);
+    // count the CODE statement (the spaced form also appears in the K7 header doc
+    // comment — the exact statement text distinguishes the sites).
+    let sqrt_sites = ENGINE_WGSL.matches("let dw = lr * mh / (sqrt(vh) + 1e-8);").count();
+    assert!(sqrt_sites == 2, "K7 Adam dw sites (out + core): expected exactly 2, got {sqrt_sites}");
     // --- the clone-identity law: codec_lib (the engine composition's unit) carries the
     // VERBATIM parity fns of codec.wgsl (the measured unit), constants included.
     assert!(CODEC_LIB_WGSL.contains("VERBATIM from codec.wgsl"), "codec_lib.wgsl must keep the VERBATIM-clone declaration for the A.3 calibration to transfer to the engine unit");
