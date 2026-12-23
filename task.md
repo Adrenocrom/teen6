@@ -1,8 +1,11 @@
 # task.md — teen6 spec v6.0 completion backlog
 
- Last updated: 2026-12-22 (post gap-audit; successor of the V-B + Annex C build waves; gap-audit
-waves 0/A/B/C/D/E/F/G1/G2 complete; wave H (H1+H2) COMPLETE — ladder driver + young matter landed)
-Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–H2 sit in
+ Last updated: 2026-12-23 (wave J COMPLETE — GPU Annex A.3/A.4 residuals closed: the
+ calibration probe, the FMA audit and the dynamic-offset law LANDED; the R1 CE residual
+ and CE conditionality honestly REGISTERED with measurements. Supervisor-measured state:
+ **291/291 tests green**, 9 lib lints, zero golden shifts.)
+Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–J sit
+(2) per-target post-J: lib 107 + annexc_tracks 27 + behavior 9 + calib_cli 12 + ci_gpu_gate 3
 the working tree UNCOMMITTED (per-wave messages + file split in the ledger below; only wave G2's
 message survives in .git/COMMIT_EDITMSG; the host's snapshot commits stopped at `99145dd`).
 Build state: `cargo build` clean at exactly the 9 pre-existing benign lints. **273/273 tests green**
