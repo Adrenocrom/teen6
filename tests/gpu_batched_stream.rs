@@ -127,6 +127,8 @@ fn pin_cfg(batch: usize, eval_shift: u32, max_tokens: u64) -> TrainCfg {
         reset_rates: false,
         reset_trackers: false,
         freq_lr: false,
+        structural_enabled: true, // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default ON)
+        fixed_n_init: false,      // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default OFF)
     }
 }
 

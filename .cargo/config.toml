@@ -1,0 +1,11 @@
+# Wave-C disclosure (2026-12-22): this file carried a temporary `[env] TEEN6_REQUIRE_GPU = "1"`
+# table, used once to reproduce `TEEN6_REQUIRE_GPU=1 cargo test` through a tool harness that
+# cannot export env vars (172/172 green on the RX 9070 XT, wave-C full gate). It was neutralized
+# to this comment stub after the gate (no file-delete tool available; the wave-A probe_scratch.rs
+# comment-stub precedent). An active override must NOT persist: re-add the table only per-run,
+# and remove it.
+
+# Wave-E disclosure (2026-12-22): the SAME per-run table was re-added for the wave-E full gate
+# and neutralized back to this stub immediately after it (203/203 green on the RX 9070 XT, RADV
+# GFX1201, adapter present — every GPU pin hardware-executed). An active override must NOT
+# persist; this file is otherwise a no-op comment stub.

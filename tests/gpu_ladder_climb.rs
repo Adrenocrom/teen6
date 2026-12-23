@@ -131,6 +131,8 @@ fn rt3_rgate_ladder_climb_fp32_to_fp16sr_live_stream_n512() {
         reset_rates: false,
         reset_trackers: false,
         freq_lr: false,
+        structural_enabled: true, // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default ON)
+        fixed_n_init: false,      // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default OFF)
     };
     let corpus = cycle32_fixture(8192);
     let held = cycle32_fixture(4096);

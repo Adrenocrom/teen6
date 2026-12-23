@@ -253,6 +253,38 @@ fn verb_flags(verb: &str) -> Vec<(&'static str, bool)> {
         // vram: cmd_vram reads --hidden/--slab ONLY.
         "vram" => vec![("--hidden", FLAG_VALUE), ("--slab", FLAG_VALUE)],
         "damage" => vec![("--source", FLAG_VALUE)],
+        // p5-compare (wave I, D-P5-2): the research harness's OWN small flag set (the
+        // COMMON cluster is deliberately NOT part of it — D-P5-3 refuses the
+        // out-of-scope flags loudly instead of consuming them).
+        "p5-compare" => vec![
+            ("--source", FLAG_VALUE),
+            ("--tokens", FLAG_VALUE),
+            ("--seed", FLAG_VALUE),
+            ("--config", FLAG_VALUE),
+            ("--hidden", FLAG_VALUE),
+            ("--slab", FLAG_VALUE),
+            ("--eval-every", FLAG_VALUE),
+            ("--warmup", FLAG_VALUE),
+            ("--age-min", FLAG_VALUE),
+            ("--cooldown-tokens", FLAG_VALUE),
+            ("--k-split", FLAG_VALUE),
+            ("--k-prune", FLAG_VALUE),
+            ("--heldout-frac", FLAG_VALUE),
+            // the D-P5-3 KNOWN-BUT-REFUSED flags (each keeps a greppable exit-1 refusal
+            // — the documented-contract-refusal precedent, never a silent swallow):
+            ("--backend", FLAG_VALUE),
+            ("--variant", FLAG_VALUE),
+            ("--track-eprop", FLAG_BARE),
+            ("--track-force", FLAG_BARE),
+            ("--track-decoll", FLAG_BARE),
+            ("--track-decoll-adamax", FLAG_BARE),
+            ("--young-matter", FLAG_BARE),
+            ("--gates", FLAG_VALUE),
+            ("--damage", FLAG_VALUE),
+            ("--save", FLAG_VALUE),
+            ("--load", FLAG_VALUE),
+            ("--save-every", FLAG_VALUE),
+        ],
         _ => Vec::new(),
     };
     if matches!(verb, "train" | "gates" | "damage" | "calibrate") {
@@ -287,7 +319,7 @@ fn value_slot_ok(v: &str) -> bool {
     !v.starts_with('-') || v.parse::<f64>().is_ok()
 }
 
-const KNOWN_VERBS: [&str; 7] = ["train", "gen", "eval", "gates", "damage", "vram", "calibrate"];
+const KNOWN_VERBS: [&str; 8] = ["train", "gen", "eval", "gates", "damage", "vram", "calibrate", "p5-compare"];
 
 /// The unknown-flag audit. Returns Ok(()) when the argv consumes cleanly against
 /// the verb's vocabulary; Err(exit_code) with the failure message ALREADY PRINTED
@@ -347,6 +379,13 @@ verbs:
   gates    --source PATH [--gate p0|p2|p3|p4]
   damage   --source PATH
   vram     [--hidden N] [--slab N]
+  p5-compare --source PATH [--tokens N] [--seed U64] [--config first|mid|max]
+                     (§6.4 P5 research run: mitosis-growth (arm M) vs fixed-size
+                     (arm F) over the SAME stream/seed/budget; NOT a gate; defaults
+                     PINNED --tokens 65536 --seed 7 --config first (D-P5-2); CPU
+                     V-A only (D-P5-3 refusals: --backend gpu / --variant vb /
+                     --track-* / --young-matter / --gates / --damage / save+load;
+                     no savefile tails — the research harness is ephemeral))
 
 common flags:
   --hidden N --slab N --eta-core F --eta-out-factor F --eval-every k
@@ -411,7 +450,9 @@ common flags:
   --calibrate         (§5.5 structural-constant calibration: stream C_cal = 2^20 tokens
                       from --source [or --calibrate-source PATH], record D_act per
                       structural tick warmup-excluded, print θ_split := p99.9 /
-                      θ_prune := p1.0 + the degeneracy state; NOT persisted)
+                      θ_prune := p1.0 + the degeneracy state; NOT persisted; the walk
+                      runs at §7 config #1 EXACTLY — a non-#1 effective cfg is refused
+                      exit 1 with the fix command named, wave I D-D11)
   --calibrate-source PATH  (optional dedicated §5.5 corpus; default = --source)
   --struct-theta S,P  (§5.5 law: the calibrated pair is ONLY a reproduce knob — accepted
                       exactly when it matches the f32 bits of the LOADED savefile's
@@ -459,6 +500,7 @@ pub fn run() -> i32 {
         "damage" => cmd_damage(&argv),
         "vram" => cmd_vram(&argv),
         "calibrate" => cmd_calibrate(&argv),
+        "p5-compare" => cmd_p5_compare(&argv),
         "help" | "--help" => {
             eprintln!("{USAGE}");
             0
@@ -512,8 +554,15 @@ fn build_cfg(argv: &Argv) -> Result<TrainCfg, i32> {
         );
     }
     if let Some(v) = argv.value("--hidden") {
-        let nh = v.parse::<usize>().map_err(|_| 1)?;
+        let nh = match v.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("--hidden: must be an unsigned integer");
+                return Err(1);
+            }
+        };
         if nh == 0 {
+            eprintln!("--hidden: must be ≥ 1");
             return Err(1);
         }
         cfg.nh = nh;
@@ -945,6 +994,21 @@ fn cmd_calibrate(argv: &Argv) -> i32 {
             return e;
         }
     };
+    // ---- §5.5 (wave I, D-D11): the calibration walk runs at §7 config #1 EXACTLY. The
+    // preregistered protocol is config-bound; the walk consumes the caller's effective
+    // config, so a non-#1 config is REFUSED loudly (exit 1) with the exact working
+    // command named — never a silent non-#1 walk (the --struct-theta/warm-resume
+    // reproduce-only refusal family). Equality is field-for-field over the walk's
+    // consumed surface (comparator: crate::calib::cfg_is_config1; the DEFAULT TrainCfg
+    // IS #1 per D-G1, so the flagless/default calibrate stays byte-identical and the
+    // --config first preset passes too). The comparator runs AFTER build_cfg so an
+    // invalid preset value keeps its own parse-class refusal (the audit's order law).
+    if !crate::calib::cfg_is_config1(&cfg) {
+        eprintln!(
+            "calibrate: REFUSED — the §5.5 protocol is preregistered \"with §7 config #1 exactly\"; the effective calibrate config differs from #1 (run: teen6 calibrate --config first --source {src})"
+        );
+        return 1;
+    }
     // the --struct-theta knob has NO meaning on a calibration pass (the protocol MEASURES
     // the θ pair; ad-hoc overrides are not a sanctioned mode) — refuse loudly.
     if argv.value("--struct-theta").is_some() {
@@ -959,6 +1023,9 @@ fn cmd_calibrate(argv: &Argv) -> i32 {
     }
     cfg.max_tokens = u64::MAX; // the walk itself is C_cal-clamped (calibrate(): min(2^20, len−1))
     let calib = crate::calib::calibrate(&cfg, &corpus);
+    // D-D11: the config-#1 calibration echo (the additive §A.1 logged-CLI-priority row;
+    // the pre-existing calib/θ rows keep their pre-wave-I bytes — the STEP-0 gold).
+    println!("{}", crate::calib::CONFIG1_ECHO_LINE);
     println!("{}", calib.log_line());
     println!(
         "θ_split (p99.9) = {:.6} → used: {:.6}{}",
@@ -1770,6 +1837,264 @@ fn cmd_damage(argv: &Argv) -> i32 {
         };
         println!("  F({name:5}) = {avg:+} (learn-on) | {avg_off:+} (learn-off) | segs measured: {}/{:?}", pop, rr.populated);
     }
+    0
+}
+
+/// §6.4 P5 research harness (wave I): `p5-compare` — arm M (the shipped structural law)
+/// vs arm F (fixed-size) over the SAME token stream, seed and token budget. NOT a gate
+/// (P5 runs are explicitly not gated, §6.4); the D-VY-12 registered residual, BUILT.
+/// Knob laws are D-P5-2 (defaults pinned) and the routes are D-P5-3 (loud exit-1
+/// refusals; CPU V-A only). The run log of each arm carries the comparison section
+/// (M into the returned log's stdout render; the honesty row for arm F is ALWAYS set).
+fn cmd_p5_compare(argv: &Argv) -> i32 {
+    // ---- D-P5-2: the pinned-defaults header (ALWAYS the first print of the verb, before
+    // any flag work — the re-run reproducibility law and the §A.1 logged-priority echo).
+    eprintln!("p5-compare defaults: --tokens 65536 --seed 7 --config first (D-P5-2; pinned for re-run reproducibility)");
+    // ---- D-P5-3 (the route/scope refusals; the annexc/D-VY-11 loud-refusal family).
+    // These are KNOWN flags in the vocabulary (the audit consumes them cleanly) whose
+    // consumption is REFUSED — the documented-contract-refusal precedent (gates/damage
+    // --track-* refusals), never a silent swallow.
+    if argv.value("--backend").as_deref() == Some("gpu") {
+        eprintln!("--backend gpu: REFUSED — the p5-compare harness is CPU V-A only (GPU_PORT_CONTRACT §5 scope; D-P5-3)");
+        return 1;
+    }
+    if let Some(v) = argv.value("--backend") {
+        if v != "cpu" {
+            eprintln!("--backend: value must be cpu (the p5-compare harness is CPU V-A only; D-P5-3)");
+            return 1;
+        }
+    }
+    if argv.value("--variant").is_some() {
+        eprintln!("--variant: REFUSED on p5-compare — the V-B route cannot carry the mitosis arm (V-B is the R0-only posture, §3.4; the harness is CPU V-A only; D-P5-3)");
+        return 1;
+    }
+    for f in ["--track-eprop", "--track-force", "--track-decoll", "--track-decoll-adamax"] {
+        if argv.present(f) {
+            eprintln!("'{f}': REFUSED on p5-compare — the Annex-C learning tracks are train-session scope (D-A14; the harness arms are the plain §3.5 stream; D-P5-3)");
+            return 1;
+        }
+    }
+    if argv.present("--young-matter") {
+        eprintln!("{}", crate::p5::young_matter_refusal_line());
+        return 1;
+    }
+    if argv.value("--gates").is_some() || argv.value("--damage").is_some() {
+        eprintln!("--gates/--damage: REFUSED on p5-compare — the gate/damage verbs are separate surfaces; the harness composes nothing (D-P5-3)");
+        return 1;
+    }
+    // ---- the savefile law (D-P5-3): the research harness is ephemeral — no --save,
+    // no --load, no --save-every. Refused loudly rather than silently ignored.
+    if argv.value("--save").is_some() {
+        eprintln!("--save: REFUSED on p5-compare — the research harness is ephemeral (no savefile tail of its own; the D-P5-3 interpretation: run `train` for a persisted run)");
+        return 1;
+    }
+    if argv.value("--load").is_some() {
+        eprintln!("--load: REFUSED on p5-compare — the research harness is ephemeral and runs COLD arms over the caller's stream (a warm resume would compare an undefined posture; D-P5-3)");
+        return 1;
+    }
+    if argv.present("--save-every") {
+        eprintln!("--save-every: REFUSED on p5-compare — the research harness is ephemeral (D-P5-3)");
+        return 1;
+    }
+    // the harness's own pinned posture (D-P5-2): BOTH arms carry the SAME seed, the
+    // INTERIM θ pair (no calibrated θ — the harness is not gated), the V-A spine.
+    // --tokens 65536, --seed 7, --config first. The preset echo prints BEFORE the
+    // stream read (the §A.1 logged-priority ordering the G1 preset pin established).
+    let tokens: u64 = match argv.value("--tokens") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if n >= 128 => n, // at least ONE structural tick (T_evo = 128)
+            Ok(_) => {
+                eprintln!("--tokens: must be ≥ 128 (at least one T_evo structural tick must fit for arm M's cadence)");
+                return 1;
+            }
+            Err(_) => {
+                eprintln!("--tokens: must be an unsigned integer");
+                return 1;
+            }
+        },
+        None => 65_536, // THE PINNED DEFAULT (D-P5-2)
+    };
+    let seed: u64 = match argv.value("--seed") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("--seed: must be an unsigned 64-bit integer");
+                return 1;
+            }
+        },
+        None => 7, // THE PINNED DEFAULT (D-P5-2)
+    };
+    // the preset (default "first") applies to BOTH arms (D-P5-2; the D-G1 law: topology
+    // + eval fields ONLY — never the LR pair); optional per-field overrides ride after.
+    let preset = argv.value("--config").unwrap_or_else(|| "first".to_string());
+    if !matches!(preset.as_str(), "first" | "mid" | "max") {
+        eprintln!("--config: value must be first|mid|max (the §7 preset rows; the default here is 'first', D-P5-2) — got '{preset}'");
+        return 1;
+    }
+    // the arm cfg: the §7 preset row + the CLI-priority per-field overrides (the D-G1
+    // mapping order; the DEFAULT TrainCfg is already the `first` row, D-G1) + the
+    // pinned harness posture (the interim θ pair, the CPU V-A route; D-P5-2).
+    let mut cfg = crate::train::TrainCfg {
+        nh: 512,
+        slab: 64,
+        eval_shift: 14,
+        warmup: 65_536,
+        ..crate::train::TrainCfg::default()
+    };
+    match preset.as_str() {
+        "mid" => {
+            cfg.nh = 1024;
+            cfg.slab = 64;
+            cfg.eval_shift = 15;
+            cfg.warmup = 131_072;
+        }
+        "max" => {
+            cfg.nh = 8192;
+            cfg.slab = 128;
+            cfg.eval_shift = 16;
+            cfg.warmup = 262_144;
+        }
+        _ => {} // "first": the defaults ARE the row (D-G1)
+    }
+    if let Some(v) = argv.value("--hidden") {
+        let nh = match v.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("--hidden: must be an unsigned integer");
+                return 1;
+            }
+        };
+        if nh == 0 {
+            eprintln!("--hidden: must be ≥ 1");
+            return 1;
+        }
+        cfg.nh = nh;
+    }
+    if let Some(v) = argv.value("--slab") {
+        cfg.slab = match v.parse::<usize>() {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("--slab: must be an unsigned integer");
+                return 1;
+            }
+        };
+    }
+    if let Some(v) = argv.value("--eval-every") {
+        cfg.eval_shift = match v.parse::<u32>() {
+            Ok(k) => k,
+            Err(_) => {
+                eprintln!("--eval-every: must be an unsigned integer");
+                return 1;
+            }
+        };
+    }
+    eprintln!(
+        "p5-compare preset {preset}: nh={} slab={} W_eval=2^{} warmup={} (applied to BOTH arms; topology+eval only, never the LR pair — D-P5-2/D-G1)",
+        cfg.nh, cfg.slab, cfg.eval_shift, cfg.warmup
+    );
+    // ---- the stream (AFTER the header/preset echoes — the §A.1 logged-CLI ordering).
+    let corpus = match read_source(argv) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("I/O error reading --source ({e})");
+            return e;
+        }
+    };
+    if corpus.len() < 4096 {
+        eprintln!("p5-compare: corpus too small (<4 KiB; the §6.2 burn-in floor the eval law shares with every training route)");
+        return 1;
+    }
+    if let Some(v) = argv.value("--warmup") {
+        let w = match v.parse::<u64>() {
+            Ok(w) => w,
+            Err(_) => {
+                eprintln!("--warmup: must be an unsigned integer");
+                return 1;
+            }
+        };
+        if w == 0 {
+            eprintln!("--warmup: must be ≥ 1 tokens (a 0 warmup would disable the §5.2 trigger-1 guard)");
+            return 1;
+        }
+        cfg.warmup = w;
+    }
+    if let Some(v) = argv.value("--cooldown-tokens") {
+        let c = match v.parse::<i64>() {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("--cooldown-tokens: must be a signed integer (tokens)");
+                return 1;
+            }
+        };
+        if c < 0 {
+            eprintln!("--cooldown-tokens: must be ≥ 0");
+            return 1;
+        }
+        cfg.cooldown_tokens = c;
+    }
+    if let Some(v) = argv.value("--age-min") {
+        let a = match v.parse::<u32>() {
+            Ok(a) => a,
+            Err(_) => {
+                eprintln!("--age-min: must be an unsigned integer");
+                return 1;
+            }
+        };
+        if a == 0 {
+            eprintln!("--age-min: must be ≥ 1");
+            return 1;
+        }
+        cfg.age_min = a;
+    }
+    if let Some(v) = argv.value("--k-split") {
+        let k = match v.parse::<usize>() {
+            Ok(k) => k,
+            Err(_) => {
+                eprintln!("--k-split: must be an unsigned integer");
+                return 1;
+            }
+        };
+        if k == 0 {
+            eprintln!("--k-split: must be ≥ 1");
+            return 1;
+        }
+        cfg.k_split = k;
+    }
+    if let Some(v) = argv.value("--k-prune") {
+        let k = match v.parse::<usize>() {
+            Ok(k) => k,
+            Err(_) => {
+                eprintln!("--k-prune: must be an unsigned integer");
+                return 1;
+            }
+        };
+        if k == 0 {
+            eprintln!("--k-prune: must be ≥ 1");
+            return 1;
+        }
+        cfg.k_prune = k;
+    }
+    let heldout_frac: f64 = argv
+        .value("--heldout-frac")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.1);
+    if !(heldout_frac >= 0.0 && heldout_frac < 1.0) {
+        eprintln!("--heldout-frac: must be in [0, 1)");
+        return 1;
+    }
+    // the harness's own pinned posture (D-P5-2): BOTH arms carry the SAME seed, the
+    // INTERIM θ pair (no calibrated θ — the harness is not gated), the V-A spine.
+    cfg.seed = seed;
+    cfg.max_tokens = tokens;
+    // ---- the carve (the standard §6.2 law, cmd_train's shape): the held-out tail.
+    let cut = ((corpus.len() as f64) * (1.0 - heldout_frac)) as usize;
+    let (corr, held) = corpus.split_at(cut);
+    // ---- run the arms (D-P5-1) + render (the comparison table, stdout).
+    let (m, f) = crate::p5::run_arms(&cfg, corr, held);
+    print!("{}", crate::p5::render(&m, &f));
+    // the arm honesty row into stderr as the run-log-style record (the harness's
+    // log surface; the stdout rows are the comparison table).
+    eprintln!("{}", crate::p5::ARM_F_HONESTY_ROW);
     0
 }
 

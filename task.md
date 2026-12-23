@@ -395,6 +395,67 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
   §6.4 P5 mitosis-vs-fixed-size harness, measured-VRAM-peak instrument, GPU Annex residuals,
   GPU throughput wall, commit-backlog for waves 0–H2.
 
+## Wave I (2026-12-23): §5.5 config fidelity (D-D11) + the §6.4 P5 research harness (D-P5-1..3) — COMPLETE
+- **I1** msg: `I1: §5.5 calibration config fidelity (D-D11) — the walk runs at §7 config #1 exactly, non-#1 refused loudly with the fix command`
+  files: src/calib.rs (D-D11 registry + cfg_is_config1 comparator + the echo const + the comparator
+  lib pin), src/cli.rs (cmd_calibrate's D-D11 gate + the additive echo print + the USAGE calibrate
+  line), tests/calib_cli.rs (the wave-I re-dress: the D-D11 gold at the lawful-minimum 4-KiB walk —
+  both the default and the --config first invocations FNV-EQUAL pre- and post-I; the six-variant
+  refusal arm with the exact fix command; the gate-order law; the degenerate/measured/determinism
+  pins re-dressed at #1; the pre-I nh-8 posture is the refusal arm now), tests/parser_honesty.rs
+  (the calibrate --force-rung arm re-dressed: the interrupt line still proves the flag KNOWN — the
+  walk refusals as non-#1) + the wave-I I2 block (also below): tests/docs_consistency.rs
+  (95→99 ids: +D-D11 at I1, +D-P5-1..3 at I2), tests/
+  g1_baseline_capture.rs (the wave-I STEP-0 capture probe, kept as the provenance artifact per the
+  wave-G1 precedent: target/step0_calibrate_golden.txt FNV 4044715167 both invocations pre-I, BYTE-
+  EQUAL), BUILD_NOTES.md (D-D11 entry + the §12 id-count row), README.md (the §3 usage + the status).
+  DEFAULT == §7 config #1 field-for-field (the D-G1 preset law; verified from the source + the twin
+  golds): the default-path calibrate is UNCHANGED apart from the additive echo. Verdict §5.5
+  config-fidelity gap CLOSED.
+- **I2** msg: `I2: §6.4 P5 research harness (p5-compare) — the mitosis-growth vs fixed-size comparison, flagged and un-gated`
+  files: src/p5.rs (NEW; the D-P5-1..3 registry + 2 lib pins + the arm structs/render), src/train.rs
+  (TrainCfg.structural_enabled + fixed_n_init — the D-P5-1 arm-F driver seams, DEFAULTED to the
+  pre-wave-I behaviour; the loop guard), src/cli.rs (the `p5-compare` verb + the vocabulary + the
+  D-P5-3 refusal set + the USAGE line), tests/p5_compare.rs (NEW, 6 pins), tests/gpu_batched_stream.rs
+  + tests/gpu_ladder_climb.rs (their full-literal TrainCfg inits carry the two additive defaulted
+  fields, the wave-D/E precedent), docs_consistency (+D-P5-1..3), BUILD_NOTES.md (the wave-I
+  registry block + the D-VY-12 refresh), README.md (§11 items 12–14 + the §9 row). Verdict the §6.4
+  P5 residual CLOSED (the flagged, un-gated, ephemeral, CPU-V-A-only M-vs-F run exists; the young-
+  matter refusal wording registered verbatim).
+  KEY LAWS REGISTERED: arm F = N_init = N_max with the structural machinery FULLY disabled (no
+  ticks scheduled at all — TrainCfg.structural_enabled = false skips the §3.5-step-8 block
+  entirely; the honest fixed-size baseline, D-P5-1); the defaults --tokens 65536/--seed 7/--config
+  first are PINNED in the always-printed header row (D-P5-2); the `measured wall:` row is the ONLY
+  machine-dependent line and is EXCLUDED from the determinism pin's digest; the comparison rides
+  BOTH stdout and each arm's run log (in-memory — the harness leaves no savefile artifacts, a
+  REFUSED posture: D-P5-3).
+- Wave I verdict: the fresh spec sweep's two non-GPU residuals are BOTH closed. Full suite
+  post-wave-I (**284/284 green**, measured; was 273 pre-wave-I (supervisor-tallied post-H2;
+  this wave's initial "281/283" tallies were arithmetic slips — the true pre-I count is 273,
+  re-verified from the pre-temp-probe run's per-target groups); +11: calib_cli 9→12 (+3 net:
+  the D-D11 gold + the refusal arm + the gate-order arm; the degenerate/measured/determinism
+  pins re-dressed in place), tests/p5_compare.rs 5 (new), lib 104→107 (+3: the calib D-D11
+  comparator + src/p5.rs's 2 harness pins), the two GPU full-literal TrainCfg inits gained the
+  additive defaulted fields (compile-surface, no count change); the other 21 groups UNCHANGED.
+  Per-target (measured): 107 lib + 27 annexc + 9 behavior + 12 calib_cli + 3 ci_gpu_gate +
+  13 cli_exit + 15 cli_knobs + 5 cli_ladder + 7 cli_young + 2 damage + 3 docs_consistency +
+  2 eval_restore + 2 gen_utf8 + 8 gpu_batched + 8 gpu_closeout + 12 gpu_codegen + 2 gpu_drift
+  + 5 gpu_engine_parity + 2 gpu_ladder_climb + 4 gpu_rung_parity + 5 p5_compare +
+  10 parser_honesty + 3 reference + 7 savefile + 1 smoke + 10 vb (the 4 G-era placeholder
+  targets 0). Lints 9 (zero new). STEP-0 goldans:
+  the pre-I calibrate capture (both invocations FNV 4044715167, target/step0_calibrate_golden.txt)
+  and its post-I lawful-minimum re-confirmation (3666332434, target/step0_calibrate_golden_4k.txt);
+  the wave-H no-default-change proofs all held (the train savefile hash 0x39818b7f, the G1
+  reference rows, the lib bits).
+  Honest costs/limitations: the true-#1 68-KiB calibrate re-measure is the env-gated opt-in arm
+  (TEEN6_CALIB_REMEASURE=1; the in-CI protocol record is the lawful-minimum 4-KiB walk, ~11
+  min/arm at the nh-512 debug cost — 4 full walks per suite run across the calib_cli pins); the
+  p5-compare smoke pins run at the nh-32 budget override (the D-G1 explicit-beats-preset law; the
+  DEFAULT-VALUE pins live in the header row); the D-D11 comparator's "equals #1" surface is
+  deliberately narrower than the TrainCfg struct (the fields the walk CONSUMES); the P5 harness
+  prints a comparison and performs no statistical analysis (the researcher's interpretation is
+  not automated).
+
 ## Standing residual
 GPU throughput (0.36× CPU wall; ~43-dispatch host wall; stream ceiling ≈ 4.7k tokens at config #1)
 is the big perf lever, orthogonal to the correctness waves above.

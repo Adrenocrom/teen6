@@ -164,6 +164,26 @@ pub struct TrainCfg {
     /// (optional, §4.5, off)". When on, the engine's per-token core-input rate is the
     /// §4.5-quoted law η_b = η / √(f_b + 0.01) with f_b = m[b]/n (D-G8).
     pub freq_lr: bool,
+    /// §6.4 P5 (wave I, D-P5-1: the fixed-size arm's DRIVER seam; defaulted true =
+    /// the pre-wave-I byte-stream behaviour): when false, the driver skips the §3.5
+    /// step-8 structural-tick block ENTIRELY — no mitosis, no pruning, no
+    /// synaptogenesis, no tracker burn, no per-tick run-log rows, no counters: a plain
+    /// §3.1–3.3 online-trained model at fixed N. The ONLY writer is the p5-compare
+    /// research harness (arm F); every existing train caller keeps the default true.
+    ///
+    /// NOTE: this flag is deliberately NOT a CLI knob (the §A.1 flag-governance audit
+    /// keeps it out of every verb vocabulary — a caller who wants the harness uses the
+    /// p5-compare verb; a caller who wants structural events simply never touches this).
+    pub structural_enabled: bool,
+    /// §6.4 P5 (wave I, D-P5-1: the fixed-size arm's N_init = N_max law; defaulted
+    /// false = the pre-wave-I D-mask-init half-capacity law). When true, the driver's
+    /// Exec init mask becomes ALL-ACTIVE (N_init = N_max — the fixed-size arm runs the
+    /// FULL geometry from token 0; no growth headroom exists by construction). The
+    /// write is DRAW-FREE and observably only-mask-shaped: the training step never
+    /// reads mask_h (the forward pass is mask-blind — the wave-A law), and the ONLY
+    /// mask consumers are the §5 structural gates which the same arm disables via
+    /// structural_enabled = false. The ONLY writer is the p5-compare harness (arm F).
+    pub fixed_n_init: bool,
 }
 
 /// D-D1 (§5.5 C_cal, calibration-walk disclosure): the spec names C_cal only as a
@@ -213,6 +233,8 @@ impl Default for TrainCfg {
             reset_rates: false,          // §A.1 (wave G1): no rate-reset interrupt by default
             reset_trackers: false,       // §A.1 (wave G1): no tracker-reset interrupt by default
             freq_lr: false,              // §4.5 (wave G1): the Zipf shaping is OFF by default
+            structural_enabled: true,    // §6.4 P5 (wave I, D-P5-1): the shipped structural law (arm-F seam defaulted ON)
+            fixed_n_init: false,         // §6.4 P5 (wave I, D-P5-1): the D-mask-init half-capacity law (arm-F seam defaulted OFF)
         }
     }
 }
@@ -399,6 +421,14 @@ pub fn train_stream_g(
     let n_params = param_count(cfg.nh);
     let mut adam = AdamMoments::new(n_params);
     let mut exec = Exec::new(cfg.nh, cfg.eval_shift);
+    // wave I (§6.4/D-P5-1): the fixed-size arm's N_init = N_max law — the mask init is
+    // ALL-ACTIVE when the harness says so (DRAW-FREE; the forward pass is mask-blind —
+    // the D-mask-init wave-A law — and the only mask consumers are the §5 structural
+    // gates this same arm disables). Default false: every existing caller keeps the
+    // half-capacity init bit-for-bit.
+    if cfg.fixed_n_init {
+        exec.mask_h.iter_mut().for_each(|m| *m = true);
+    }
     // wave H1 (§4.7): the ladder's rung is the run's START rung (the §7 "rung at t=0"
     // law: the CLI --force-rung overrides it, the §4.7 gates climb it mid-run; the
     // ladder state otherwise rests at its defaults).
@@ -670,8 +700,12 @@ pub fn train_stream_g(
 
         // ---- §3.5 step 8: structural gate every T_evo tokens (the GLOBAL timeline
         // D-G10: the resume's base_t continues the tick clock; a fresh session's ticks
-        // fire at t+1 ≡ 0 (mod T_evo) as before)
-        if (t + 1) % TEVO as usize == 0 {
+        // fire at t+1 ≡ 0 (mod T_evo) as before). Wave I (D-P5-1): the §6.4 P5
+        // fixed-size arm's DRIVER seam — with cfg.structural_enabled = false the block
+        // is skipped ENTIRELY (no events, no burn, no rows, no counters: the plain §3.1–
+        // §3.3 fixed-N walk; the ONLY writer is src/p5.rs's arm F). The DEFAULT (true)
+        // is byte-identical to the pre-wave-I driver.
+        if cfg.structural_enabled && (t + 1) % TEVO as usize == 0 {
             let noops_before = exec.birth_limited_noops;
             let t_now = base_t + (t as u64) + 1;
             let (b, p_) = if bounds_eq_default {

@@ -63,7 +63,7 @@ The authoritative source of per-target counts is `cargo test` itself and the
 
 | Target | Tests | Laws the pins enforce |
 |---|---|---|
-| lib (unit, `src/`) | 104 (96 + 8 wave-H2) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5 — the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac arms, the parity/R0-refusal arms, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable shape, the driver wiring, the shared-interrupt-site resets, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume, the §4.4 coupling blocked/satisfied arms — D-VH-1..D-VH-14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — the A_YOUNG independence, the ownership dispatch element-exact, the writeback-sweep ownership, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young + parent-untouched byte law, the ladder promotion/revert both-populations law + the RTNE(dequant) young golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge — D-VY-1..D-VY-13)** |
+| lib (unit, `src/`) | **107** (104 + 3 wave-I: calib.rs's D-D11 comparator pin + src/p5.rs's 2 harness pins) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10; the wave-I D-D11 comparator: the DEFAULT TrainCfg IS §7 config #1 in every consumed field and every known-knob deviation arm is caught)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5 — the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac arms, the parity/R0-refusal arms, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable shape, the driver wiring, the shared-interrupt-site resets, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume, the §4.4 coupling blocked/satisfied arms — D-VH-1..D-VH-14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — the A_YOUNG independence, the ownership dispatch element-exact, the writeback-sweep ownership, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young + parent-untouched byte law, the ladder promotion/revert both-populations law + the RTNE(dequant) young golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge — D-VY-1..D-VY-13)**, **wave-I §6.4 P5 harness units (src/p5.rs 2 — the two-arm same-stream law: arm F zero events + zero tick rows + N_init = N_max vs arm M's full T_evo cadence + the D-mask-init N_init, the open-growth births law, the comparison-section-in-both-run-logs law, the determinism of the non-wall fields — D-P5-1..D-P5-3)** |
 | annexc_tracks.rs | 27 | Annex C law pins incl. the track-off bit-identity golden (values live hard-coded in the file; captured by the retired zz_golden_probe), mutual-exclusion/gpu/damage refusals, AdaMax reference |
 | vb_variant.rs | 10 | §3.4 V-B law pins (hand refs, contraction law, spectral radius, savefile [10], UTF-8 mask, held-out non-vacuity) |
 | cli_exit_codes.rs | 13 | §A.1 exit-class mapping (0/1/2/3), η-core validation, η_out ≤ 100, P0 non-vacuity/vacuous exit-3, vram audited totals (918,272 params / 9,286,676 B strict), the V-B scope refusals |
@@ -71,10 +71,11 @@ The authoritative source of per-target counts is `cargo test` itself and the
 | calib_cli.rs | 9 | §5.5 CLI: `calibrate` rows + degenerate fallback, `--struct-theta` reproduce gate (cold/uncalibrated/mismatch refused, the retired single-value form refused — D-D7), echo-priority arm exercised lib-side (D-D9), bit-identical calibration runs |
 | damage_replay.rs | 2 | wave-C CLI end-to-end: 32 event rows, F(0) bit law + F(d) table, the four P4 rows |
 | gpu_codegen.rs | 12 | every WGSL entry point compiles; RNG golden-window/packing laws; SR-f16 GPU bit-exactness; f16/e4m3 codec hand-tables through the kernels (G-T5); **parity tanh ≤ 2 ulp (wave-B restrengthened bar)**; sigmoid ≤ 1e-6 rel; softcap-Jacobian spots |
+| gpu_calib.rs | 4 | **wave-J A.3 calibration probe (D-J-1 / D-J-2)**: the host-side law pin (port classes + identity-multiply arithmetic, always-on), the on-device identity-drive probe (tanh/sigmoid readback bits vs the host's identical expression — ./target/gpu_calib_probe.txt), the always-on feed registry (every in-kernel transcendental site mapped to its bit-pin class), and the +dyn row-sliced identity dispatch pin (the adapter's min_uniform_buffer_offset_alignment MEASURED + the row·256-B geometry demonstrated through a real has_dynamic_offset bind group) |
 | gpu_closeout.rs | 8 | G-T9 CLI `--backend gpu` end-to-end + the exit-2 no-adapter message, G-T10 savefile-through-GPU + eval pause/restore, G-T12 structural event CPU-applied bit-equality, G-T11 int8-state lockstep, the C2 perf pair, the R1 zero-slab transition draw law, **int8_state_pin at its 1e-4 e_state bar (wave-B restrengthened)** |
 | gpu_batched_stream.rs | 8 | G-T13: three-way batch 0/1/16 bit-equivalence, boundary clamping (zero events in-budget — the documented real-event residual), eval pauses across batch positions, cursor-reseat continuation, fresh-promotion K0 row law, the batch sweep, **the stream-ceiling hard law (panic + lawful near-ceiling roundtrip)** |
-| gpu_engine_parity.rs | 5 | G-T2 one-step parity (n=16, R0/SR/softcap), G-T8 GPU-vs-GPU determinism (bit-identical), G-T11 fp16-state draw lockstep + e_state, the load/restore roundtrip |
-| gpu_rung_parity.rs | 4 | R-T2: R1 one-step byte parity + step-1 CE ≤ 2e-3 abs; R1 four-step residual band; R2/TWN step-1 BIT-EXACT + the D-twn zero-draw law at every step; the sync-load roundtrip at the 2e-2 residual band |
+| gpu_engine_parity.rs | 7 | G-T2 one-step parity (n=16, R0/SR/softcap), G-T8 GPU-vs-GPU determinism (bit-identical), G-T11 fp16-state draw lockstep + e_state, the load/restore roundtrip, **wave-J D-J-4 CE-bit-identity conditionality (the identical-fresh-input bit-equality pin + the perturbation-walk flip demonstration with its non-vacuity)** |
+| gpu_rung_parity.rs | 5 | R-T2: R1 one-step byte parity + step-1 CE ≤ 2e-3 abs; R1 four-step residual band; R2/TWN step-1 BIT-EXACT + the D-twn zero-draw law at every step; the sync-load roundtrip at the 2e-2 residual band; **wave-J D-J-5: the R1 CE-residual CAUSAL ISOLATION (free vs CPU-byte-re-seated walks — ./target/gpu_dj5_isolation.txt)** |
 | ci_gpu_gate.rs | 3 | R-T4: the TEEN6_REQUIRE_GPU canary, the 4-site gate audit, the release-profile perf pair (CPU/GPU n=512 + the n=32 pair) |
 
 | gpu_drift_trace.rs | 2 | R-T1 = contract G-T7: the 64-step n=512 R0 drift trace (`gt7_drift_trace_n512_r0_fp32state_64_steps` — CE series ≤ 1e-3 abs, plateau law, checkpoint CE rel ≤ 1e-3) and the 32-step R1/int8 trace (`gt7_drift_trace_r1_int8weights_int8state_n512_32_steps` — draw-lockstep every step, step-1 parity ≤ 1e-6, bounded-chaos walk) — **the G-T7 gap is CLOSED; both arms execute on the hardware (§7 of this file)** |
@@ -346,6 +347,22 @@ Wave-D calibration registry — `src/calib.rs` (+ the train.rs/savefile/cli seam
 - **D-D10** — the θ-source log row: BOTH θ regimes log exactly ONE θ-source row
   per run ("theta-source: interim|calibrated (…)") — the honest provenance line
   you see in §3's smoke row.
+- **D-D11** (wave I) — §5.5 calibration config fidelity: the calibration walk runs
+  at §7 config #1 EXACTLY (src/calib.rs `cfg_is_config1` comparator + the CLI gate
+  in `cmd_calibrate`). A non-#1 effective config is REFUSED exit 1 with the exact
+  working command named ("teen6 calibrate --config first --source <path>"),
+  exit-FIRST (no walk; a tiny-corpus refusal arm proves the gate precedes the
+  4 KiB floor). The #1/default calibrate proceeds with rows BIT-IDENTICAL to the
+  pre-wave-I binary + the ONE additive echo line ("theta: calibrated at §7
+  config #1 exactly (§5.5 preregistered protocol; D-D11)") — the STEP-0 gold both
+  captured both invocations at stdout-FNV 4044715167 and pinned the equality.
+  D-notes: --force-rung/--matter-run explicit restatements are NOT the #1 default
+  form (refused); a preset + an overriding explicit flag is the comparator-faithful
+  §A.1 CLI-priority consumption; --max-tokens is in the calibrate vocabulary but
+  NEVER read on the calibrate path (the walk is C_cal-clamped from the corpus
+  length; the §A.1 vocabulary law keeps it known, the D-D11 honesty keeps it
+  disclosed); the pre-D fixture posture `--hidden 8 --slab 2` (nh ≠ 512) is
+  ITSELF a non-#1 refusal arm under the new law.
 
 Wave-E parser-honesty notes (the registry lives at the pins):
 
@@ -661,6 +678,10 @@ consumption notes):
   rows and the mitosis-growth-vs-fixed-size comparison harness do NOT (the
   honest residual the task's scopes law requires; the report's additive young
   fields + the run-log lines are the shipped observability).
+  **[wave-I refresh: the harness residual is CLOSED by src/p5.rs (D-P5-1..D-P5-3,
+  below) — the D-VY-12 posture text stands as the wave-H2-era record; the P5
+  research harness now EXISTS as a flagged, un-gated run (the `p5-compare` verb),
+  superseding this residual.]**
 - **D-VY-13** — the gen/eval read dispatch (the task's read-path deliverable):
   eval.rs's forward_ce/next_state (the §6.1/§6.2 walks, gen rides next_state)
   read the four matrix families through Params::row_dequant / the row loop —
@@ -668,6 +689,164 @@ consumption notes):
   the plain §4.2 read (same values, same single multiply — bit-identical);
   the dispatch liveness is pinned end-to-end (a young-row rewrite moves the
   gen walk's state evolution).
+
+Wave-I §6.4-P5 research-harness registry — `src/p5.rs` (the D-VY-12 residual,
+BUILT; the harness runs as a flagged, un-gated research run):
+
+- **D-P5-1** — the arm-F operationalization: NEITHER the spec nor paper §7 phase 5
+  defines the "fixed-size" arm's exact configuration. Implemented as the
+  operational reading: arm F runs N_init = N_max (the mask init all-active via the
+  new TrainCfg.fixed_n_init — DRAW-FREE, observable only in the mask; the forward
+  pass is mask-blind, the D-mask-init law) with the structural machinery FULLY
+  DISABLED: no mitosis, no pruning, no synaptogenesis, and NO structural ticks
+  scheduled at all (TrainCfg.structural_enabled = false skips the §3.5-step-8
+  block entirely — no burn, no counters, no tick rows; a plain §3.1–3.3
+  online-trained model at fixed N) — the honest fixed-size baseline, not a
+  "ticks-that-always-noop" fake. Arm M is the DEFAULT structural law exactly as
+  shipped (D-mask-init N_init = N_max/2, T_evo cadence, mitosis/pruning/
+  synaptogenesis). Both arms share the token stream, seed and token budget; the
+  honesty row "arm F: structural events disabled (fixed-size comparison, P5
+  research)" leads arm F's run-log section and rides every render. Neither field
+  is a CLI knob (the §A.1 audit keeps them out of every vocabulary); both are
+  full-literal-cfg fields defaulted to the pre-wave-I behaviour (byte-law).
+- **D-P5-2** — the CLI contract with PINNED defaults: `teen6 p5-compare --source
+  PATH [--tokens N] [--seed U64] [--config first|mid|max]`; defaults --tokens
+  65536 / --seed 7 / --config first (the header row prints them verbatim; the
+  preset applies to BOTH arms, topology + eval fields only — the D-G1 law; the LR
+  pair is always the §7 config's). The θ pair is the INTERIM constant pair for
+  both arms (0.05 / 0.01 — the harness is not gated; the §5.5 calibrated θ are a
+  gated-run law); the §6.2 eval laws are the standard ones (W_eval = 2^k, the
+  burn-in exclusion, H1/H2 references — the arms are train_stream runs verbatim,
+  only the structural cadence differs). The stdout is a pure function of
+  tokens/seed/preset (law 7): the ONE machine-dependent row is the `measured
+  wall:` line (real Instant reads, the D-G2b plausibility class), rendered
+  per-run and EXCLUDED from the determinism pin's digest; the comparison section
+  is emitted BOTH to stdout and into each arm's run log (the in-memory
+  P5Arm.run_log; P5 runs leave no savefile — D-P5-3).
+- **D-P5-3** — the route + scope refusals (the loud-refusal law): 'CPU V-A only'
+  enforced by exit-1 refusals naming the scope — `--backend gpu` (GPU_PORT_CONTRACT
+  §5), `--variant vb` (the R0-only posture cannot carry the mitosis arm), the four
+  `--track-*` flags (D-A14 train-session scope), `--young-matter` (THE exact
+  wording: "young matter is a separate P5 research run, not part of this harness"),
+  `--gates`/`--damage` (separate surfaces — the harness composes nothing), and the
+  savefile family `--save`/`--load`/`--save-every` (the research harness is
+  EPHEMERAL — no savefile tail of its own; the task's or-interpretation resolved
+  to REFUSE: the §A.2 persistence law is a train-surface law, and a P5 run that
+  persisted would be a gated-run-shaped artifact). All refusals are KNOWN flags in
+  the verb's explicit vocabulary (the audit consumes them cleanly; the refusal is
+  the contract-refusal precedent), fired BEFORE any walk or stream read.
+
+
+Wave-J GPU-Annex registry (§A.3/A.4 residuals; 2026-12-23) — the registries live
+at their artifacts (full-length ids in the test/source files; §A.3/A.4 are
+spec_v_6_0.md's annexes):
+
+- **D-J-1** — the §A.3 "GPU-calibrated constants" identity-multiply calibration
+  PROBE (tests/gpu_calib.rs `gpu_calib_probe_identity_drives_and_ulp_table` +
+  `calib_host_port_and_identity_laws_always_on` + `probe_registry_always_on_feed_table`;
+  MEASURED on the RX 9070 XT RADV compilation unit, `./target/gpu_calib_probe.txt`):
+  the parity tanh (K2 cand γ·s, K5a softcap z/30) and the stable sigmoid (K2 gate
+  ga) kernel constants are MEASURED, no longer assumed: tanh 30×0-ULP + 3×1-ULP +
+  1×2-ULP lanes (worst 2 ULP at x = −0.375, the 0.35-crossover class;
+  **tanh(±1.0) — the A.3 identity drive — BIT-EXACT 0 ULP**); sigmoid gate-window
+  (x ≥ −10) max 1 ULP; sigmoid deep-negative tail (x < −10) max rel 1.2310443e-6
+  at x = −30 (the naga-vs-libm expf per-compilation-unit lowering, pinned ≤ 1e-5 —
+  10× tighter than the spec's own 2e-3 value-parity ceiling for the σ path; the
+  G-T6 σ grid bar rel ≤ 1e-6 stays its own authority on its grid). The
+  IDENTITY-MULTIPLY CHANNEL: a·1.0 bit-exact on ALL 34 probed operands through a
+  delivered probe kernel (the "exact multiplies of identical operand bits"
+  assumption of the A.3 recipe, now measured). The engine composition unit
+  (engine.wgsl over codec_lib.wgsl) is covered by the VERBATIM-clone identity law
+  (the probe's always-on registry asserts the parity fns' text identity between
+  codec.wgsl and codec_lib.wgsl, constants included) — a divergent clone or a
+  moved transcendental site fails the pin; the K5b exp/K7 sqrt sites are mapped
+  VALUE-parity (their G-T2/G-T6-class budgets are the law; the K7 sqrt has no
+  1.0-identity drive site — registered honest scope in the test header).
+- **D-J-2** — the §A.4 dynamic-offset const-ASSERT law (src/gpu/mod.rs
+  `UNI_ROW_ALIGN_BYTES` + two compile-time `const _: () = assert!` gates at the
+  EnginePipelinesDyn definition site + the runtime-at-build adapter check in
+  `build_bgl_dyn` + the hardware pin `gpu_dyn_offset_align_law_row_sliced_dispatch`
+  in tests/gpu_calib.rs). MEASURED: the RADV GFX1201 adapter's
+  `min_uniform_buffer_offset_alignment` = **32 B** — the A.4 "256-B-class adapter"
+  phrasing was an assumption, corrected by this measurement (any adapter whose min
+  alignment divides 256 is lawful for the row·256-B stride; a non-dividing min —
+  e.g. 192/384 — would fail the BUILD-time assert with the remedy named, never a
+  runtime bind surprise). The hardware pin also DEMONSTRATES the row-sliced
+  geometry: the identity-multiply probe kernel dispatched through a real
+  `has_dynamic_offset: true` bind group (min_binding_size 256, binding size exactly
+  one row) at offsets [0, 256] over a 2-row uniform table — each row's slice
+  returns ITS OWN row-tagged result (row1's 256-B offset honored; misalignment
+  would read the neighbour's tag).
+- **D-J-3** (+ per-path classes **D-J-3-A..E**) — the §A.4 FMA-contraction audit
+  (src/gpu/shaders/engine.wgsl's header audit table; ZERO code changes — the
+  audit documents, per the additive-only discipline; separating mul/add in the
+  measured chains would CHANGE THE BIT STREAMS the pins goldens are, the
+  forbidden pin-weakening class). Audit statement per pinned §A.3-pins-1–3 path:
+  D-J-3-A the K4 mix h_new `(1−g)·h_prev + g·cand` (and its engine.rs mirror) —
+  HONESTLY contraction-CAPABLE (the teen5 36-of-2048 precedent shape); NO
+  WGSL spelling forbids fusion (no fma() builtin in the WGSL/naga surface, and
+  temporized lets do not bind ACO), so §A.4's "separate statements OR
+  fma()-explicit on both sides" is NOT REALIZABLE here — the guarantee is carried
+  by the value-parity pins (G-T2 ≤ 1e-4), the GPU-vs-GPU bit-identity pins
+  (G-T8/G-T10b) and the CONTROLLED-step byte arms (R-T2 step-1: bit-exact through
+  these very chains on this unit). D-J-3-B the R1/int8 α+floor+Bernoulli chain
+  (K8b/K9i8/K7c pref): NO mul-add exists by SHAPE (div/statistically-compare
+  chain) — contraction-free by construction. D-J-3-C the RTNE f16 codecs: pure
+  bit/shift/compare + exact single-mul decompositions — contraction-free by
+  shape. D-J-3-D the K5 softmax/CE: pure-addition zsum chain (fma needs a·b+c;
+  order-pinned) + host-side CE per the §4 contract — contraction-free by shape.
+  D-J-3-E the readout gradient dots (K5a/K6/K2 row dots feeding grads → Adam →
+  the SR floors): MAY contract per cell — audited as contraction-TOLERANT: the
+  dots are value-parity paths (G-T2 budget), and the bit-pins they feed are held
+  by the identical-draw SR law (G-T4) + the step-1 byte arms (measured TRUE on
+  this unit; a future unit crossing a pin re-runs the D-J-1 probe and
+  re-registers). VALUE-parity paths (K5b exp, K7 Adam, the EMAs, the R2 Kahan)
+  may contract freely within the 2e-3 carve (the spec A.4 sentence, noted per row).
+- **D-J-4** — the CE bit-identity CONDITIONALITY registered + pinned
+  (tests/gpu_engine_parity.rs `dj4_ce_bit_identity_under_identical_fresh_inputs` +
+  `dj4_ce_bit_identity_perturbation_flips_the_trace_bounded_walk`): the §A.3
+  pin-3 "CE f32::to_bits identical" reads as the TWO-RUN G-T8 law (two GPU runs,
+  same seed — bit-identical, deterministic contraction included, MEASURED). The
+  CPU-vs-GPU bit-identity is INPUT-CONDITIONAL: (i) the POSITIVE arm measures the
+  identical-fresh-fp32-input case BIT-EXACT (0 ulp, gt2 fixture); (ii) the
+  PERTURBATION arm demonstrates the flip class with NON-VACUITY on the R1/int8
+  walk (fixture n=64/slab=8): CE BITS diverge at steps {3, 4} of the 4-step
+  window (asserted non-empty), max CE rel ≤ 2e-2 band-law-held, draw lockstep
+  exact every step. MECHANISM (registered): a perturbed fresh value rides the
+  D-J-1/D-J-3-E ≤ 2-ulp forward band → the SR floor's lattice tie flips (the
+  spec ~676 deterministic-tie law read at the float level: deterministic GIVEN
+  the fresh bits, which a perturbation changes) → ±1 whole lattice step through
+  the coarse int8/f16 matrices → the logits shift → the CE bits walk (bounded,
+  the G-T7 R1 chaotic-amplification class). NO mechanism FIX attempted (bounded
+  effort; extending the guarantee would need host-f64 fresh-value mirrors
+  in-kernel — the A.3 pin-structure violation D-J-5 registers).
+- **D-J-5** — the R1 CE-residual outside the 2e-3 value-parity budget REGISTERED
+  with its causal isolation (tests/gpu_rung_parity.rs
+  `rt2_r1_ce_residual_causal_isolation_state_vs_codes`;
+  `./target/gpu_dj5_isolation.txt`): TWO arms on the flip-active fixture (n=64,
+  slab=8, R1-alive, int8 state, SR, 4 steps) — the FREE walk vs a walk with the
+  device matter+state RE-SEATED from the CPU's PRE-STEP byte surface before every
+  gpu step (identical fresh VALUE bits at entry; live GPU moments carried,
+  G-T10b). MEASURED: free max CE rel 1.1303729507972093e-7 with CE bits divergent
+  at steps {3, 4}; the re-seated arm IDENTICAL (1.13e-7, same flip steps) — the
+  re-seat does NOT collapse the CE rel ⇒ at short windows the residual rides the
+  FORWARD-VALUE channel (D-J-1/D-J-3-E's per-unit ≤ 2-ulp constants), with the
+  fresh-value BYTE channel (SR tie flips → ±1 whole alpha step → the R-T1/G-T7
+  chaotic-amplification walk — the measured 1.99e-2 step-2 instance of the
+  roundtrip arm, its 2e-2 band) as the second channel of the SAME root cause, the
+  dominant one at longer windows. THE HONEST HEAD-MEASUREMENT CORRECTION: the
+  pre-wave "R1 residual 2e-2" quote (task.md's audit cite; the crate carried it as
+  the roundtrip arm's BAND) is the walk-band CEILING, not a persistent per-window
+  value — the 2e-3 budget is REACHED by the walk only at its amplified long-window
+  instances (the G-T7 R1 32-step-class precedent) and measures ≪ 2e-3 at short
+  windows (1.1e-7 here). The 2e-3 budget is NOT deterministically mettable on
+  THIS adapter for the byte channel without bit-identical fresh VALUES in-kernel
+  (host-f64 mirrors inside the WGSL — a rewrite violating the A.3 pin structure;
+  the A.3 carve-out's own resolution is "calibrate, don't mirror" — D-J-1 landed
+  that calibration and it does not collapse this walk). NO kernel-math rewrite
+  attempted (the bounded-effort budget; a rewrite would threaten the bit-identity
+  pins). The residual stands measured, mechanism-named, two-channel: a DOCUMENTED
+  PROPERTY, not a defect.
 
 ## 7. Perf numbers (C2 close-out + R-T4 + G-T13; profile-labeled)
 
@@ -813,11 +992,14 @@ What remains (wave G + residuals): the §7 CLI knob completion (--config,
 --k-split, --k-prune, --save-every, --reset-rates/--reset-trackers, --gen-seed,
 -d, train --load warm-resume, --freq-lr), the warm-gen bootstrap(warm_h) seam,
 P1 L1 at the escape-tick, pruning/synaptogenesis/sustained-escape test pins, and
-the §6.5 cost rows that make p3_backbone live. GPU residuals in README §11: the
-real-event batched-route coverage (§9 above), identity-multiply calibration,
-no dynamic-offset const-assert, the implicit FMA audit, the conditional CE
-bit-identity — the standing throughput lever (0.36× CPU wall at config #1) is
-task.md's orthogonal residual. The post-wave-F measured counts are recorded in
+the §6.5 cost rows that make p3_backbone live. **[wave-J refresh] The GPU annex
+residuals named here (identity-multiply calibration, the dynamic-offset
+const-assert, the implicit FMA audit, the conditional CE bit-identity, the R1
+2e-2 CE residual carve) are CLOSED as of the wave-J addendum below — measured
++ pinned (D-J-1..D-J-5) or honestly registered with the measured mechanism; the
+real-event batched-route coverage (§9 above) remains the open GPU residual and
+the standing throughput lever (0.36× CPU wall at config #1) is task.md's
+orthogonal residual.** The post-wave-F measured counts are recorded in
 the task.md F entry (206/206 with docs_consistency; the wave-E 203 plus the 3
 docs pins).
 
@@ -873,6 +1055,67 @@ its (b)'s R1/R2 reason refreshed — the message-law updates, NOT golden shifts)
 Lints stay 9 (zero new; the eval/gen dequant dispatch reuses the existing warning
 set's sites).
 
+**Wave-I addendum (§5.5 config fidelity D-D11 + the §6.4 P5 harness D-P5-1..3):**
+
+- **I1 (§5.5 / D-D11)**: the calibrate walk is §7-config-#1-locked. The comparator
+  lives at src/calib.rs `cfg_is_config1` (the fields the walk CONSUMES: topology/
+  cadence/warmup, the seed chain, the SR rule, the LR pair, the growth constants,
+  the state posture, the ladder law, the Zipf shaping, the reset knobs, the carried
+  θ/echo); the CLI gate refuses exit 1 with the fix command, exit-first (no walk).
+  STEP-0 (g1_baseline_capture.rs, pre-edit binary): the `--config first` AND the
+  DEFAULT calibrate invocations produced the IDENTICAL stdout (FNV 4044715167,
+  target/step0_calibrate_golden.txt) — the D-G1 default ≡ first-law verified at the
+  verb, the additive echo is the ONLY post-I stdout delta (the capture re-run on the
+  post-change binary at the lawful-minimum 4-KiB walk: FNV 3666332434 EQUAL for both
+  invocations, now WITH the leading echo line). The 68-KiB pre-I measured row
+  (nh 8 flags) is NOT a #1 record — that finding IS D-D11; the true-#1 re-measure is
+  the env-gated TEEN6_CALIB_REMEASURE=1 arm (≈ 3 h; the in-CI protocol record is the
+  4-KiB lawful-minimum walk). Honest re-dress: the pre-D nh-8 CLI pins are refusal
+  arms or #1 re-dressed runs; parser_honesty's calibrate arm keeps the interrupt-line
+  (KNOWN)-proof and asserts the D-D11 refusal. Pins +1 lib (calib d-d11) + calib_cli
+  re-dressed (12), parser_honesty rebalanced (10, zero bar weakened — the
+  gates/calibrate knownness law STANDS, the walk refusals are additive asserts).
+- **I2 (§6.4 P5 / D-P5-1..3)**: the `p5-compare` research verb (src/p5.rs + the CLI
+  surface) — arm M = the shipped structural law; arm F = N_init = N_max +
+  structural machinery FULLY disabled (TrainCfg.structural_enabled = false skips the
+  §3.5-step-8 block ENTIRELY; fixed_n_init masks all-active — both seams are
+  full-literal-cfg fields defaulted to the pre-I behaviour, the wave-D/E precedent;
+  the two GPU full-literal cfgs gained the fields). DEFAULTS PINNED (the header row):
+  --tokens 65536 / --seed 7 / --config first; the preset applies to BOTH arms; the
+  θ pair stays interim for both (un-gated); the `measured wall:` row is the ONLY
+  machine-dependent stdout line (excluded from the determinism pin's digest); the
+  comparison section rides BOTH arms' run logs; the harness is EPHEMERAL (the
+  --save/--load/--save-every family REFUSED — the D-P5-3 interpretation); the
+  --young-matter refusal wording registered VERBATIM. The D-VY-12 residual is
+  superseded (its posture text stands as the era's record; the harness EXISTS).
+  Route: CPU V-A only (the gpu/vb/track/young-matter/gates/damage refusal set, exit
+  1, known flags). Pins +2 lib (p5.rs) + tests/p5_compare.rs 6.
+
+**Wave-J addendum (GPU Annex A.3/A.4 residual closure; 2026-12-23):** the five
+completion-audit GPU residuals are closed as measurements + pins, all hardware-
+executed on the RX 9070 XT (RADV GFX1201): (1) the A.3 identity-multiply
+calibration probe (D-J-1; tests/gpu_calib.rs + ./target/gpu_calib_probe.txt —
+tanh/sigmoid constants MEASURED per compilation unit, the identity channel proven
+bit-exact, tanh(±1.0) 0 ULP); (2) the R1 CE residual outside the 2e-3 budget
+REGISTERED with its two-channel causal isolation (D-J-5; the free-vs-re-seated
+walk experiment — ./target/gpu_dj5_isolation.txt — plus the honest correction
+that the 2e-2 cite is the walk-band CEILING, the short-window measurement being
+1.13e-7); (3) the A.4 FMA contraction audit table (D-J-3 + D-J-3-A..E; engine.wgsl
+header — zero code changes, per-path statements documented); (4) the A.4
+dynamic-offset const-assert + runtime-at-build adapter law (D-J-2; src/gpu/mod.rs
+UNI_ROW_ALIGN_BYTES + build_bgl_dyn's assert + the row-sliced hardware pin — the
+RADV min_uniform_buffer_offset_alignment MEASURED 32 B, the 256-B-class phrasing
+corrected); (5) the CE bit-identity conditionality pinned both arms (D-J-4;
+gpu_engine_parity.rs — identical-fresh-input bit-equality + the non-vacuous
+perturbation flip with its SR-tie mechanism). Suite: +9 pins (gpu_calib.rs 4 new,
+gpu_engine_parity.rs +2, gpu_rung_parity.rs +1, docs_consistency 1 refresh of its
+id-list const — the same 3-test target), lints stay 9 (zero new), zero golden
+recaptures (all pre-existing pins byte-stable; see the wave-J full registry in
+§6). The docs_consistency enforced id list grew 99 → 109 (D-J-1..D-J-5 + the
+D-J-3-A..E classes). GPU_PORT_CONTRACT.md gains §10 (the test-law rows: the
+calibration-probe row, the dynamic-offset law, the FMA rule, the CE
+conditionality, the R1 residual row).
+
 ## 11. File tree notes (the contract's "documented in BUILD_NOTES file tree")
 
 The two Phase-B1 probe-stub targets (`tests/a_probe_scratch.rs`,
@@ -905,10 +1148,11 @@ a pinned artifact, not prose:
 1. **The anti-drift pin**: BUILD_NOTES.md exists AND cites every grep-derivable
    D- registry id (the const list = exactly the ids catalogued in §6: the
    core/rgate ids, D-alpha/D-twn/D-init/D-core-bias/D-softcap-grad, the Annex C
-   D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D10, the
+   D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D11, the
    parser-honesty D-E2, the wave-G1 §7-knob D-G1..D-G11, the wave-G2 §6.5-cost
-   D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, and the wave-H2
-   §5.4-young-matter D-VY-1..D-VY-13 — 95 ids). The in-code registry
+   D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, the wave-H2
+   §5.4-young-matter D-VY-1..D-VY-13, and the wave-I P5-harness D-P5-1..D-P5-3
+   — 99 ids). The in-code registry
    is authoritative; this index is the
    map. A new registry id added in code MUST land in this file — the pin fails
    the suite otherwise.

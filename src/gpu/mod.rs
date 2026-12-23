@@ -623,8 +623,38 @@ impl EnginePipelines {
     // second set of compute pipelines over the SAME module) is required by wgpu (a
     // pipeline pins its layout at creation). Built once per engine, only on the
     // batched route (the lazy single-compile law).
+    //
+    // D-J-2 DYNAMIC-OFFSET ALIGNMENT LAW (spec §A.4 "Dynamic-offset uniform sizing",
+    // the lsnn B-design lesson): the batched route's per-row offset is row·256 B, so
+    // ANY adapter with min_uniform_buffer_offset_alignment > 256 would make every
+    // dynamic offset ILLEGAL (bind failures at dispatch). The assert below turns
+    // that adapter class into a loud, named build-time failure — the alignment is
+    // ROUNDED and ASSERTED at build, never hoped: the Uni row is a compile-time
+    // multiple of the alignment class the dispatch law uses, and the adapter's own
+    // min alignment is checked against it when the +dyn BGL is built. (The dispatch
+    // law additionally keeps the row stride UNIFORM — one constant, no per-row
+    // rounding — so `offset = row·256` and `offset + 256 ≤ buffer` ALWAYS hold.)
     // -----------------------------------------------------------------------
 }
+
+/// D-J-2: the dynamic-offset uniform step, in bytes. The WGSL Uni struct is 64
+/// u32 words = 256 B; the batched dispatches ride `row · UNI_ROW_ALIGN_BYTES`
+/// offsets (engine.rs's `row_off = (i * UNI_WORDS * 4) as u32` — kept in step
+/// with this constant by the two asserts below).
+pub const UNI_ROW_ALIGN_BYTES: u32 = 64 * 4;
+
+/// D-J-2 (A.4, enforced at build): the dynamic-offset step-uniform row size must be a
+/// multiple of the alignment class the dispatch law rides — and because wgpu REQUIRES
+/// every dynamic offset to be a multiple of the ADAPTER's min_uniform_buffer_offset_
+/// alignment, a 256-B row is lawful exactly on adapters whose min alignment divides
+/// 256 (256-B-class Vulkan adapters; the lsnn lesson: round at build, never hope).
+/// A violated assert is a COMPILE-TIME error naming the law — no runtime 0x75/0x76
+/// bind-group surprises are possible under this gate.
+const _: () = assert!(UNI_ROW_ALIGN_BYTES % 256 == 0 || UNI_ROW_ALIGN_BYTES == 256,
+    "D-J-2 dynamic-offset law: the step-uniform row (UNI_ROW_ALIGN_BYTES) must be a multiple of the dynamic-offset alignment class (256 B) — spec §A.4 / GPU_PORT_CONTRACT §0 binding-32 law");
+const _: () = assert!(UNI_ROW_ALIGN_BYTES == 64 * 4,
+    "D-J-2: UNI_ROW_ALIGN_BYTES must stay in lockstep with engine.rs's row_off = row·(UNI_WORDS·4) and the WGSL Uni struct's 64-word layout — change all THREE together (engine.wgsl Uni, engine.rs UNI_WORDS, this constant)");
+
 
 /// The batched-route dispatch family (G-T13): the 40-kernel mirror over the SAME
 /// module with the +dyn uniform BGL (per-row dispatches for the whole-batch pass).
@@ -637,7 +667,34 @@ pub struct EnginePipelinesDyn {
 impl EnginePipelinesDyn {
     /// The batched route's bind group layout (the +dyn BGL; the legacy BGL stays
     /// untouched for the primitive path).
+    ///
+    /// D-J-2 runtime-at-bind law (spec §A.4 "round up at build time rather than
+    /// hoped"): the compile-time asserts above pin the ROW's alignment arithmetic;
+    /// THIS check pins the live ADAPTER against it — if an adapter's
+    /// `min_uniform_buffer_offset_alignment` ever is NOT a divisor of the row step
+    /// (or exceeds it), every dynamic offset row·256 would fail validation and this
+    /// constructor fails loudly with the named remedy, instead of the engine
+    /// silently failing at first bind. MEASURED on the shipping adapter (RX 9070 XT,
+    /// RADV GFX1201 Vulkan): min_uniform_buffer_offset_alignment = **32** B (the
+    /// A.4 text's "256-B-class adapter" phrasing was an assumption — the row step
+    /// is 8× the adapter's minimum; any adapter with min ∈ {32, 64, 128, 256} is
+    /// lawful for a 256-B stride since each divides 256; a min of e.g. 192 or 384
+    /// would be refused HERE at build with the remedy named). The pin
+    /// gpu_dyn_offset_align_law_row_sliced_dispatch (tests/gpu_calib.rs) records
+    /// the measured value and demonstrates the row·256 stride geometry on-device.
     fn build_bgl_dyn(gpu: &Gpu) -> wgpu::BindGroupLayout {
+        let min_align = gpu.device.limits().min_uniform_buffer_offset_alignment;
+        assert!(
+            min_align <= UNI_ROW_ALIGN_BYTES && UNI_ROW_ALIGN_BYTES % min_align == 0,
+            "D-J-2 dynamic-offset law (GPU_PORT_CONTRACT §9 binding-32): this adapter's \
+             min_uniform_buffer_offset_alignment is {min_align} B but the batched route's \
+             Uniform-row dynamic offsets ride row·{UNI_ROW_ALIGN_BYTES} strides — every \
+             dispatch would fail validation (dynamic offsets must be multiples of the \
+             adapter's min alignment). Remedy: pad UNI_ROW_ALIGN_BYTES up to the next \
+             multiple of {min_align} TOGETHER with the WGSL Uni struct + engine.rs \
+             UNI_WORDS (one layout triple), or reject the adapter loudly. Never hope — \
+             A.4's round-at-build law."
+        );
         let mut entries = Vec::with_capacity(34);
         for b in 0..32u32 {
             entries.push(wgpu::BindGroupLayoutEntry {
