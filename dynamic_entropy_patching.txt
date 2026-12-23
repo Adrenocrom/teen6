@@ -1,0 +1,67 @@
+# TEEN-UTF8 Annex D / Spec v7.0 Draft: Dynamic Entropy-Driven Byte Patching (BLT-Law)
+
+**Status:** Proposal / Experimental Extension  
+**Scope:** Online byte-stream recurrence, adaptive temporal compute, quantization-while-learning compatibility  
+**Vocabulary Law:** Strictly preserved at **256 raw bytes** (no static tokenizer, no BPE/Unigram dictionary).
+
+---
+
+## D.1 Motivation & Core Principle
+
+Under strict per-token execution (`spec_v_6_0.md` §3.5), every incoming byte triggers a full recurrent core step (`minGRU` / `RWKV-7`), gradient update, and stochastic-rounding (SR) writeback sweep regardless of predictability.
+
+Dynamic Entropy-Driven Byte Patching decouples **byte-level input/output** from **recurrent core cadence**:
+1. Predictable byte continuations (low instantaneous Cross-Entropy, `CE`) are accumulated into an open variable-length **byte patch** using a lightweight local encoder.
+2. High-surprise bytes (entropy spikes exceeding a calibrated threshold) close the current patch and trigger **one** heavy recurrent core update + SR writeback sweep.
+3. Unpredictable streams gracefully degrade to 1-byte patches (recovering exact `v6.0` per-token cadence), while compressible prose or structured streams achieve a 3×–6× reduction in core dispatches.
+
+---
+
+## D.2 Architecture & Data Flow
+
+The single-layer recurrent spine is split into three deterministic stages:
+
+1. **Local Byte Accumulator (Fast Path — Per-Byte):**
+   * Maintains a bounded patch buffer $B_p = [b_0, b_1, \dots, b_{k-1}]$ with $1 \le k \le K_{\max}$ (default $K_{\max} = 8$).
+   * Folds incoming byte embeddings $e(b_i) \in \mathbb{R}^{d_{\text{local}}}$ ($d_{\text{local}} \ll N_{\text{hidden}}$, e.g. $d_{\text{local}} = 64$) via a lightweight causal shift/hash projection into the patch summary vector $u_p \in \mathbb{R}^{d_{\text{local}}}$.
+   * Evaluates a fast local next-byte predictor $P_{\text{local}}(b_i \mid B_p, h_{t-1})$ over the 256-byte alphabet to obtain the instantaneous surprise (cross-entropy in nats):
+     $$\ell_i = -\ln P_{\text{local}}(b_i \mid B_p, h_{t-1})$$
+
+2. **Patch Boundary Gate (The Surprise Law):**
+   A patch $B_p$ is **closed and committed** to the recurrent core immediately before byte $b_i$ if **any** of the following three conditions holds:
+   * **Absolute Surprise Threshold:** $\ell_i > \theta_{\text{ent}}$ (default $\theta_{\text{ent}} = 2.0\text{ nats}$).
+   * **Relative Entropy Jump (Monotonic Spike):** $\ell_i - \ell_{i-1} > \Delta_{\text{ent}}$ (default $\Delta_{\text{ent}} = 0.75\text{ nats}$).
+   * **Hard Patch Ceiling:** Current patch length reaches $k = K_{\max}$ (prevents unbounded latency and bounds lookahead memory).
+
+   *Cold-Start / Warmup Law:* During the first $W_{\text{patch}}$ bytes (default $2^{12}$), the gate is forced open at every byte ($k = 1$) so the local predictor and core establish baseline statistics before skipping begins.
+
+3. **Recurrent Core & Readout (Slow Path — Per-Patch):**
+   * Upon patch closure at boundary $t$, the patch summary $u_p$ (plus positional length encoding $\text{enc}(k)$) is projected into the primary recurrent core (`V-A minGRU` or `V-B RWKV-7`).
+   * The core advances one state transition $h_{t-1} \to h_t$, computes the patch-aggregated loss $\mathcal{L}_p = \sum_{j=0}^{k-1} \ell_j$, updates Adam moments in high precision, and executes the quantized weight writeback sweep (`R0`/`R1`/`R2` with ChaCha8 SR).
+
+---
+
+## D.3 Interaction with Existing `teen6` Laws
+
+* **Quantization-While-Learning (§4):** Unchanged. Because core writebacks occur once per patch instead of once per byte, ChaCha8 RNG draw consumption scales inversely with average patch length $\bar{k}$, extending the GPU `u32` stream-ceiling budget by a factor of $\bar{k}$.
+* **Structural Plasticity (§5 Mitosis & Pruning):** Structural ticks $T_{\text{evo}}$, `warmup`, `age-min`, and `cooldown-tokens` MUST be measured in **ingested stream bytes** (not core patch steps) so structural cadence remains invariant to stream compressibility.
+* **Held-Out Evaluation (§6.2):** Evaluation pauses occur strictly at **patch boundaries** nearest to the scheduled $W_{\text{eval}}$ byte mark. When restoring from snapshot, both the core state $h_t$ and the local byte accumulator state are restored bit-identically.
+* **Generation (`gen` verb, §6.1):** Runs byte-by-byte through the fast local predictor conditioned on $h_t$, triggering a core transition $h_t \to h_{t+1}$ whenever the sampled byte satisfies the Patch Boundary Gate (preserving the UTF-8 continuation mask).
+
+---
+
+## D.4 Proposed CLI Knobs & Persistence
+
+* `--patch-mode off|fixed|entropy` (default `off` for strict `v6.0` bit-identity; `fixed` sets $\theta_{\text{ent}} = \infty$, committing strictly every $K_{\max}$ bytes).
+* `--patch-max-len K` (sets $K_{\max} \in [1, 32]$, default `8`).
+* `--patch-theta F` (sets absolute surprise threshold $\theta_{\text{ent}}$ in nats, default `2.0`).
+* `--patch-delta F` (sets relative entropy jump $\Delta_{\text{ent}}$ in nats, default `0.75`).
+* **Savefile (`TEENV600` Additive Section `[11]`, magic `"PTCH"`):** Persists local accumulator weights, patch threshold configuration, and running average patch length $\bar{k}$ instrument.
+
+---
+
+## D.5 Acceptance & Falsification Pins
+
+1. **Degenerate Identity Pin (`P-D1`):** Setting `--patch-mode fixed --patch-max-len 1` MUST produce byte-identical CE traces, RNG draws, and savefile hashes to `--patch-mode off`.
+2. **Compressibility Speedup Pin (`P-D2`):** On repetitive or natural-language fixtures (`shakespeare.txt`), `--patch-mode entropy` MUST achieve $\bar{k} \ge 2.5$ after warmup while maintaining held-out `eval` CE within $\le +0.05\text{ nats}$ of the per-token baseline.
+3. **Random-Noise Fallback Pin (`P-D3`):** On uniform high-entropy random bytes ($\ell_i \approx \ln 256 \approx 5.545\text{ nats}$), $\bar{k}$ MUST collapse to $1.00 \pm 0.01$ (proving no blind skipping on incompressible data).

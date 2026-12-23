@@ -22,10 +22,13 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
     // the Annex C registry D-A1..D-A16 (src/annexc.rs), the damage registry D-C1..C10
     // (src/damage.rs), the calibration registry D-D1..D-D11 (src/calib.rs), the parser
     // honesty note D-E2 (tests/parser_honesty.rs), the wave-I P5 registry D-P5-1..3
-    // (src/p5.rs) and the wave-J GPU-Annex registry D-J-1..D-J-5 (+ the D-J-3-A..E
+    // (src/p5.rs), the wave-J GPU-Annex registry D-J-1..D-J-5 (+ the D-J-3-A..E
     // per-path classes; tests/gpu_calib.rs + src/gpu/mod.rs + src/gpu/shaders/
-    // engine.wgsl + tests/gpu_engine_parity.rs + tests/gpu_rung_parity.rs).
-    const IDS: [&str; 109] = [
+    // engine.wgsl + tests/gpu_engine_parity.rs + tests/gpu_rung_parity.rs) and the
+    // wave-K measured-VRAM registry D-K-1..D-K-5 (src/vram_probe.rs).
+    // The const count stays 114 (the wave-K law: keep the format EXACTLY per the
+    // established per-wave list style).
+    const IDS: [&str; 114] = [
         "D-alpha",
         "D-twn",
         "D-init",
@@ -59,6 +62,14 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
         // tests/gpu_rung_parity.rs (D-J-5 the R1 CE-residual causal isolation))
         "D-J-1", "D-J-2", "D-J-3", "D-J-3-A", "D-J-3-B", "D-J-3-C", "D-J-3-D", "D-J-3-E",
         "D-J-4", "D-J-5",
+        // wave K (the measured-VRAM-peak fdinfo instrument; the registry lives in
+        // src/vram_probe.rs — D-K-1 host-capability probe + fallback ladder
+        // (MEASURED: fdinfo live, debugfs root-only, sudo -n unavailable),
+        // D-K-2 the delta-sampling law, D-K-3 the wgpu-30 non-exposure
+        // MEASURED (…/wgpu-30.0.2/src/api/device.rs public-fn list), D-K-4 the
+        // sampling cadence + zero-touch law, D-K-5 the default-path
+        // byte-identity law (tests/zz_wavek_step0_probe.rs latch))
+        "D-K-1", "D-K-2", "D-K-3", "D-K-4", "D-K-5",
     ];
     let mut missing: Vec<&str> = Vec::new();
     for id in IDS {

@@ -184,6 +184,15 @@ pub struct TrainCfg {
     /// mask consumers are the §5 structural gates which the same arm disables via
     /// structural_enabled = false. The ONLY writer is the p5-compare harness (arm F).
     pub fixed_n_init: bool,
+    /// §6.4/§6.5 wave K (D-K-4: the train-route sampling cadence; defaulted FALSE =
+    /// the pre-wave-K behaviour, byte-identical): when true, the driver arms the
+    /// out-of-band VramProbe (D-K-1's gate must ALSO hold) and takes the registered,
+    /// zero-touch cadence samples — baseline BEFORE any step, at every scheduled
+    /// structural/eval tick boundary the loop already crosses, and at the end. No
+    /// engine chain consumes anything from the probe (bit-identity by
+    /// non-participation; the STEP-0 D-K-5 latch pins it). The report carries the
+    /// measured DELTA PEAK as TrainReport.vram_peak_delta (opt-in only).
+    pub optin_vram_sample: bool,
 }
 
 /// D-D1 (§5.5 C_cal, calibration-walk disclosure): the spec names C_cal only as a
@@ -235,6 +244,7 @@ impl Default for TrainCfg {
             freq_lr: false,              // §4.5 (wave G1): the Zipf shaping is OFF by default
             structural_enabled: true,    // §6.4 P5 (wave I, D-P5-1): the shipped structural law (arm-F seam defaulted ON)
             fixed_n_init: false,         // §6.4 P5 (wave I, D-P5-1): the D-mask-init half-capacity law (arm-F seam defaulted OFF)
+            optin_vram_sample: false,    // §6.5 (wave K, D-K-5): the measured-VRAM session is OPT-IN (the default path is byte-identical)
         }
     }
 }
@@ -337,6 +347,15 @@ pub struct TrainReport {
     /// §5.4 (wave H2/D-VY-2): the A_young the run consumed (the registered constant —
     /// the honest echo of the [NEW-default] constant's value; 0 when unarmed).
     pub young_matter_a_young: u32,
+    // -------------------------------------------------------------------- wave K
+    /// D-K-2/D-K-4: the run's measured-VRAM DELTA PEAK (the out-of-band fdinfo
+    /// sampler's max-over-t of resident(t) − resident(t₀), where t₀ = the baseline
+    /// BEFORE the driver's first GPU-side touch; the CPU route never touches a GPU
+    /// device, so its probe samples only the baseline + the end — the measured
+    /// delta is then honestly 0/absent per D-K-1's zero-law). None = the session
+    /// was not enabled (the DEFAULT path: the knob/flag absent — the D-K-5
+    /// byte-identity law; the additive row printing stays the CLI's opt-in arm).
+    pub vram_peak_delta: Option<u64>,
 }
 
 /// Logit-space L1 of W_out (§6.4 P1 instrument; ‖W_out‖₁ over dequantized values).
@@ -670,6 +689,19 @@ pub fn train_stream_g(
     // the measured rows are plausibility-pinned (law 7: not bit-golden).
     let wall_start = std::time::Instant::now();
 
+    // ---- wave K (D-K-4): the out-of-band VRAM sampler. Its cadence rides ONLY the
+    // boundaries the loop already crosses (baseline before token 0, each scheduled
+    // eval/structural tick boundary, end). With cfg.optin_vram_sample = false the
+    // probe stays DISARMED and every call here is an empty pass — the D-K-5
+    // byte-identity law (the CPU route holds no GPU device; the measured delta on
+    // this route is honestly absent per D-K-1's zero-law, which the report's
+    // vram_peak_delta = None echoes outside the opt-in).
+    let vram_probe = crate::vram_probe::VramProbe::arm();
+    let vram_probe_active = cfg.optin_vram_sample && vram_probe.armed;
+    if vram_probe_active {
+        let _ = vram_probe.baseline();
+    }
+
     for t in 0..target {
         let x_t = corpus[t];
         let x_t1 = corpus[t + 1];
@@ -963,9 +995,20 @@ pub fn train_stream_g(
             let l1 = w_out_l1(&params);
             wout_l1_at_ticks.push(l1);
             last_wout_l1 = l1;
+            // ---- wave K (D-K-4): the registered tick-boundary sample (AFTER the eval
+            // pause/restore + the scheduler consults have fully restored the online
+            // world; pure file IO on the main thread; DISARMED on the default path —
+            // VramProbe::sample returns None and nothing else happens).
+            if vram_probe_active {
+                let _ = vram_probe.sample();
+            }
         }
     }
     let _ = (TEVO,); // (T_evo used via structural_tick cadence; import parity pin)
+    // ---- wave K (D-K-4): the END-of-run sample (the delta peak's final candidate).
+    if vram_probe_active {
+        let _ = vram_probe.sample();
+    }
     // ---- wave G2 (D-G2b): wall stop + the measured §6.5 rows.
     let wall_seconds = wall_start.elapsed().as_secs_f64();
     // wave G2 (D-G2c): the END-of-run ACTIVE parameter count (the bytes/param-data
@@ -1054,6 +1097,9 @@ pub fn train_stream_g(
         // ---- wave G2 (D-G2b/D-G2e): the §6.5 measured + computed cost rows.
         cost_measured: Some(measured),
         cost_rows: cost_rows_print,
+        // ---- wave K (D-K-2/D-K-4): the measured-VRAM delta peak (the opt-in arm;
+        // None = the session was not enabled — never a fake 0 on the default path).
+        vram_peak_delta: if vram_probe_active { vram_probe.peak() } else { None },
     };
     let _ = cost_data; // the CLI rebuilds the block after the --save byte measurement
     (rep, params, exec)

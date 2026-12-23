@@ -392,6 +392,7 @@ updated rows):
 | `parser_honesty.rs` | 10 | wave-E flag governance: unknown-flag exit 1 NAMING the flag on every verb, missing-value class (flag-shaped/empty value slots), negative-number tolerance, the §A.1 `--force-rung` law (r1/r0 cold-train accept + interrupt line + report rows + R1-start VRAM table + R0 ≡ default byte identity, vb/gpu route refusals), ReplayStore live-API law; **the gates/calibrate `--force-rung`-knownness arm honestly re-dressed under D-D11 (the interrupt line still logs — the flag stays KNOWN — and the walk refusals as non-#1)** |
 | `cli_ladder.rs` | 5 | wave H1 (§4.7): **the STEP-0 savefile-hash + report-row no-default-change proof (the pre-edit binary's artifact: 60,908 B, FNV-1a 0x39818b7f — the D-VH-9 no-tail compat law)**; the two EXACT ladder-scope route refusals (V-B, quoting §3.4/§2.3-row-4 "R0 only"; GPU, quoting GPU_PORT_CONTRACT §5) via a loaded R1 rung savefile; the D-VH-8 CLI-priority × loaded-rung mismatch refusal; the CPU-route R1 warm resume (train --load + gen walk on the R1 codes) |
 | `p5_compare.rs` | 5 | wave I (§6.4 P5 research harness, src/p5.rs D-P5-1..3): the byte-identical two-invocation determinism law (the ONE filtered machine row = `measured wall:`), the delta row + parseable CE columns, the arm-F fixed-size shape (zero births/prunes/noops/tick-rows; end-N = N_max) vs arm-M's full T_evo cadence rows + the arms' IDENTICAL eval-tick counts (the shared §6.2 law), the exact D-P5-3 refusal wording set (gpu/vb/×4-track/young-matter/gates-damage/save-load-save-every + the tokens/T_evo floor + the unknown-flag audit class), the PINNED D-P5-2 defaults row + the preset echo ordering, the knobs-flow law (seed and tokens consumed in BOTH arms), the open-growth law (arm M births under --warmup 1 --age-min 1 while arm F stays fixed) |
+| `vram_probe.rs` | 4 | wave K (the measured-VRAM-peak instrument, src/vram_probe.rs D-K-1..D-K-5): the available-arm hardware-executed pin (the opt-in `vram --vram-sample` measured session on the real adapter — the additive row's byte shape, the mechanism name, the band edges, the lawful verdict strings, plausibility-pinned peak), the DEFAULT-path no-row law (D-K-5: knob absent ⇒ NO measured row, never a fake number), the band-verdict mapping at the exact audited edges (lib twin), and the train-route cadence law (D-K-4: the opt-in report field exists / the default is None + the sampler's bit-stream-neutrality proven bitwise over the paired runs' CE series) |
 | `smoke_train.rs` | 1 | the §6.2 smoke demonstration run (CE below the uniform reference) |
 
 **Disclosed: four 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
@@ -523,6 +524,26 @@ Honest accounting; each item is verifiable in the repo:
     only to lib callers; the CLI shows the stdout render only). Interpretation of the
     ΔCE direction/strength is the researcher's job — the harness only prints the
     comparison honestly (the D-P5-2/D-P5-3 posture).
+15. **The wave-K measured-VRAM instrument is OPT-IN and NOT a default-path
+    measurement** (D-K-1..5, src/vram_probe.rs): the fdinfo sampler runs only behind
+    `--vram-sample` / `TEEN6_VRAM_SAMPLE=1` (the CLI composes flag ∨ env and passes
+    the decision explicitly — a lib surface never reads the env), its measured DELTA
+    peak rides the D-K-2 delta law (the raw fdinfo residency includes ~192 MiB of
+    wgpu-allocator block reservation + driver overhead — MEASURED, hence the
+    measured 223,715,328 B delta peak at config #1 vs the 9,286,676 B computed
+    table = "OUT OF BAND (ABOVE)" verdict, which is the HONEST reading of the
+    overhead-inclusive measurement, never a fake within-band pass), and a host
+    without the fdinfo surface (or a default-path run) keeps D-G2f's honest
+    NOT-DECIDABLE arm unchanged (the STEP-0 latch pair proves the default path
+    byte-identical). The cross-node residual (other amdgpu GPUs' fds of the same
+    process enter the summed residency as a measured constant) is disclosed in
+    D-K-1. GPU_PORT_CONTRACT is untouched (no bit-stream/dispatch change).
+16. **Wave-K measured facts are artifacts, not code** (the gpu_dj5_isolation
+    precedent): `target/wavek_k1_k3_probe.txt` + `target/wavek_gpu_fdinfo_probe.txt`
+    park the host-capability probe + the wgpu-30 non-exposure measurement; the
+    D-K-3 finding (the public `wgpu::Device` exposes no VRAM/memory-budget query;
+    `memory_budget`/`VK_EXT_memory_budget` live only inside wgpu-hal's vulkan/dx12
+    backends) is quoted in BUILD_NOTES §10 with the measured numbers.
 
 ## 12. Project history and verification method
 

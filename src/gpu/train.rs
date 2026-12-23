@@ -569,6 +569,10 @@ fn _train_stream_gpu_dev(
         young_matter_armed_end: false,
         young_matter_units_end: 0,
         young_matter_a_young: 0,
+        // wave K (D-K-2/D-K-4): the GPU route carries NO fdinfo sampler cadence in its
+        // stream (the zero-touch law) — the route's measured peak rides the vram verb's
+        // own measured_engine_session instead (the opt-in arm); honestly None here.
+        vram_peak_delta: None,
     };
     (rep, params_f, exec_f)
 }

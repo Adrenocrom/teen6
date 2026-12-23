@@ -133,6 +133,7 @@ fn rt3_rgate_ladder_climb_fp32_to_fp16sr_live_stream_n512() {
         freq_lr: false,
         structural_enabled: true, // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default ON)
         fixed_n_init: false,      // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default OFF)
+        optin_vram_sample: false, // §6.5 (wave K, D-K-4/D-K-5): full-literal cfg (the measured session is opt-in; default OFF)
     };
     let corpus = cycle32_fixture(8192);
     let held = cycle32_fixture(4096);
