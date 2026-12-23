@@ -38,3 +38,7 @@ pub mod vb;
 pub mod annexc;
 pub mod calib;
 pub mod cli;
+/// §6.4 P5 research harness (wave I): the mitosis-growth vs fixed-size comparison
+/// (`p5-compare`) — the D-VY-12 registered residual, BUILT. Its D-P5 registry carries
+/// the wave's interpretations (BUILD_NOTES §6 indexes the ids).
+pub mod p5;

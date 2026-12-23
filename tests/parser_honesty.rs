@@ -179,18 +179,23 @@ fn force_rung_is_a_known_flag_on_gates_and_calibrate() {
     assert_eq!(out.status.code(), Some(0), "stderr: {m}");
     assert!(m.contains("--force-rung: matter-ladder manual override to START rung R1"),
         "the §4.7 interrupt line (gates path): {m}");
-    // and `calibrate` (a CPU-only verb; --force-rung rides the same build_cfg):
+    // and `calibrate` (a CPU-only verb; --force-rung rides the same build_cfg — the
+    // KNOWNNESS law: the interrupt line fires from build_cfg as before, so the flag is
+    // still validated + logged there, never silently swallowed). Wave-I (D-D11): the
+    // §5.5 walk itself now REFUSES the non-#1 cfg (the forced/non-default form is not
+    // the §7-config-#1 DEFAULT form) — the walk-armed side of the law lives in the
+    // D-D11 pins (the #1-default calibrate walks; the calib_cli §-D-D11 section):
     let out = bin()
         .args(["calibrate", "--source", &corpus, "--hidden", NH, "--slab", SLAB,
                "--force-rung", "r0"])
         .output()
         .expect("spawn");
-    let s = String::from_utf8_lossy(&out.stdout);
     let m = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stderr: {m}");
+    assert_eq!(out.status.code(), Some(1), "stderr: {m}");
     assert!(m.contains("--force-rung: matter-ladder manual override to START rung R0"),
-        "the §4.7 interrupt line (calibrate path): {m}");
-    assert!(s.contains("calib: corpus_len="), "the calibration ran (the verb consumed the cfg): {s}");
+        "the §4.7 interrupt line (calibrate path; the KNOWNNESS law — no 'unknown flag'): {m}");
+    assert!(!m.contains("unknown flag"), "--force-rung stays KNOWN on calibrate (only the walk is D-D11-refused): {m}");
+    assert!(m.contains("REFUSED"), "the D-D11 walk refusal (the forced/non-default cfg is not the §5.5 #1 default form): {m}");
 }
 
 /// `--force-rung bogus` → exit 1 (usage-class), message names the flag and the law.

@@ -93,7 +93,16 @@ verbs:
   gates    --source PATH [--gate p0|p2|p3|p4]
   damage   --source PATH
   vram     [--hidden N] [--slab N]
-  calibrate --source PATH [--calibrate-source PATH]  (§5.5; CPU-path)
+  calibrate --source PATH [--calibrate-source PATH]  (§5.5; CPU-path; the walk runs at
+                      §7 config #1 EXACTLY — a non-#1 effective config is refused exit 1
+                      with the fix command named, wave I D-D11)
+  p5-compare --source PATH [--tokens N] [--seed U64] [--config first|mid|max]
+                      (§6.4 P5 research run: mitosis-growth (arm M) vs fixed-size
+                      (arm F) over the SAME stream/seed/budget; NOT a gate; defaults
+                      PINNED --tokens 65536 --seed 7 --config first (D-P5-2); CPU
+                      V-A only (D-P5-3 refusals: --backend gpu / --variant vb /
+                      --track-* / --young-matter / --gates / --damage / save+load;
+                      no savefile tails — the research harness is ephemeral))
 
 common flags:
   --hidden N --slab N --eta-core F --eta-out-factor F --eval-every k
@@ -141,7 +150,8 @@ common flags:
                       per token on the input-side core maps W_hv/W_inα, from the §2.1
                       frequency tracker (m, n); the readout factor law unchanged)
   --backend cpu|gpu   (train only; Phase C1: the per-token engine step on device)
-  --calibrate-source PATH  (§5.5: optional dedicated calibration corpus)
+  --calibrate-source PATH  (§5.5: optional dedicated calibration corpus; the calibrate
+                      walk itself is config-locked to §7 config #1 — D-D11)
   --struct-theta S,P  (§5.5 REPRODUCE-ONLY: must match the loaded savefile's calibrated
                       echo bit-for-bit; a single-value form is retired — refused;
                       ad-hoc overrides are not a sanctioned mode; calibrate --struct-theta
@@ -344,12 +354,21 @@ refreshed; measured under the full `cargo test` run with the hardware GPU pins
 re-executed on the RX 9070 XT), compile with 0 errors and 9 pre-existing benign lint
 warnings, on the AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan)
 adapter (GPU tests skip-graceful without one; `TEEN6_REQUIRE_GPU=1` turns skips into
-failures). Breakdown by
-test-file group, per `BUILD_NOTES.md` and the `#[test]` inventory:
+failures). **Wave I (2026-12-23) brings the suite to 284/284** (was 273 post-H2; +11:
+  lib 104→107 (the calib D-D11 comparator + src/p5.rs's 2 harness pins), calib_cli 9→12
+  (the D-D11 gold + the refusal arm + the gate-order arm, the walk pins re-dressed at #1),
+  p5_compare 5 (new; the other 21 groups unchanged), details below) — the
+wave's STEP-0 calibrate gold (both invocations stdout-FNV 4044715167, bit-identical
+pre/post-change modulo the additive D-D11 echo) and the wave-H no-default-change proofs
+all held. Breakdown by
+test-file group, per `BUILD_NOTES.md` and the `#[test]` inventory (the per-group
+counts below remain the wave-H2 snapshot; the wave-I deltas are named in the
+updated rows):
 
 | Group | Count | What it pins |
 |---|---|---|
 | lib (unit, `src/`) | 104 (96 + 8 wave-H2) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, **§5.2 half-capacity init law (N_init = 256 of 512; odd-N floor) + the REAL-RUN mitosis birth pin (fresh-model run, no hand edits, wave-A)**, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence/F(d), P4 (i)/(ii)/P4-H — D-C1..C10)**, **§5.5 calibration units (nearest-rank percentile hand ref, degeneracy fallback, THZ0-echo layout laws, θ-source rows — D-D1..D-D10)**, **Annex C: TrackCtx::reset law (adaptive zeroed / fixed B,G kept), the 786,432-trace memory coverage law, the §4.3 zero-point no-draw quirk (D-A16)**, **wave-G2 §6.5 cost-row units (MFLOPs d=512 anchors 2.0972/12.06 bit-pinned, the d=4096 column + ×36/×8/×40 factors, bytes/param rows, the full cost_rows law) — D-G2a..D-G2f**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5: the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 no-scale-inheritance law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac ≥1%-block/<1%-promote arms, the parity promote + the D-VH-5 refusal, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable coupling shape, the driver wiring/counters, the shared-interrupt-site reset law, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume continuation, the §4.4 coupling blocked/satisfied arms, the revert-precedes-gating order — D-VH-1..14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8: the A_YOUNG independence + own_rung shape, the ownership dispatch element-exact at a mixed maturity set, the writeback-sweep ownership + the real-sweep shape, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young byte-shape + the cooldown/T_cool twins law, the ladder promotion+revert both-populations law incl. the young RTNE(dequant) golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge+disarm — D-VY-1..13)** |
+
 | `cli_exit_codes.rs` | 13 | exit 1/2/3 mapping, η_out ≤ 100 law, P0 non-vacuity + vacuous→exit-3, `vram` audited totals, V-B CPU train exit-0, V-B GPU refusal exit-1, V-B gates/damage refusal exit-1 |
 | `eval_restore.rs` | 2 | snapshot/restore bit-identical continuation; interleaved eval leaves the online stream untouched |
 | `gen_utf8.rs` | 2 | UTF-8 mask never emits torn sequences; cold bootstrap + greedy determinism |
@@ -369,17 +388,23 @@ test-file group, per `BUILD_NOTES.md` and the `#[test]` inventory:
 | `cli_knobs.rs` | 15 | wave G1 (the §7 knob table): per-flag §7 laws (`--config` preset governance + explicit-beats-preset, `--matter-run` R0-logged/R1-R2-refused — the R1/R2 refusal reason refreshed wave-H2 to name the EXISTING H1 driver, the `--young-matter` R0-vacuous refusal in its D-VY-1 wording, `--warmup/--age-min/--k-split/--k-prune/--cooldown-tokens` growth thresholds, `--save-every` snapshots, `--freq-lr` Zipf law, train `--load` warm resume + reset knobs, `--gen-seed` XOR chain, the `-d` alias) + **the STEP-0 no-default-change proof: the flagless train/gen runs are byte-identical to the pre-wave-G1 hard-coded reference row (incl. the lib instrument bits `0x3f94a9ac`)** + **the wave-H1 STEP-0 savefile-hash form (the pre-edit artifact 60,908 B / 0x39818b7f)** |
 | `cli_young.rs` | 7 | wave H2 (§5.4): the D-VY-11 route-scope refusals (V-B/GPU via the young flag — the exact wrapped LADDER/YOUNG messages), the gates/damage/calibrate train-session-scope refusals, the D-VY-10 resume law (the flagless young-load refusal exit 1 + the unarmed file's lawful flagless resume), the YNGM savefile roundtrip (maturity bits + fine-rung tensors byte-exact + the additive-tail shape), the forced-R1 armed real run (exit 0 + the arm log + the persisted armed posture), the gen dispatch liveness (a young-row rewrite moves the gen walk's state evolution — the D-VY-13 read law) |
 | `behavior_programs.rs` | 9 | wave G2 (§6.5 cost rows + P3 revival + the behavior programs): **§5.3 pruning law** (all-four-conjuncts deactivate, one-conjunct survival per arm, K_prune cap, tracker/row/bias-clear invariants, **prune-before-mitosis same-tick freed-slot reuse**), **§5.3 synaptogenesis** (+0.01 top-K_syn links + θ_syn filter over the birth's outgoing column — the wave-A birth pin's complement), **§6.2 sustained escape** (the completing-3-run minimality from the escape point + the §6.4 P1 **AT-ESCAPE-TICK** ‖W_out‖₁ read — D-G2a, the golden 32-byte-cycle fixture) with a non-escaping control, **the P3 revival** (§6.4 predicate well-formed; (iii) measured-peak honestly NOT-DECIDABLE on this harness — never a fake pass; the ±2 % band edges 9,100,942 … 9,472,410 enforced; the θ sentence preserved), **the §6.5 cost rows** (spec-pinned MFLOPs anchors **2.0972 / 12.06** bit-pinned; the d = 4096 column 75.5/412.2 + the ×36/×8/×40 factors cross-pinned; bytes/param storage 2.0 at R0; the MEASURED denominators; VRAM computed 9,286,676 + the published band + the honest un-measured-peak disclosure), the `vram` verb's additive `cost …` block, the `gates --gate p3` report row, and the wave-G1 report-shape continuation law (cost fields additive, legacy fields untouched) |
-| `calib_cli.rs` | 9 | §5.5 CLI (wave-D): `calibrate` θ rows + degenerate fallback row, `--struct-theta` reproduce gate (cold / uncalibrated / mismatch / the RETIRED single-value form all refused exit 1 — D-D7), loaded-echo priority (exercised lib-side, D-D9), bit-identical calibration reruns |
-| `parser_honesty.rs` | 10 | wave-E flag governance: unknown-flag exit 1 NAMING the flag on every verb, missing-value class (flag-shaped/empty value slots), negative-number tolerance, the §A.1 `--force-rung` law (r1/r0 cold-train accept + interrupt line + report rows + R1-start VRAM table + R0 ≡ default byte identity, vb/gpu route refusals), ReplayStore live-API law |
+| `calib_cli.rs` | 12 | §5.5 CLI (wave-D + the wave-I D-D11 config-fidelity law): `calibrate` θ rows + degenerate fallback row (re-dressed at §7 config #1 — the pre-D nh-8 posture IS a non-#1 refusal arm under D-D11), `--struct-theta` reproduce gate (cold / uncalibrated / mismatch / the RETIRED single-value form all refused exit 1 — D-D7), loaded-echo priority (exercised lib-side, D-D9), bit-identical calibration reruns, **D-D11: the STEP-0 byte-identity gold (the `--config first` AND the default-path calibrate stdout = the pre-wave-I capture rows + the ONE additive echo line; both pre-I golds were FNV-equal), the non-#1 refusal arm with the exact fix command (exit-first, no walk), the parse-class/CLI-priority/struct-theta order law, the #1 default ≡ --config first row equality** |
+| `parser_honesty.rs` | 10 | wave-E flag governance: unknown-flag exit 1 NAMING the flag on every verb, missing-value class (flag-shaped/empty value slots), negative-number tolerance, the §A.1 `--force-rung` law (r1/r0 cold-train accept + interrupt line + report rows + R1-start VRAM table + R0 ≡ default byte identity, vb/gpu route refusals), ReplayStore live-API law; **the gates/calibrate `--force-rung`-knownness arm honestly re-dressed under D-D11 (the interrupt line still logs — the flag stays KNOWN — and the walk refusals as non-#1)** |
 | `cli_ladder.rs` | 5 | wave H1 (§4.7): **the STEP-0 savefile-hash + report-row no-default-change proof (the pre-edit binary's artifact: 60,908 B, FNV-1a 0x39818b7f — the D-VH-9 no-tail compat law)**; the two EXACT ladder-scope route refusals (V-B, quoting §3.4/§2.3-row-4 "R0 only"; GPU, quoting GPU_PORT_CONTRACT §5) via a loaded R1 rung savefile; the D-VH-8 CLI-priority × loaded-rung mismatch refusal; the CPU-route R1 warm resume (train --load + gen walk on the R1 codes) |
+| `p5_compare.rs` | 5 | wave I (§6.4 P5 research harness, src/p5.rs D-P5-1..3): the byte-identical two-invocation determinism law (the ONE filtered machine row = `measured wall:`), the delta row + parseable CE columns, the arm-F fixed-size shape (zero births/prunes/noops/tick-rows; end-N = N_max) vs arm-M's full T_evo cadence rows + the arms' IDENTICAL eval-tick counts (the shared §6.2 law), the exact D-P5-3 refusal wording set (gpu/vb/×4-track/young-matter/gates-damage/save-load-save-every + the tokens/T_evo floor + the unknown-flag audit class), the PINNED D-P5-2 defaults row + the preset echo ordering, the knobs-flow law (seed and tokens consumed in BOTH arms), the open-growth law (arm M births under --warmup 1 --age-min 1 while arm F stays fixed) |
 | `smoke_train.rs` | 1 | the §6.2 smoke demonstration run (CE below the uniform reference) |
 
-**Disclosed: three 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
-`tests/probe_scratch.rs` and `tests/zz_golden_probe.rs` are valid-but-empty integration targets
-(Phase-B1 comment stubs, kept because no tool existed to delete a Cargo test target cleanly;
-`zz_golden_probe.rs` is the Annex C round's retired golden-capture probe, whose captured values
-live hard-coded in `tests/annexc_tracks.rs`) plus wave-F's `tests/docs_consistency.rs` (3 pins on the
-doc artifacts). They contribute 0 tests (the three placeholders) and are honest dead weight,
+**Disclosed: four 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
+`tests/probe_scratch.rs`, `tests/g1_baseline_capture.rs` and `tests/zz_golden_probe.rs` are
+valid-but-empty integration targets (Phase-B1 comment stubs, kept because no tool existed to
+delete a Cargo test target cleanly; `zz_golden_probe.rs` is the Annex C round's retired
+golden-capture probe, whose captured values live hard-coded in `tests/annexc_tracks.rs`;
+`g1_baseline_capture.rs` is the wave-G1/wave-I STEP-0 capture probe, reverted to a
+provenance stub after its pins landed — the wave-I capture transcripts park at
+`target/step0_calibrate_golden.txt` (the pre-I binary's calibrate goldens, both
+invocations stdout-FNV 4044715167) and `target/step0_calibrate_golden_4k.txt`, values
+hard-coded in `tests/calib_cli.rs`) plus wave-F's `tests/docs_consistency.rs` (3 pins on the
+doc artifacts). The three G-era placeholders contribute 0 tests and are honest dead weight,
 not hidden coverage.
 
 ## 10. Documentation pointers
@@ -455,17 +480,38 @@ Honest accounting; each item is verifiable in the repo:
     changes anywhere while a run cannot reach the 16-tick gate (the wave-H1 STEP-0 savefile-hash +
     report-row pins prove it). The GPU-side ladder machinery (a device-side weight repack at a
     live gate) remains out of scope — the GPU fixes matter at its construction rung (contract §5).
-12. **The §5.4 young-matter machinery (wave H2) is CPU-V-A-only, with the §6.4 P5 posture
-    deferred**: the consumed §5.4 law ships (src/young.rs, D-VY-1..13 — the per-unit rung
+12. **The §5.4 young-matter machinery (wave H2) is CPU-V-A-only; the §6.4 P5 research
+    harness IS BUILT (wave I, `p5-compare`, src/p5.rs D-P5-1..3)**: the consumed §5.4
+    law ships (src/young.rs, D-VY-1..13 — the per-unit rung
     dispatch at every dequantize/SR-writeback site, maturation, mitosis born-young, the ladder
     double-move, the YNGM tail); the V-B/GPU routes and gates/damage/calibrate carry scope
-    refusals (D-VY-11, pinned). NOT built here (the honest residual, D-VY-12): the §6.4 P5
-    gate rows and the mitosis-growth-vs-fixed-size comparison harness; the armed engine's
+    refusals (D-VY-11, pinned). The P5 comparison runs as the flagged, un-gated
+    `p5-compare` research verb (the fixed-size arm = N_init N_max with the structural
+    machinery fully disabled — the D-P5-1 operationalization; defaults pinned, CPU V-A
+    only, the young-matter refusal wording registered, the run ephemeral — no savefile
+    tails). The harness IS the mitosis-growth-vs-fixed-size research run the §6.4 table
+    names; it is NOT a gate and emits no gate rows. The armed engine's
     second full-shape young copy is an ADDITIVE VRAM cost disclosed outside the audited
     flag-off `vram_table_bytes` table (D-VY-3a — the table and every pin unchanged); the
     armed run's maturation log rides the structural-tick cadence (no separate sub-tick
     instrument); and a young savefile loaded WITHOUT the flag is refused exit 1 (the
     CLI-priority restatement law, D-VY-10) rather than auto-armed.
+13. **The §5.5 calibration walk is config-locked to §7 config #1 (wave I, D-D11)**:
+    a non-#1 effective calibrate config is refused exit 1 with the exact fix command
+    named (the §5.5 "with §7 config #1 exactly" law as a loud gate). Honest residual
+    of the preregistered protocol: the walk at TRUE config #1 costs the nh-512
+    geometry (the wave-D nh-8 CLI tests became config-#1 walks or refusal arms —
+    the per-test budgets grew accordingly, disclosed per pin), and C_cal stays
+    min(2^20, corpus−1) (a shorter corpus keeps the protocol shape with the D-D1
+    shortfall disclosure — never a fake 2^20 claim).
+14. **The p5-compare comparison is a PRINTED research table, not an analysis engine**:
+    the delta row is a plain M-minus-F arithmetic of the two runs' own instruments
+    (f32, no statistical treatment), the wall row is a machine-dependent measured row
+    (excluded from the byte-pinned stdout), and the harness leaves NO artifact (no
+    savefile, no log file — the run log lives in the returned P5Arm structs, visible
+    only to lib callers; the CLI shows the stdout render only). Interpretation of the
+    ΔCE direction/strength is the researcher's job — the harness only prints the
+    comparison honestly (the D-P5-2/D-P5-3 posture).
 
 ## 12. Project history and verification method
 

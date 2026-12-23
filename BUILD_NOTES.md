@@ -63,7 +63,7 @@ The authoritative source of per-target counts is `cargo test` itself and the
 
 | Target | Tests | Laws the pins enforce |
 |---|---|---|
-| lib (unit, `src/`) | 104 (96 + 8 wave-H2) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5 — the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac arms, the parity/R0-refusal arms, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable shape, the driver wiring, the shared-interrupt-site resets, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume, the §4.4 coupling blocked/satisfied arms — D-VH-1..D-VH-14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — the A_YOUNG independence, the ownership dispatch element-exact, the writeback-sweep ownership, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young + parent-untouched byte law, the ladder promotion/revert both-populations law + the RTNE(dequant) young golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge — D-VY-1..D-VY-13)** |
+| lib (unit, `src/`) | **107** (104 + 3 wave-I: calib.rs's D-D11 comparator pin + src/p5.rs's 2 harness pins) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict; P3 band 9,100,942 … 9,472,410), R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, **§5.2 half-capacity init (N_init = 256 of 512 at config #1; odd-N floor — D-mask-init) + the real-run mitosis birth pin (wave A)**, ChaCha8 restore + draw-table laws, **§5.5 calibration (percentile hand ref, degeneracy fallback, echo layout, θ-source rows — D-D1..D-D10; the wave-I D-D11 comparator: the DEFAULT TrainCfg IS §7 config #1 in every consumed field and every known-knob deviation arm is caught)**, Annex C units, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence, P4 predicates — D-C1..C10)**, **wave-G2 §6.5 cost-row units (the d=512 MFLOPs anchors 2.0972/12.06 bit-pinned; the d=4096 column 75.5/412.2 + the ×36/×8/×40 footnote factors; bytes/param rows; the full cost_rows law — src/cost.rs D-G2a..D-G2f)**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5 — the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac arms, the parity/R0-refusal arms, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable shape, the driver wiring, the shared-interrupt-site resets, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume, the §4.4 coupling blocked/satisfied arms — D-VH-1..D-VH-14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — the A_YOUNG independence, the ownership dispatch element-exact, the writeback-sweep ownership, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young + parent-untouched byte law, the ladder promotion/revert both-populations law + the RTNE(dequant) young golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge — D-VY-1..D-VY-13)**, **wave-I §6.4 P5 harness units (src/p5.rs 2 — the two-arm same-stream law: arm F zero events + zero tick rows + N_init = N_max vs arm M's full T_evo cadence + the D-mask-init N_init, the open-growth births law, the comparison-section-in-both-run-logs law, the determinism of the non-wall fields — D-P5-1..D-P5-3)** |
 | annexc_tracks.rs | 27 | Annex C law pins incl. the track-off bit-identity golden (values live hard-coded in the file; captured by the retired zz_golden_probe), mutual-exclusion/gpu/damage refusals, AdaMax reference |
 | vb_variant.rs | 10 | §3.4 V-B law pins (hand refs, contraction law, spectral radius, savefile [10], UTF-8 mask, held-out non-vacuity) |
 | cli_exit_codes.rs | 13 | §A.1 exit-class mapping (0/1/2/3), η-core validation, η_out ≤ 100, P0 non-vacuity/vacuous exit-3, vram audited totals (918,272 params / 9,286,676 B strict), the V-B scope refusals |
@@ -346,6 +346,22 @@ Wave-D calibration registry — `src/calib.rs` (+ the train.rs/savefile/cli seam
 - **D-D10** — the θ-source log row: BOTH θ regimes log exactly ONE θ-source row
   per run ("theta-source: interim|calibrated (…)") — the honest provenance line
   you see in §3's smoke row.
+- **D-D11** (wave I) — §5.5 calibration config fidelity: the calibration walk runs
+  at §7 config #1 EXACTLY (src/calib.rs `cfg_is_config1` comparator + the CLI gate
+  in `cmd_calibrate`). A non-#1 effective config is REFUSED exit 1 with the exact
+  working command named ("teen6 calibrate --config first --source <path>"),
+  exit-FIRST (no walk; a tiny-corpus refusal arm proves the gate precedes the
+  4 KiB floor). The #1/default calibrate proceeds with rows BIT-IDENTICAL to the
+  pre-wave-I binary + the ONE additive echo line ("theta: calibrated at §7
+  config #1 exactly (§5.5 preregistered protocol; D-D11)") — the STEP-0 gold both
+  captured both invocations at stdout-FNV 4044715167 and pinned the equality.
+  D-notes: --force-rung/--matter-run explicit restatements are NOT the #1 default
+  form (refused); a preset + an overriding explicit flag is the comparator-faithful
+  §A.1 CLI-priority consumption; --max-tokens is in the calibrate vocabulary but
+  NEVER read on the calibrate path (the walk is C_cal-clamped from the corpus
+  length; the §A.1 vocabulary law keeps it known, the D-D11 honesty keeps it
+  disclosed); the pre-D fixture posture `--hidden 8 --slab 2` (nh ≠ 512) is
+  ITSELF a non-#1 refusal arm under the new law.
 
 Wave-E parser-honesty notes (the registry lives at the pins):
 
@@ -661,6 +677,10 @@ consumption notes):
   rows and the mitosis-growth-vs-fixed-size comparison harness do NOT (the
   honest residual the task's scopes law requires; the report's additive young
   fields + the run-log lines are the shipped observability).
+  **[wave-I refresh: the harness residual is CLOSED by src/p5.rs (D-P5-1..D-P5-3,
+  below) — the D-VY-12 posture text stands as the wave-H2-era record; the P5
+  research harness now EXISTS as a flagged, un-gated run (the `p5-compare` verb),
+  superseding this residual.]**
 - **D-VY-13** — the gen/eval read dispatch (the task's read-path deliverable):
   eval.rs's forward_ce/next_state (the §6.1/§6.2 walks, gen rides next_state)
   read the four matrix families through Params::row_dequant / the row loop —
@@ -668,6 +688,53 @@ consumption notes):
   the plain §4.2 read (same values, same single multiply — bit-identical);
   the dispatch liveness is pinned end-to-end (a young-row rewrite moves the
   gen walk's state evolution).
+
+Wave-I §6.4-P5 research-harness registry — `src/p5.rs` (the D-VY-12 residual,
+BUILT; the harness runs as a flagged, un-gated research run):
+
+- **D-P5-1** — the arm-F operationalization: NEITHER the spec nor paper §7 phase 5
+  defines the "fixed-size" arm's exact configuration. Implemented as the
+  operational reading: arm F runs N_init = N_max (the mask init all-active via the
+  new TrainCfg.fixed_n_init — DRAW-FREE, observable only in the mask; the forward
+  pass is mask-blind, the D-mask-init law) with the structural machinery FULLY
+  DISABLED: no mitosis, no pruning, no synaptogenesis, and NO structural ticks
+  scheduled at all (TrainCfg.structural_enabled = false skips the §3.5-step-8
+  block entirely — no burn, no counters, no tick rows; a plain §3.1–3.3
+  online-trained model at fixed N) — the honest fixed-size baseline, not a
+  "ticks-that-always-noop" fake. Arm M is the DEFAULT structural law exactly as
+  shipped (D-mask-init N_init = N_max/2, T_evo cadence, mitosis/pruning/
+  synaptogenesis). Both arms share the token stream, seed and token budget; the
+  honesty row "arm F: structural events disabled (fixed-size comparison, P5
+  research)" leads arm F's run-log section and rides every render. Neither field
+  is a CLI knob (the §A.1 audit keeps them out of every vocabulary); both are
+  full-literal-cfg fields defaulted to the pre-wave-I behaviour (byte-law).
+- **D-P5-2** — the CLI contract with PINNED defaults: `teen6 p5-compare --source
+  PATH [--tokens N] [--seed U64] [--config first|mid|max]`; defaults --tokens
+  65536 / --seed 7 / --config first (the header row prints them verbatim; the
+  preset applies to BOTH arms, topology + eval fields only — the D-G1 law; the LR
+  pair is always the §7 config's). The θ pair is the INTERIM constant pair for
+  both arms (0.05 / 0.01 — the harness is not gated; the §5.5 calibrated θ are a
+  gated-run law); the §6.2 eval laws are the standard ones (W_eval = 2^k, the
+  burn-in exclusion, H1/H2 references — the arms are train_stream runs verbatim,
+  only the structural cadence differs). The stdout is a pure function of
+  tokens/seed/preset (law 7): the ONE machine-dependent row is the `measured
+  wall:` line (real Instant reads, the D-G2b plausibility class), rendered
+  per-run and EXCLUDED from the determinism pin's digest; the comparison section
+  is emitted BOTH to stdout and into each arm's run log (the in-memory
+  P5Arm.run_log; P5 runs leave no savefile — D-P5-3).
+- **D-P5-3** — the route + scope refusals (the loud-refusal law): 'CPU V-A only'
+  enforced by exit-1 refusals naming the scope — `--backend gpu` (GPU_PORT_CONTRACT
+  §5), `--variant vb` (the R0-only posture cannot carry the mitosis arm), the four
+  `--track-*` flags (D-A14 train-session scope), `--young-matter` (THE exact
+  wording: "young matter is a separate P5 research run, not part of this harness"),
+  `--gates`/`--damage` (separate surfaces — the harness composes nothing), and the
+  savefile family `--save`/`--load`/`--save-every` (the research harness is
+  EPHEMERAL — no savefile tail of its own; the task's or-interpretation resolved
+  to REFUSE: the §A.2 persistence law is a train-surface law, and a P5 run that
+  persisted would be a gated-run-shaped artifact). All refusals are KNOWN flags in
+  the verb's explicit vocabulary (the audit consumes them cleanly; the refusal is
+  the contract-refusal precedent), fired BEFORE any walk or stream read.
+
 
 ## 7. Perf numbers (C2 close-out + R-T4 + G-T13; profile-labeled)
 
@@ -873,6 +940,42 @@ its (b)'s R1/R2 reason refreshed — the message-law updates, NOT golden shifts)
 Lints stay 9 (zero new; the eval/gen dequant dispatch reuses the existing warning
 set's sites).
 
+**Wave-I addendum (§5.5 config fidelity D-D11 + the §6.4 P5 harness D-P5-1..3):**
+
+- **I1 (§5.5 / D-D11)**: the calibrate walk is §7-config-#1-locked. The comparator
+  lives at src/calib.rs `cfg_is_config1` (the fields the walk CONSUMES: topology/
+  cadence/warmup, the seed chain, the SR rule, the LR pair, the growth constants,
+  the state posture, the ladder law, the Zipf shaping, the reset knobs, the carried
+  θ/echo); the CLI gate refuses exit 1 with the fix command, exit-first (no walk).
+  STEP-0 (g1_baseline_capture.rs, pre-edit binary): the `--config first` AND the
+  DEFAULT calibrate invocations produced the IDENTICAL stdout (FNV 4044715167,
+  target/step0_calibrate_golden.txt) — the D-G1 default ≡ first-law verified at the
+  verb, the additive echo is the ONLY post-I stdout delta (the capture re-run on the
+  post-change binary at the lawful-minimum 4-KiB walk: FNV 3666332434 EQUAL for both
+  invocations, now WITH the leading echo line). The 68-KiB pre-I measured row
+  (nh 8 flags) is NOT a #1 record — that finding IS D-D11; the true-#1 re-measure is
+  the env-gated TEEN6_CALIB_REMEASURE=1 arm (≈ 3 h; the in-CI protocol record is the
+  4-KiB lawful-minimum walk). Honest re-dress: the pre-D nh-8 CLI pins are refusal
+  arms or #1 re-dressed runs; parser_honesty's calibrate arm keeps the interrupt-line
+  (KNOWN)-proof and asserts the D-D11 refusal. Pins +1 lib (calib d-d11) + calib_cli
+  re-dressed (12), parser_honesty rebalanced (10, zero bar weakened — the
+  gates/calibrate knownness law STANDS, the walk refusals are additive asserts).
+- **I2 (§6.4 P5 / D-P5-1..3)**: the `p5-compare` research verb (src/p5.rs + the CLI
+  surface) — arm M = the shipped structural law; arm F = N_init = N_max +
+  structural machinery FULLY disabled (TrainCfg.structural_enabled = false skips the
+  §3.5-step-8 block ENTIRELY; fixed_n_init masks all-active — both seams are
+  full-literal-cfg fields defaulted to the pre-I behaviour, the wave-D/E precedent;
+  the two GPU full-literal cfgs gained the fields). DEFAULTS PINNED (the header row):
+  --tokens 65536 / --seed 7 / --config first; the preset applies to BOTH arms; the
+  θ pair stays interim for both (un-gated); the `measured wall:` row is the ONLY
+  machine-dependent stdout line (excluded from the determinism pin's digest); the
+  comparison section rides BOTH arms' run logs; the harness is EPHEMERAL (the
+  --save/--load/--save-every family REFUSED — the D-P5-3 interpretation); the
+  --young-matter refusal wording registered VERBATIM. The D-VY-12 residual is
+  superseded (its posture text stands as the era's record; the harness EXISTS).
+  Route: CPU V-A only (the gpu/vb/track/young-matter/gates/damage refusal set, exit
+  1, known flags). Pins +2 lib (p5.rs) + tests/p5_compare.rs 6.
+
 ## 11. File tree notes (the contract's "documented in BUILD_NOTES file tree")
 
 The two Phase-B1 probe-stub targets (`tests/a_probe_scratch.rs`,
@@ -905,10 +1008,11 @@ a pinned artifact, not prose:
 1. **The anti-drift pin**: BUILD_NOTES.md exists AND cites every grep-derivable
    D- registry id (the const list = exactly the ids catalogued in §6: the
    core/rgate ids, D-alpha/D-twn/D-init/D-core-bias/D-softcap-grad, the Annex C
-   D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D10, the
+   D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D11, the
    parser-honesty D-E2, the wave-G1 §7-knob D-G1..D-G11, the wave-G2 §6.5-cost
-   D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, and the wave-H2
-   §5.4-young-matter D-VY-1..D-VY-13 — 95 ids). The in-code registry
+   D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, the wave-H2
+   §5.4-young-matter D-VY-1..D-VY-13, and the wave-I P5-harness D-P5-1..D-P5-3
+   — 99 ids). The in-code registry
    is authoritative; this index is the
    map. A new registry id added in code MUST land in this file — the pin fails
    the suite otherwise.

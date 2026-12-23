@@ -99,6 +99,36 @@
 //!   θ_prune=..; degenerate=..; p99.9=..; p1.0=..)` — the §5.5 "record the degeneracy in
 //!   the run log" law. The train verb's stdout carries the same row content
 //!   (`theta-source: interim|calibrated ...`) via TrainReport.calibrated_theta.
+//! - **D-D11 (calibration config fidelity — §5.5 "with §7 config #1 exactly"; wave I).**
+//!   §5.5 preregisters the calibration protocol with §7 config #1 EXACTLY, while the
+//!   `calibrate` verb historically ran the walk at whatever config the caller passed
+//!   (build_cfg consumed the caller's flags). Implemented per the crate's reproduce-only
+//!   patterns (the --struct-theta / warm-resume loud-refusal law): the §5.5 walk runs at
+//!   §7 config #1 EXACTLY, else REFUSED (exit 1) with a message NAMING the exact working
+//!   command (`teen6 calibrate --config first --source <the caller's source>`) — never a
+//!   silent walk at a non-#1 config. Equality is over the FULL §7-config-#1-relevant
+//!   surface this walk consumes — anything that changes θ-prone behavior: (a) the four
+//!   §7-listed topology+eval fields the preset governs (N_h, slab, eval cadence k and
+//!   the derived W_eval, warmup — the §7 first row: 512 / 64 / 2^14 / 65536), (b) the
+//!   seed family (the SR/init chain --seed AND the structural salt's source) — the
+//!   pre-#1-defaults guard 0x5EED6, (c) the writeback rule (SR; the §4.3 law of the
+//!   walk's sweeps), (d) the θ-prone growth constants (--warmup/--cooldown-tokens/
+//!   --age-min/--k-split/--k-prune), (e) the state-rung posture (auto; the pre-gate fp32
+//!   walk — a forced rung or an R_gate override moves the whole walk), (f) the softcap
+//!   and the readout-LR pair (the Adam/§3.3 groups the walk consumes), (g) the §4.7
+//!   matter-ladder law (--matter-run R0 / no --force-rung) and (h) --freq-lr OFF (the
+//!   Zipf shaping is a train law, and §7 config #1 carries it off). Variant V-B and the
+//!   CPU-track flags are already refused BEFORE the gate (the wave-H2/D-A14 train-session
+//!   scope refusals), so the comparator never sees them. "It equals #1" (the pass arm):
+//!   the caller's effective config may be #1 spelled EITHER as the --config first preset
+//!   OR as the bit-identical explicit bundle/DEFAULT (D-G1: the default IS the §7 first
+//!   row — nh 512/slab 64/W_eval 2^14/W_eval-shift 14/warmup 65536 — so a flagless
+//!   calibrate at the defaults proceeds UNCHANGED, byte-identical stdout; the §A.1
+//!   explicit-beats-preset CLI priority folds them here). The echo: the calibrate
+//!   output gains ONE additive stdout line naming the config-#1 calibration ("theta:
+//!   calibrated at §7 config #1 ...") — the pre-existing calib/θ rows are byte-identical
+//!   to the pre-wave-I binary (STEP-0 gold: the §5.5 measured record row is pinned
+//!   exact; the additive echo is the D-D11 row in the additive-report precedent D-G2e).
 
 use crate::model::Exec;
 use crate::train::TrainCfg;
@@ -114,6 +144,11 @@ pub const THETA_ECHO_BYTES: usize = 28; // magic(4) + n(4) + θ_split(4) + θ_pr
 
 /// D-D4: the concrete "machine noise floor" (see the module registry note).
 pub const NOISE_FLOOR: f32 = 64.0 * f32::EPSILON;
+
+/// D-D11: the config-#1 calibration ECHO row (appended to the calibrate verb's stdout;
+/// the pre-existing calib/θ rows keep their pre-wave-I bytes — the STEP-0 pin).
+pub const CONFIG1_ECHO_LINE: &str =
+    "theta: calibrated at §7 config #1 exactly (§5.5 preregistered protocol; D-D11)";
 
 /// The calibration outcome (the §5.5 protocol product; serialized into the §A.2 config
 /// echo via savefile's Exec-calibrated-θ slot; every f32 carries its exact bits through
@@ -167,6 +202,39 @@ pub fn extract(samples: &mut [f32]) -> (f32, f32) {
     let p999 = percentile(samples, 99.9);
     let p1 = percentile(samples, 1.0);
     (p999, p1)
+}
+
+/// D-D11: is `cfg` §7 config #1 EXACTLY — every field the §5.5 walk consumes.
+/// The DEFAULT TrainCfg IS config #1 in every consumed field (D-G1: the §7 defaults row
+/// == the first preset row; verified field-for-field against TrainCfg::default and the
+/// D-G1 preset mapping), so the flagless/default calibrate path passes unchanged and
+/// the historical default-path behaviour is byte-identical (the D-D11 pins).
+pub fn cfg_is_config1(cfg: &TrainCfg) -> bool {
+    cfg.nh == 512
+        && cfg.slab == 64
+        && cfg.eval_shift == 14 // W_eval = 2^14 (the §7 first row; cfg.eval_shift is k)
+        && cfg.warmup == 65_536
+        && cfg.seed == 0x5EED6 // the §6.2 default chain seed (the walk's init/salt chain)
+        && matches!(cfg.rule, crate::matter::WritebackRule::SR)
+        && cfg.eta_core == 1e-4 // the §7 LR pair is NEVER preset, but #1 defines it
+        && cfg.eta_out_factor == 100.0
+        && cfg.softcap
+        && cfg.cooldown_tokens == crate::engine::TCOOL
+        && cfg.age_min == crate::engine::A_MIN
+        && cfg.k_split == crate::engine::K_SPLIT
+        && cfg.k_prune == crate::engine::K_PRUNE
+        && cfg.state_rung_auto // the R_gate scheduler ON (the §4.4 pre-gate fp32 walk)
+        && cfg.state_rung_override.is_none()
+        && matches!(cfg.rung, crate::matter::Rung::R0) // --force-rung / --matter-run law
+        && !cfg.force_rung
+        && !cfg.matter_run_named // an explicit R0 restatement is NOT the #1 default form
+        && !cfg.freq_lr
+        && !cfg.reset_rates
+        && !cfg.reset_trackers
+        && cfg.max_tokens == 1 << 18 // the driver-consumed budget field (the CLI sets u64::MAX for the C_cal clamp)
+        && cfg.save_every == 0
+        && cfg.gen_seed == 0
+        && cfg.calibrated_theta.is_none()
 }
 
 /// The §5.5 measurement + extraction, on a PRE-DRIVEN recorded tick series. The caller
@@ -536,6 +604,65 @@ mod tests {
         // sanity: a p99.9-anchor ABOVE the hot unit's d_act vetoes the split (the pair is
         // the decision parameter on the mitosis side too).
         assert_eq!(run_split(0.5), 0, "θ_split 0.5 > d_act 0.3: no split (the anchor decides)");
+    }
+
+    /// D-D11 (lib-side): the comparator's two arms. The DEFAULT TrainCfg IS §7 config #1
+    /// in every field the §5.5 walk consumes (D-G1's preset ≡ the defaults law; the
+    /// config_preset marker field is the §7/CLI provenance bookkeeping and stays out of
+    /// the comparator — the walk consumes geometry/cadence/seed constants, not the
+    /// marker). Any single θ-prone deviation (topology, cadence, seed, LR pair, state
+    /// posture, ladder law, warmup/k budgets, the Zipf shaping, a loaded θ) is caught.
+    #[test]
+    fn d_d11_comparator_default_is_config1_and_every_known_knob_deviation_is_caught() {
+        use crate::matter::Rung;
+        use crate::matter::WritebackRule;
+        // (a) the default IS #1 (this is the default-path-unchanged byte law's root)
+        assert!(cfg_is_config1(&TrainCfg::default()));
+        // (b) the `--config first` PRESET-projected cfg (build_cfg's preset arm) is #1:
+        //     the marker field differs, the consumed fields do not (D-G1: the preset
+        //     re-derives exactly the four §7-listed fields, which EQUAL the defaults).
+        let mut preset = TrainCfg::default();
+        preset.nh = 512;
+        preset.slab = 64;
+        preset.eval_shift = 14;
+        preset.warmup = 65_536;
+        preset.config_preset = Some("first");
+        assert!(cfg_is_config1(&preset));
+        // (c) every KNOWN-deviation arm of the D-D11 gate is caught (one field at a time;
+        //     the same taxonomy the CLI pin drives e2e):
+        let deviants: Vec<(&str, Box<dyn Fn(&mut TrainCfg)>)> = vec![
+            ("nh", Box::new(|c: &mut TrainCfg| c.nh = 256)),
+            ("slab", Box::new(|c: &mut TrainCfg| c.slab = 32)),
+            ("eval_cadence", Box::new(|c: &mut TrainCfg| c.eval_shift = 15)),
+            ("warmup", Box::new(|c: &mut TrainCfg| c.warmup = 131_072)),
+            ("seed", Box::new(|c: &mut TrainCfg| c.seed = 7)),
+            ("lr_core", Box::new(|c: &mut TrainCfg| c.eta_core = 2.5e-4)),
+            ("lr_out_factor", Box::new(|c: &mut TrainCfg| c.eta_out_factor = 40.0)),
+            ("writeback_rule", Box::new(|c: &mut TrainCfg| c.rule = WritebackRule::RN)),
+            ("softcap", Box::new(|c: &mut TrainCfg| c.softcap = false)),
+            ("cooldown", Box::new(|c: &mut TrainCfg| c.cooldown_tokens = 1_024)),
+            ("age_min", Box::new(|c: &mut TrainCfg| c.age_min = 128)),
+            ("k_split", Box::new(|c: &mut TrainCfg| c.k_split = 4)),
+            ("k_prune", Box::new(|c: &mut TrainCfg| c.k_prune = 4)),
+            ("state_rung_auto", Box::new(|c: &mut TrainCfg| c.state_rung_auto = false)),
+            ("state_rung_override", Box::new(|c: &mut TrainCfg| c.state_rung_override = Some(crate::state_matter::StateMatter::Fp16Sr))),
+            ("force_rung", Box::new(|c: &mut TrainCfg| { c.rung = Rung::R1; c.force_rung = true; })),
+            ("matter_run_named", Box::new(|c: &mut TrainCfg| c.matter_run_named = true)),
+            ("freq_lr", Box::new(|c: &mut TrainCfg| c.freq_lr = true)),
+            ("reset_rates", Box::new(|c: &mut TrainCfg| c.reset_rates = true)),
+            ("reset_trackers", Box::new(|c: &mut TrainCfg| c.reset_trackers = true)),
+            ("max_tokens", Box::new(|c: &mut TrainCfg| c.max_tokens = 4096)),
+            ("save_every", Box::new(|c: &mut TrainCfg| c.save_every = 128)),
+            ("gen_seed", Box::new(|c: &mut TrainCfg| c.gen_seed = 1)),
+            ("calibrated_theta", Box::new(|c: &mut TrainCfg| {
+                c.calibrated_theta = Some(Calibration { theta_split: 0.2, theta_prune: 0.008, p999: 0.2, p1: 0.008, n_tokens_recorded: 64, degenerate: false, corpus_len: 1 << 20 });
+            })),
+        ];
+        for (name, f) in deviants {
+            let mut c = preset.clone();
+            f(&mut c);
+            assert!(!cfg_is_config1(&c), "the {name} deviation must be caught by the D-D11 comparator");
+        }
     }
 
     /// The REAL §5.5 walk on a >2^16-token corpus (D-D1's warmup exclusion exercised by
