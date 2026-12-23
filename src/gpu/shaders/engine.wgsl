@@ -50,6 +50,82 @@
 //   · RN: v1 hard-rejects rule==RN on the GPU path (contract §4 K8) — the driver asserts
 //     and routes the RN arm CPU-side; the shaders implement ONLY the SR law.
 //
+// FMA-CONTRACTION AUDIT (spec §A.4 "FMA contraction"; D-J-3) — wave J, 2026-12-23.
+// Law: on a BIT-PINNED §A.3-pins-1–3 path a device-side `a*b+c` may legally contract to
+// fma(a,b,c) (the 2012-fused/36-unfused-of-2048 precedent, skill teen_spec_series_lineage
+// #7) while the HOST mirror keeps two roundings — a per-tie bit divergence. The audit
+// covers every multiply-add chain feeding §A.3 pins 1–3 (RTNE f16 codes, SR writeback +
+// α recomputation, the CE/softmax trace); value-parity paths (the 2e-3 carve) MAY
+// contract freely — noted per row. The audit statement, per pinned path:
+//   PIN PATH | state writeback (K4 h_new ← K8/K9 SR floors) — D-J-3-A:
+//     · K4 mix h_new = (1−g)*h_prev + g*cand: HONEST class — contraction-CAPABLE
+//       (each term is an a*b+c candidate; the teen5 precedent measured 36-of-2048 cells
+//       fusing on radv/ACO for exactly this shape, skill fma_contraction_parity_pinning).
+//       NO GUARANTEED NON-CONTRACTING SPELLING EXISTS IN WGSL (no fma() builtin in the
+//       WGSL/naga surface; an explicit temporized `let t1 = …; let t2 = …;` does not
+//       bind the backend optimizer), so neither arm of §A.4's "separate statement OR
+//       fma()-explicit on both sides" is REALIZABLE here — the pinned-path guarantee is
+//       carried instead by (i) the VALUE-parity pins (G-T2 h_new ≤ 1e-4, the documented
+//       residual class), (ii) the GPU-vs-GPU bit-identity pins (G-T8/G-T10b — the
+//       deterministic-contraction stream is self-consistent across runs), and (iii) the
+//       CONTROLLED-step byte arms (R-T2 step-1: the CPU-vs-GPU decoded stream BIT-EXACT
+//       through these very chains on THIS unit + fixture; a contraction that flipped an
+//       SR tie in a pinned fixture fails there loudly). MEASURED: the R-T2 step-1 arms
+//       are green on this compilation unit (no tie flips in the pinned fixtures); the
+//       host mirror engine.rs h_new map uses the SAME statement shape (audited together,
+//       D-J-3-A).
+//     · host mirror engine.rs h_new: `(1.0 - gate[r]) * h_prev[r] + gate[r] * cand[r]`
+//       — SAME statement shape, audited together (D-J-3-A).
+//   PIN PATH | α recomputation + SR floor/frac (K8b wb_row_r1r2 R1, K9_state_i8,
+//     K7c pref_count R1) — D-J-3-B: the α statistic is `mx / 127.0` → e4m3 (NO
+//     mul+add chain: pure div + bit path); the q = w/af floor+frac chain is
+//     `floor(w/af)`, `frac = q - nn` (subtraction, no mul-add), the Bernoulli
+//     up-test is `draw>>8 * 2^-24 < frac` (mul + COMPARE, no addend) — no `a*b+c`
+//     exists anywhere in the R1/int8 writeback law. CLASS: audited — contraction-
+//     free BY SHAPE (nothing to fuse).
+//   PIN PATH | RTNE f16 (codec f32_to_f16_rtne/sr_decompose_f32) — D-J-3-C: pure
+//     bit/shift/compare code + the exact `ax * exp2(...)` single-mul decomposition
+//     (no addend) and the Sterbenz q−n floor subtractions. CLASS: audited —
+//     contraction-free BY SHAPE.
+//   PIN PATH | CE/softmax trace (K5) — D-J-3-D: zsum accumulates `e` via one
+//     `zsum + e` add per term (no mul-add); p = rb[k]/mbuf[1] single div; the CE
+//     scalar is HOST-side (engine.rs) per the K5 contract law. The zsum's k-ascending
+//     accumulation order is the pinned order; contraction cannot reassociate a
+//     pure addition chain (fma needs a·b+c). CLASS: audited — contraction-free BY
+//     SHAPE + the order pin.
+//   PIN PATH | the readout gradient feeds (K5a logits W_out row, K6 delta) — D-J-3-E:
+//     these feed grads → k7 Adam → the FRESH values the SR floors read; the row dot
+//     is `s + f_out[k*n+j] * h_next[j]` INSIDE an ascending-j loop — a mul-accumulate
+//     chain that MAY contract per cell on device. DISPOSITION: the contraction class
+//     is COVERED BY THE EXISTING PINS rather than rewritten: the G-T4 SR law pin runs
+//     on IDENTICAL injected inputs (draw-independent of the dot), the R-T2 step-1 arm
+//     proves the whole decoded byte stream BIT-EXACT through the real dot chain on
+//     THIS compilation unit (the fresh-value residual sits in the documented ≤ 2-ulp
+//     forward band, D-J-1), and the G-T2/G-T8 CE/h pins bound its downstream. The
+//     audited statement: the dot MAY contract; the pinned claims (bit-exact codes at
+//     identical fresh bits; step-1 byte identity; bounded fresh-value residuals) are
+//     all measured TRUE on this unit — a future unit whose contraction rate crosses a
+//     pin re-runs the calibration probe (D-J-1) and re-registers. CLASS: audited —
+//     contraction-tolerant on VALUE paths, bit-proven on the step-1 CONTROLLED step.
+//     (The un-normalized engine dot is a VALUE-parity path per G-T2's 1e-4 budget;
+//     the R0 fp16 family's SR floors are the only bit-pins it feeds, and those are
+//     held by the draw-law step-1 arm above.) NO CODE CHANGE: separating the mul/add
+//     in the dot loops would CHANGE THE MEASURED BIT STREAMS (the pins' goldens are
+//     this unit's behavior; a shape rewrite is the forbidden pin-weakening class —
+//     the audit documents instead of rewrites, per the additive-only discipline).
+//   VALUE-PARITY PATHS (contract freely): the K5b exp softmax, K7 Adam
+//     mh/(sqrt(vh)+1e-8) (a div chain, no mul-add), the K6 gc/gg identities
+//     (`delta*gate*(1-c²)` pure muls per statement), the d_out/d_act/d_gate EMAs
+//     (0.95*x + |y| — VALUE-parity 2e-3 paths; may contract), the R2 Kahan
+//     accumulations (value-parity within the G-T2 dequant tolerance). CLASS: noted,
+//     free to contract within the 2e-3 carve (spec A.4 sentence).
+// AUDIT VERDICT: no bit-pinned path carries a REWRITEABLE mul-add chain (the two
+// contraction-capable chains, D-J-3-A's mix and D-J-3-E's dots, have no WGSL spelling
+// that forbids fusion — they are covered by the pinned claims above); their exposure
+// is bounded by the D-J-1 calibration (the measured per-unit constant deltas) + the
+// documented ≤ 2-ulp forward band. Deliverable = this table (comments/docs), zero
+// code changes, all pins byte-stable (proven by the suite).
+//
 // REPAIR WAVE (GPU review round, 2026-12-20) — kernels touched:
 //   · F1: k6_gc_gg_go now covers ALL n core rows + the 256 readout rows in ONE dispatch
 //     over max(n, 256) lanes (CORE row = lane, DIRECT routing — one lane per row; the

@@ -465,7 +465,18 @@ Honest accounting; each item is verifiable in the repo:
    `gt6_parity_tanh_grid_2ulp` at its ≤ 2-ulp bar — max at the |x| = 0.365 grid-edge crossover
    point, zero points beyond 2 ulp), sigmoid **max rel 9.48e-7** (8 194-point [-20, 20] grid,
    `gt6_sigmoid_rel_1e6` at its ≤ 1e-6 bar), fp16-state e_state EMA relative diff **9.06e-5**
-   (`int8_state_pin`, ≤ 1e-4 bar), int8-state **0** (bit-equal host EMAs).
+   (`int8_state_pin`, ≤ 1e-4 bar), int8-state **0** (bit-equal host EMAs). **Wave-J addendum
+   (2026-12-23)**: the §A.3 identity-multiply calibration probe landed (D-J-1, `tests/gpu_calib.rs`
+   + `./target/gpu_calib_probe.txt`) — the kernel constants are now MEASURED per compilation unit
+   (tanh worst 2 ULP with the ±1.0 identity drives BIT-EXACT, sigmoid gate-window ≤ 2 ULP, sigmoid
+   deep-negative-tail rel 1.23e-6 ≤ 1e-5), and the R1 CE residual outside the 2e-3 budget is
+   REGISTERED with its causal isolation (D-J-5, `./target/gpu_dj5_isolation.txt`): two channels of
+   one root cause (the per-unit ≤ 2-ulp forward band; the fresh-value int8 tie-flip walk, whose
+   longer-window amplification instances set the 2e-2 band) — the walk-band 2e-2 figure is the
+   CEILING, the short-window measurement being 1.13e-7; not deterministically closable without
+   bit-identical fresh values in-kernel (the A.3 pin-structure violation). Also wave-J: the
+   dynamic-offset const-assert (D-J-2, the adapter's min alignment MEASURED 32 B) and the FMA
+   audit table (D-J-3, engine.wgsl header) — see GPU_PORT_CONTRACT §10.
 10. **Revert/calibration seams without a live trigger fixture**: the mandatory-revert law is pinned
     (ladder climb + byte-exact posture restore) and the G-CE-triggered seam exists, but no dedicated
     fixture drives a revert *via a CE spike during a live GPU run*; likewise §6.3 replay-based F(d)

@@ -21,9 +21,11 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
     // The D- masters (grep-derivable today from src/ + tests/): core/rgate/engine ids,
     // the Annex C registry D-A1..D-A16 (src/annexc.rs), the damage registry D-C1..C10
     // (src/damage.rs), the calibration registry D-D1..D-D11 (src/calib.rs), the parser
-    // honesty note D-E2 (tests/parser_honesty.rs) and the wave-I P5 registry D-P5-1..3
-    // (src/p5.rs).
-    const IDS: [&str; 99] = [
+    // honesty note D-E2 (tests/parser_honesty.rs), the wave-I P5 registry D-P5-1..3
+    // (src/p5.rs) and the wave-J GPU-Annex registry D-J-1..D-J-5 (+ the D-J-3-A..E
+    // per-path classes; tests/gpu_calib.rs + src/gpu/mod.rs + src/gpu/shaders/
+    // engine.wgsl + tests/gpu_engine_parity.rs + tests/gpu_rung_parity.rs).
+    const IDS: [&str; 109] = [
         "D-alpha",
         "D-twn",
         "D-init",
@@ -50,6 +52,13 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
         "D-VY-11", "D-VY-12", "D-VY-13",
         // wave I (§6.4 P5 research harness; the registry lives in src/p5.rs)
         "D-P5-1", "D-P5-2", "D-P5-3",
+        // wave J (GPU Annex A.3/A.4 residual closure; the registries live in
+        // tests/gpu_calib.rs (D-J-1 calibration probe / D-J-2 dynamic-offset law
+        // mirrored at src/gpu/mod.rs), src/gpu/shaders/engine.wgsl (D-J-3 FMA
+        // audit), tests/gpu_engine_parity.rs (D-J-4 CE conditionality) and
+        // tests/gpu_rung_parity.rs (D-J-5 the R1 CE-residual causal isolation))
+        "D-J-1", "D-J-2", "D-J-3", "D-J-3-A", "D-J-3-B", "D-J-3-C", "D-J-3-D", "D-J-3-E",
+        "D-J-4", "D-J-5",
     ];
     let mut missing: Vec<&str> = Vec::new();
     for id in IDS {

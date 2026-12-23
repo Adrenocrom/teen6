@@ -315,3 +315,82 @@ savefile-checkpoint split (§A.2); the WGSL u32 add in `k_cursor_log` that
 would have wrapped silently is unreachable by construction under this law
 (documented as a silent-corruption site in the WGSL rb-layout header if the
 host law is ever relaxed).
+
+## 10. Wave-J addendum — the GPU Annex A.3/A.4 residual closure (2026-12-23)
+
+The five completion-audit residuals are closed as REAL MEASUREMENTS + pins (the
+registries live in BUILD_NOTES §6 "Wave-J GPU-Annex registry", D-J-1..D-J-5 +
+D-J-3-A..E; the artifacts: `./target/gpu_calib_probe.txt`,
+`./target/gpu_dj5_isolation.txt`). Test-law rows refreshed:
+
+- **Calibration-probe row (D-J-1; tests/gpu_calib.rs)** — the §A.3
+  "GPU-calibrated constants" identity-multiply probe is BUILT + HARDWARE-EXECUTED:
+  parity tanh ≤ 2 ULP on the probed dyadic set (30×0-ULP, 3×1-ULP, 1×2-ULP; worst
+  2 ULP at the 0.35-crossover dyadic x = −0.375; the A.3-mandated tanh(±1.0)
+  identity drives are BIT-EXACT 0 ULP), sigmoid gate-window (x ≥ −10) ≤ 2 ULP
+  (measured max 1 ULP), sigmoid tail (x < −10) max rel 1.231e-6 (pinned ≤ 1e-5;
+  the naga-vs-libm expf per-compilation-unit lowering, inside the spec's own 2e-3
+  value-parity ceiling for the σ path). The identity-multiply channel (a·1.0)
+  is BIT-EXACT on all 34 probed operands through a delivered probe kernel. The
+  engine composition unit is covered by the VERBATIM-clone identity law (an
+  always-on registry asserts codec.wgsl's parity-fn text identity inside
+  codec_lib.wgsl — a moved site or divergent constant fails loudly). Feed table:
+  tanh/sigmoid → bit-pinned SR-lattice + CE paths; K5b exp + K7 sqrt → value-
+  parity paths (their G-T2/G-T6 budgets are the law; the K7 sqrt has no
+  1.0-identity drive site — registered honest scope, D-J-1).
+- **Dynamic-offset law (D-J-2; src/gpu/mod.rs + tests/gpu_calib.rs
+  gpu_dyn_offset_align_law_row_sliced_dispatch)** — the §A.4 const-assert landed
+  at the binding-32/EnginePipelinesDyn definition site: two compile-time
+  `const _: () = assert!` gates (the row step == 64·4 == 256 B and its
+  multiple-of-the-alignment-class law, in lockstep with the WGSL Uni struct +
+  engine.rs UNI_WORDS/row_off) + a runtime-at-build adapter check in
+  `build_bgl_dyn` (a non-dividing min alignment fails LOUDLY at BGL construction
+  with the remedy named). MEASURED: the RADV GFX1201 adapter's
+  `min_uniform_buffer_offset_alignment` = **32 B** — the A.4 "256-B-class
+  adapter" phrasing was an assumption, corrected here (any min ∈ {32, 64, 128,
+  256} is lawful for the row·256 stride; 192/384-class would be refused at
+  build). The hardware pin demonstrates the row-sliced geometry: a real
+  has_dynamic_offset bind group (binding size exactly one 256-B row) dispatches
+  the identity probe at offsets [0, 256] over a 2-row table — each row's slice
+  returns its OWN row tag (misalignment would read the neighbour's tag).
+- **FMA rule (D-J-3 + D-J-3-A..E; the audit table lives in
+  src/gpu/shaders/engine.wgsl's header)** — the §A.4 pinned-path audit is DONE,
+  as a DOCUMENTED audit (zero code changes): D-J-3-B/C/D (the R1/int8 writeback,
+  the RTNE codecs, the K5 softmax/CE) are contraction-free BY SHAPE (no a·b+c
+  chains exist on those paths); D-J-3-A (the K4 mix) and D-J-3-E (the row dots)
+  are contraction-CAPABLE and there is NO WGSL spelling that forbids fusion
+  (no fma() builtin in the WGSL/naga surface; temporized lets do not bind ACO) —
+  their pinned-path guarantees are carried by the value-parity pins (G-T2), the
+  GPU-vs-GPU bit-identity pins (G-T8/G-T10b) and the CONTROLLED-step byte arms
+  (R-T2 step-1 bit-exact through the real chains on this unit), NOT by a
+  spelling rewrite (which would change the measured bit streams — the forbidden
+  pin-weakening class). Value-parity paths may contract freely within the 2e-3
+  budget (the spec's own sentence, noted per row in the audit table).
+- **CE conditionality (D-J-4; tests/gpu_engine_parity.rs)** — the §A.3 pin-3
+  wording stands precisely as the TWO-RUN G-T8 law (two GPU runs, same seed,
+  bit-identical — MEASURED). The CPU-vs-GPU CE bit-identity is INPUT-CONDITIONAL
+  and now PINNED both ways: (i) identical fresh fp32 inputs → CE bits BIT-EQUAL
+  (0 ulp; the conditional guarantee's positive arm); (ii) the perturbation class
+  (the R1/int8 fresh-value walk) FLIPS the CE bits (measured, non-vacuous: steps
+  {3, 4} of a 4-step window on the n=64/slab=8 fixture; max CE rel within the
+  2e-2 R-T2 band; draw lockstep exact every step). Mechanism registered: the
+  perturbation rides the D-J-1/D-J-3-E ≤ 2-ulp forward band → the SR lattice tie
+  flips (the spec ~676 deterministic-tie law, given the fresh bits) → ±1 whole
+  lattice step → the CE bits walk bounded (the G-T7 R1 class). No mechanism fix
+  (extending the guarantee would need host-f64 fresh-value mirrors in-kernel —
+  the A.3 pin-structure violation; see D-J-5).
+- **The R1 CE residual row (D-J-5; tests/gpu_rung_parity.rs
+  rt2_r1_ce_residual_causal_isolation_state_vs_codes)** — the outside-the-2e-3
+  R1 CE residual is REGISTERED with its causal isolation (free walk vs CPU-byte-
+  re-seated walk; `./target/gpu_dj5_isolation.txt`): free max CE rel
+  1.1303729507972093e-7 (bits divergent at steps {3, 4}); the re-seated arm
+  IDENTICAL — the residual rides the FORWARD-VALUE channel (the same D-J-1/D-J-3-E
+  per-unit ≤ 2-ulp constants), with the fresh-value BYTE channel (SR tie flips →
+  the int8-lattice amplification) the dominant one at longer windows (its
+  measured 1.99e-2 step-2 instance set the 2e-2 band; the G-T7 R1 32-step-class
+  is the chaotic-amplification precedent). The honest correction: the "2e-2" cite
+  is the walk-band CEILING, not a persistent per-window value — short windows
+  measure far inside 2e-3. The 2e-3 budget is not deterministically mettable on
+  this adapter without bit-identical fresh VALUES in-kernel (host-f64 mirrors —
+  the A.3 pin-structure violation); NO kernel-math rewrite attempted; the
+  residual is a documented two-channel property of the operation, measured.
