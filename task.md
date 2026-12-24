@@ -1,22 +1,17 @@
 # task.md — teen6 spec v6.0 completion backlog
 
- Last updated: 2026-12-23 (wave J COMPLETE — GPU Annex A.3/A.4 residuals closed: the
- calibration probe, the FMA audit and the dynamic-offset law LANDED; the R1 CE residual
- and CE conditionality honestly REGISTERED with measurements. Supervisor-measured state:
- **291/291 tests green**, 9 lib lints, zero golden shifts.)
-Branch: `improve` — commits `948b7bc` ("ini") + `61144a3` ("U": V-B + Annex C); waves 0–J sit
-(2) per-target post-J: lib 107 + annexc_tracks 27 + behavior 9 + calib_cli 12 + ci_gpu_gate 3
-the working tree UNCOMMITTED (per-wave messages + file split in the ledger below; only wave G2's
-message survives in .git/COMMIT_EDITMSG; the host's snapshot commits stopped at `99145dd`).
-Build state: `cargo build` clean at exactly the 9 pre-existing benign lints. **273/273 tests green**
-(supervisor-tallied post-H2 full suite: 104 lib + 27 annexc_tracks + 9 behavior + 9 calib_cli +
-10 vb + 13 cli_exit + 15 cli_knobs + 5 cli_ladder + 7 cli_young + 10 parser_honesty + 3 ci_gpu_gate
-+ 8 gpu_batched_stream + 8 gpu_closeout + 12 gpu_codegen + 2 gpu_drift_trace + 5 gpu_engine_parity
-+ 2 gpu_ladder_climb + 4 gpu_rung_parity + 3 docs_consistency + 2 damage_replay + 3 reference + 7
-savefile + 1 smoke + 2 eval + 2 gen; rt3 GPU ladder climb 212s hardware-executed).
-All GPU pins hardware-executed on the RX 9070 XT (RADV GFX1201, Vulkan); `TEEN6_REQUIRE_GPU=1`
-hard-gates. NOTE: the wave-H2 report's "271/256" figures were miscounted — true pre-H2 baseline
-258 (H1-verified tally), true post-H2 count 273 (+15: 8 young::tests + 7 h2_* CLI pins).
+ Last updated: **2026-12-23 (wave K COMPLETE — the measured-VRAM-peak instrument LANDED,
+ D-K-1..D-K-5, src/vram_probe.rs). Supervisor-measured state: 300/300 tests green** (291 + 9:
+ lib 109, annexc_tracks 27, behavior 9, calib_cli 12, ci_gpu_gate 3, cli_exit 13, cli_knobs 15,
+ cli_ladder 5, cli_young 7, damage 2, docs_consistency 3, eval_restore 2, gen_utf8 2,
+ gpu_batched_stream 8, gpu_calib 4, gpu_closeout 8, gpu_codegen 12, gpu_drift_trace 2,
+ gpu_engine_parity 7, gpu_ladder_climb 2, gpu_rung_parity 5, p5_compare 5, parser_honesty 10,
+ reference 3, savefile 7, smoke 1, vb 10, vram_probe 4 (new), zz_wavek_step0_probe 3 (new),
+ wave_j 0), 9 lib lints, zero golden shifts, GPU pins hardware-executed on the RX 9070 XT.
+Registry: 114 suite-enforced ids (…, D-J-1..5 wave-J GPU-annex, D-K-1..5 wave-K measured-VRAM).
+All spec v6.0 functional gaps are CLOSED (11-gap audit → waves A-G2 + H + I + J + K); the
+remaining residuals are non-functional: the GPU throughput wall (0.36× CPU) and the commit
+backlog (waves 0–K sit UNCOMMITTED — see the ledger below; host snapshots stopped at `99145dd`).
 
 ## Commit ledger (per-wave staged messages; .git/COMMIT_EDITMSG holds only the LAST)
 The environment's checkpoint commits stopped at `99145dd` ("update"); waves A–D were executed by
@@ -86,6 +81,9 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
    param-data sense, no MFLOPs/byte, no wall-time/byte, no measured VRAM peak ⇒
    `p3_backbone` in `gates.rs` is DEAD code (no caller). README's "P1/P3 in-crate instruments" is
    true for P1, false for P3.
+   **[CLOSED across waves — cost rows + p3 revival by wave G2; the measured-VRAM-peak instrument
+   by wave K (D-K-1..5, src/vram_probe.rs, opt-in fdinfo sampler, delta law vs the ±2 % band;
+   the 9,286,676 B computed row now has a real measured counterpart on host-provided surfaces).]**
 
 8. **CLI vs §7 knob table.** Absent: `--config first|mid|max`, `--matter-run`, `--warmup`,
    `--cooldown-tokens`, `--age-min`, `--k-split`, `--k-prune`, `--save-every`,
@@ -458,6 +456,22 @@ direct source spot-checks, 2026-12-21) found the following confirmed gaps, sever
   deliberately narrower than the TrainCfg struct (the fields the walk CONSUMES); the P5 harness
   prints a comparison and performs no statistical analysis (the researcher's interpretation is
   not automated).
+
+## Wave J (2026-12-23, ledger backfill from the session record): GPU Annex A.3/A.4 residuals — CLOSED (5/5)
+- **D-J-1 calibration probe (FIX)**: tests/gpu_calib.rs (+4 suite, 4 pins) — §A.3 identity-multiply recipe: drive to exactly 1.0, read back in-register bits. MEASURED (RX 9070 XT): tanh(±1.0) 0 ULP; tanh bins [30,3,1,0] worst **2 ULP at x=−0.375**; σ gate-window ≤1 ULP, deep-tail rel 1.231e-6 (relative-error class); identity channel bit-exact on all 34 lanes. README §11.9.
+- **D-J-2 dynamic-offset law (FIX)**: src/gpu/mod.rs — UNI_ROW_ALIGN_BYTES + two compile-time asserts + runtime-at-build adapter check. MEASURED correction: RADV min alignment = **32 B**, not 256; 192/384-class refused loudly at build. Hardware pin gpu_dyn_offset_align_law_row_sliced_dispatch.
+- **D-J-3 (+A..E) FMA audit (documented, zero code)**: engine.wgsl header table — pinned paths contraction-FREE by shape or ride the value-parity/bit-identity pins; §A.4's two prescribed arms NOT REALIZABLE (no WGSL fma builtin; temporized lets don't bind ACO). A respelling would change the bit streams the goldens ARE — forbidden.
+- **D-J-5 R1 CE residual (REGISTERED)**: home = tests/gpu_rung_parity.rs + BUILD_NOTES bands. Causal isolation: state re-seating does NOT collapse short-window residual ⇒ forward-value channel (1.13e-7); fresh-value/tie-flip chaotic amplification sets the long-window band; **2e-2 is the walk-band CEILING, not a head value** (roundtrip measured 1.53e-7). Not closable to 2e-3 without pin-structure-violating host-f64 mirrors.
+- **D-J-4 CE conditionality (REGISTERED, both-arms pins)**: identical-fresh-fp32 → CE bit-identical (0 ULP); perturbation flip non-vacuous (divergence at steps {3,4}, band-held). GPU_PORT_CONTRACT §10.
+Registry 99→109; suite 284→291. (Full details in BUILD_NOTES §10 + the state skill; commit msg: `J: GPU Annex A.3/A.4 — calibration probe, dyn-offset law, FMA audit, CE conditionality (D-J-1..5)`.)
+
+## Wave K (2026-12-23): the measured-VRAM-peak instrument — COMPLETE, supervisor-verified 300/300
+- **Deliverable**: src/vram_probe.rs (~570 L; the opt-in, out-of-band, bit-stream-neutral amdgpu fdinfo sampler + measured_engine_session + band verdict), tests/vram_probe.rs (4 pins), tests/zz_wavek_step0_probe.rs (3 probes: the D-K-5 STEP-0 latch + the D-K-1/D-K-3 measurement transcripts), additive CLI `--vram-sample` (vram/gates/train vocabularies), the train-route cadence + report field, registry 109→**114**.
+- **Commit msg**: `K: measured-VRAM-peak instrument (D-K-1..5) — fdinfo sampler, P3 (iii) opt-in measured arm, default byte-identical`
+- **Files**: src/vram_probe.rs, src/lib.rs, src/cli.rs (additive), src/train.rs, src/gpu/train.rs, src/vb.rs, tests/{vram_probe,zz_wavek_step0_probe,docs_consistency,gpu_batched_stream,gpu_ladder_climb}.rs, BUILD_NOTES.md §10, README §9/§11. (GPU_PORT_CONTRACT untouched — grep-verified.)
+- **Laws landed**: D-K-1 (host capability MEASURED: amdgpu drm-fdinfo live, no module param, kernel 7.3.9-arch; drm-active/pending-vram absent; debugfs root-only, ladder terminates at fdinfo; dedupe = max per drm-client-id, sum across clients), D-K-2 (the delta law — the ±2 % band applies to the measured DELTA PEAK vs the t₀ baseline; the driver+allocator overhead residual named), D-K-3 (wgpu-30 non-exposure MEASURED — the D-G2f reason upgraded; D-G2f keeps its name), D-K-4 (cadence + zero-touch, proven bitwise), D-K-5 (default byte-identity via the pre-edit-binary STEP-0 latch).
+- **Measured**: engine-session delta peak at config #1 = **223,715,328 B → verdict OUT OF BAND (ABOVE)** — the honest verdict (overhead by construction); the P3 (iii) row consumes Some(peak) only when opted in.
+- **Supervisor verification**: own full-suite run **300/300** (= 291 + 9 exactly), 9 lib lints, zero golden shifts; the delegate's one disclosed argv-order mid-run failure fixed in the verification run.
 
 ## Standing residual
 GPU throughput (0.36× CPU wall; ~43-dispatch host wall; stream ceiling ≈ 4.7k tokens at config #1)
