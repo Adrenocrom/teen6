@@ -26,7 +26,7 @@ impl std::fmt::Display for SaveError {
             SaveError::BadVersion => write!(f, "savefile: bad version/section id"),
             SaveError::LegacyTail => write!(f, "savefile: legacy tail section (THZ0/WLAD/YNGM/VB01); teen6-min refuses these savefiles"),
             SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 20 21 22 23 24 25)"),
-            SaveError::StatePayload => write!(f, "savefile: quantized state payload persisted; teen6-min stores state in fp32 only"),
+            SaveError::StatePayload => write!(f, "savefile: state payload length wrong for the recorded state rung (min stores state rung on disk)"),
             SaveError::Checksum => write!(f, "savefile: section checksum mismatch"),
             SaveError::Truncated => write!(f, "savefile: truncated payload"),
             SaveError::RangeViolation => write!(f, "savefile: range violation"),
@@ -266,14 +266,24 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     exec.state = state;
     let s5 = get(5)?;
     let hq_len = rd_u64(&s5, 8) as usize;
-    if hq_len != 0 {
+    let state_wire_len: usize = match state {
+        StateMatter::Fp32 => 0,
+        StateMatter::Fp16Sr => 2 * nh,
+        StateMatter::Int8Sr => nh + (nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB,
+    };
+    if hq_len != state_wire_len {
         return Err(SaveError::StatePayload);
     }
-    if s5.len() != 16 + 4 * nh {
+    if s5.len() != 16 + hq_len + 4 * nh {
         return Err(SaveError::RangeViolation);
     }
     let hbase = 16 + hq_len;
-    exec.h_q = Vec::new();
+    exec.h_q = s5[16..16 + hq_len].to_vec();
+    if hq_len != 0 {
+        let mut h = vec![0.0f32; nh];
+        crate::state_matter::state_dequant(&exec.h_q, nh, state, &mut h);
+        exec.h = h;
+    }
     for (i, v) in exec.h.iter_mut().enumerate() {
         *v = f32::from_le_bytes(s5[hbase + 4 * i..hbase + 4 * i + 4].try_into().unwrap());
     }
