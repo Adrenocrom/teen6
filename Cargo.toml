@@ -7,5 +7,9 @@ edition = "2021"
 wgpu = "30"
 pollster = "0.4"
 
+[dev-dependencies]
+# integration tests must block on Gpu::try_new themselves (test crates cannot see the lib's deps)
+pollster = "0.4"
+
 [profile.release]
 opt-level = 2

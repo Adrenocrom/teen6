@@ -4,7 +4,8 @@ GPU-only, per-token byte-stream language model trained online by quantization-wh
 256 raw bytes (no tokenizer), minGRU-style gated spine, FP16/int8/ternary weight matter ("rungs")
 written back every step through unbiased stochastic rounding, fp32 math/logits/Adam throughout,
 TEENV600 savefile. A GPU adapter is required for `train`; `eval`/`gen` are host walks over the
-savefile. Zero tests, zero code comments — the laws below are the contract.
+savefile. The code carries no comments and no in-tree unit tests; the laws below are the
+contract, and `tests/laws.rs` is the laws bench that verifies them (see "Laws bench").
 
 ## Build
 
@@ -51,3 +52,12 @@ eval walks only the held-out carve recorded in the savefile (heldout_start): the
 8. No adapter: exit 2, one clear line, before any partial state exists.
 9. Adam bias-correction constants (`ADAM_B1`/`ADAM_B2`, `GAMMA_CAND = 2/3`) live in the kernel
    uni table and mirror `src/config.rs` — never changed in one place alone.
+
+## Laws bench
+
+`cargo test --test laws --release` runs 14 benches against the laws above (GPU benches skip on
+machines without an adapter; host benches always run). Fixture: `shakespeare.txt` when present,
+else a deterministic synthetic corpus. The bench pins the *measured* semantics of law 1: the
+rng window is ≥ `param_count + hidden` words and consumption is value-class aware (exactly-zero
+scalars draw nothing — at cold init the first step consumes 24832 of 26912 scalars at hidden=32),
+with the device cursor (`rb[271]`) advancing in exact lockstep by the per-row totals.
