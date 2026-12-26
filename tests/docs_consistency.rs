@@ -24,11 +24,12 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
     // honesty note D-E2 (tests/parser_honesty.rs), the wave-I P5 registry D-P5-1..3
     // (src/p5.rs), the wave-J GPU-Annex registry D-J-1..D-J-5 (+ the D-J-3-A..E
     // per-path classes; tests/gpu_calib.rs + src/gpu/mod.rs + src/gpu/shaders/
-    // engine.wgsl + tests/gpu_engine_parity.rs + tests/gpu_rung_parity.rs) and the
-    // wave-K measured-VRAM registry D-K-1..D-K-5 (src/vram_probe.rs).
-    // The const count stays 114 (the wave-K law: keep the format EXACTLY per the
+    // engine.wgsl + tests/gpu_engine_parity.rs + tests/gpu_rung_parity.rs), the
+    // wave-K measured-VRAM registry D-K-1..D-K-5 (src/vram_probe.rs) and the
+    // wave-L dispatch-decomposition registry D-L-1..D-L-5 (src/gpu/mod.rs).
+    // The const count stays 119 (the wave-L law: keep the format EXACTLY per the
     // established per-wave list style).
-    const IDS: [&str; 114] = [
+    const IDS: [&str; 119] = [
         "D-alpha",
         "D-twn",
         "D-init",
@@ -70,6 +71,16 @@ fn build_notes_exists_and_cites_every_d_registry_id() {
         // sampling cadence + zero-touch law, D-K-5 the default-path
         // byte-identity law (tests/zz_wavek_step0_probe.rs latch))
         "D-K-1", "D-K-2", "D-K-3", "D-K-4", "D-K-5",
+        // wave L (the measured dispatch decomposition + the two landed micro-opts;
+        // the registry lives in src/gpu/mod.rs — D-L-1 the STEP-0 latch law
+        // (tests/zz_wavel_step0_probe.rs), D-L-2 the dispatch-record table
+        // (OPT-1; the WGSL-text lockstep pin in tests/gpu_codegen.rs), D-L-3 the
+        // deferred-route bind-group cache (OPT-2; the construction-sweep law),
+        // D-L-4 the MEASURED decomposition (the [temp] instrument, reverted;
+        // target/waveL_dispatch_probe.txt; the 33/row instrument count), D-L-5
+        // the REGISTERED wave-L2 fusion plan (not applied; the contract-amendment
+        // precondition + the §A.3 value-parity carve-out sentence))
+        "D-L-1", "D-L-2", "D-L-3", "D-L-4", "D-L-5",
     ];
     let mut missing: Vec<&str> = Vec::new();
     for id in IDS {

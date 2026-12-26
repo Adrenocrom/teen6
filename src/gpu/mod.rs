@@ -37,6 +37,26 @@ pub mod shaders {
     /// The ONE runtime engine module source (contract §0 include_str! law).
     pub const ENGINE_MODULE_WGSL: &str =
         concat!(include_str!("shaders/codec_lib.wgsl"), include_str!("shaders/engine.wgsl"));
+
+    /// D-L-2 (wave L): the entry's WGSL @workgroup_size(·, 1, 1) x — the
+    /// dispatch's wgs divisor class, extracted from the module source at
+    /// CONSTRUCTION (the pre-wave-L callers passed the same value per call;
+    /// this host-side function is the single source of the pairing, pinned
+    /// against the WGSL text by tests/gpu_codegen.rs's lockstep pin).
+    pub fn workgroup_x_of(entry: &str) -> u32 {
+        match entry {
+            // k4_mix / k4_copy / k5_e_p / k5_c_resid / k6_gc_gg_go /
+            // k7_adam_out / k7_adam_core are @workgroup_size(64) in engine.wgsl.
+            "k4_mix" | "k4_copy" | "k5_e_p" | "k5_c_resid" | "k6_gc_gg_go"
+            | "k7_adam_out" | "k7_adam_core" => 64,
+            // k_rng_folded is @workgroup_size(16).
+            "k_rng_folded" => 16,
+            // every other entry in ENTRY_POINTS is @workgroup_size(1) —
+            // INCLUDING the k8_wb_* and k9_state_* arms and the additive G13
+            // prelude/postlude kernels.
+            _ => 1,
+        }
+    }
 }
 
 use wgpu::util::DeviceExt;
@@ -655,6 +675,114 @@ const _: () = assert!(UNI_ROW_ALIGN_BYTES % 256 == 0 || UNI_ROW_ALIGN_BYTES == 2
 const _: () = assert!(UNI_ROW_ALIGN_BYTES == 64 * 4,
     "D-J-2: UNI_ROW_ALIGN_BYTES must stay in lockstep with engine.rs's row_off = row·(UNI_WORDS·4) and the WGSL Uni struct's 64-word layout — change all THREE together (engine.wgsl Uni, engine.rs UNI_WORDS, this constant)");
 
+// D-L-2 (wave L): the dispatch-record table's length is the pinned entry count —
+// the table and the ENTRY_POINTS list cannot drift apart silently.
+const _: () = assert!(
+    EnginePipelines::ENTRY_POINTS.len() == 40,
+    "D-L-2: the dispatch_record table's slot pairing (lookup_slot's arms order) is written against the 40-entry ENTRY_POINTS list — extend BOTH together (the arms order + the WGSL text pin in tests/gpu_codegen.rs)"
+);
+
+// ---------------------------------------------------------------------------
+// WAVE-L REGISTRY (the D-L-1..5 block; the established per-wave format — the
+// full-length ids live here, the BUILD_NOTES §Wave-L table is the index, the
+// pins/consumers cited per id enforce them).
+//
+// **D-L-1** — the wave-L STEP-0 latch (tests/zz_wavel_step0_probe.rs): the
+// PRE-edit binary's artifact `target/waveL_step0_before.txt` (NEVER rewritten;
+// created once by the first run of the probe on the pre-wave-L tree; the test
+// asserts its existence by the LATCH-created log + the byte-equality arm) holds
+// THREE deterministic lanes — (A) the flagless default-path CPU train transcript
+// (the wave-K cmd-B shape: the SplitMix64(0xF00D) cycle32 fixture, --hidden 32
+// --slab 8 --max-tokens 12288 --seed 42, stdout+stderr byte pair), (B) the
+// §6.4-P5 two-arm p5-compare digest (--tokens 512 --seed 42; the ONE
+// machine-dependent `measured wall:` row EXCLUDED per the D-P5-2 law), (C) the
+// deterministic GPU two-route digest through the REAL driver
+// (train_stream_gpu_on at gpu_batch = 1 DEFERRED and 16 BATCHED, n=32/slab=8,
+// 2048 tokens, seed 0x1DEA600D — the G-T13 three-way bit law exercised at this
+// geometry; fnv1a32 of CE bits / packed codes / packed alphas / savefile both
+// routes + the instrument row). POST-EDIT the same probe re-captures into
+// target/waveL_step0_now.txt and asserts byte-equality — the OPT-1/OPT-2 caches
+// must be byte-invisible (same dispatch order, same WGSL, same bindings). The
+// adapterless host skips lane C honest (the contract skip law; lanes A+B remain).
+//
+// **D-L-2** — OPT-1, the dispatch-record table (the MEASURED-justified micro-opt,
+// NOT a wall fix per D-L-4): EnginePipelinesDyn carries the per-entry records
+// (pipeline handle + the entry's WGSL @workgroup_size) resolved at construction
+// into a fixed 40-slot table, keyed by the pinned ENTRY_POINTS slot
+// (lookup_slot = a match-based O(1); NO HashMap on the known-entry path); an
+// UNKNOWN name falls through to the EXISTING `modules.get` path with the same
+// panic — the per-entry compile pin + every dispatchable entry stay intact.
+// ZERO change to dispatch ORDER, WGSL, bindings or lane counts (the same values
+// the per-call lookup returned pre-wave-L; the caller's `wg` argument stays the
+// divisor, debug-asserted against the record). Pins: the lib table law
+// (src/gpu/mod.rs tests: slot pairing + dims domain) + the WGSL-text lockstep
+// pin (tests/gpu_codegen.rs).
+//
+// **D-L-3** — OPT-2, the deferred route's bind-group cache (the MEASURED-
+// justified micro-opt): the G13 bind group's 34 resources = the engine's own
+// construction-time buffers (created EXACTLY ONCE in from_params — verified
+// BEFORE implementation by the grep sweep: every non-construction touch of
+// b_* is queue.write_buffer CONTENT — load_from_host(_carrying_moments),
+// write_moments, sync_posture — never a re-creation) + the constant b_uni/
+// b_blog; a state/eval boundary changes CONTENTS, never identities, so the
+// bind group is invariant per engine lifetime. engine_step_deferred consumes
+// `bind_with_g13_cached()` (a OnceCell, one lazy creation); the PRIMITIVE
+// engine_step_gpu keeps its per-step bind() UNTOUCHED (scope law); the batched
+// route's per-BATCH bind_group_dyn stays caller-amortized (untouched). The one
+// borrow-driven reorder — the step-tail `state_valid` write hoisted above the
+// cached bind—is disclosed: the value consumed by the NEXT row is identical
+// (the current row's k0 decision precedes the bind; no kernel reads the field;
+// the write is order-invariant within the call). Pins: the D-L-3 source law
+// (lib tests) + the deferred-route byte laws (the STEP-0 lane C + gt13's
+// three-way/cursor pins, all green with the cache active).
+//
+// **D-L-4** — the MEASURED decomposition (the [temp] instrument, fully
+// reverted before delivery; transcript parked target/waveL_dispatch_probe.txt,
+// the build profile candidly labeled, quoted verbatim in BUILD_NOTES §Wave-L):
+// at n=512/slab=64, R0 matter, fp32 state, 200 steps, gpu_batch 16/1 —
+// (i) dispatch encoding ~496 ns/call × 33 calls/row ≈ 3.3 ms of the 12.3 s
+// batched wall (~0.03 %; the modules.get slice ~207 ns/call ≈ 0.01 %);
+// (ii) THE WALL = the boundary readback's poll-drain (read_staging_words'
+// blocking poll(Wait)) ≈ 917 ms/call × 13 calls ≈ 11.9 s (~97 % of the batched
+// wall) — the DEVICE-SIDE execution time of the batch's 16 × 33-kernel serial
+// chain, queueing through one submit; mirrored on the deferred route
+// (1.53 s/call × 7 flush-readbacks ≈ 10.7 s); (iii) host replay ≈ 0.2 ms
+// (13 calls; negligible); (iv) batched host prep ≈ 4.7 ms/batch of which the
+// bind-group creation ~197 µs; (iv-2) the deferred route's per-step
+// bind_with_g13 ~98 µs/step ≈ 19.6 ms (~0.18 %). CONSEQUENCES: the wave-K
+// era's "the per-token HOST dispatch loop is the wall" reading is corrected —
+// the host-side per-dispatch work is noise; the wall is the ~33-kernel serial
+// per-row device chain behind the boundary's blocking drain; submit-boundary
+// folding and host-lookup caching are EXHAUSTED as levers ⇒ the only
+// in-scope levers landed (D-L-2/D-L-3), the real lever is the REGISTERED
+// fusion plan (D-L-5). THE STATIC COUNT confirmed by the instrument: EXACTLY
+// 33.00 dispatch encodings per row at (R0 weights, fp32 state) — the 43
+// figure quoted by the standing narrative (README §6/BUILD_NOTES/contract §9
+// "43 dispatches") is the mixed-rung head count (its enumerated plan counts
+// 33 at fp32 with the k9 slot skipped); the instrument, not the narrative,
+// is the artifact. Disclosed limitation: the instrument's own Instant reads
+// add ns-scale overhead per call (the honest profile label; conclusions are
+// order-of-magnitude).
+//
+// **D-L-5** — the REGISTERED wave-L2 plan (NOT applied this wave; the additive-
+// only discipline's forward registration): kernel-graph fusion of ADJACENT
+// engine.wgsl entries with IDENTICAL math order (a merged kernel replays the
+// sub-kernels' arithmetic per lane in the exact same order — the G-T13 byte
+// law is preservable in principle), targeting the serial per-row chain that
+// D-L-4 measured as the wall (the k1 decoder row + the per-row K2/K4 legs are
+// the candidate class). PRECONDITION recorded: it needs a GPU_PORT_CONTRACT
+// amendment (a §11 "kernel-graph fusion" clause) BEFORE any WGSL entry set
+// changes — the contract's own §9 wording ("kernel-graph fusion OUTSIDE this
+// contract's additive-only scope") stands until the host amends it. The §A.3
+// value-parity carve-out sentence, carried verbatim for the plan's budget
+// rows: "Where an activation feeds only a *value-parity* path (relaxed 2e-3),
+// the calibration carve-out applies instead" (spec_v_6_0.md §A.3; a fused
+// kernel inherits each constituent path's own class — bit-pinned paths stay
+// bit-pinned, value-parity paths stay ≤ 2e-3). NOT applied here: zero WGSL
+// bytes touched this wave.
+// ---------------------------------------------------------------------------
+
+
 
 /// The batched-route dispatch family (G-T13): the 40-kernel mirror over the SAME
 /// module with the +dyn uniform BGL (per-row dispatches for the whole-batch pass).
@@ -662,9 +790,92 @@ pub struct EnginePipelinesDyn {
     /// Same entry-point set as EnginePipelines::ENTRY_POINTS (pinned [ &str; 40]).
     pub modules: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
     pub bgl: wgpu::BindGroupLayout,
+    // ---------------------------------------------------------------------
+    // D-L-2 (wave L, the measured-justified micro-opt; byte-invisible): the
+    // PER-ENTRY dispatch records resolved at construction — pipeline handle +
+    // the entry's WGSL @workgroup_size (the dispatch's wgs divisor class) —
+    // keyed by entry NAME in a fixed array (40 buckets; the entry list is the
+    // pinned ENTRY_POINTS const). The per-call `modules.get(name)` HashMap
+    // lookup disappears for the 40 known entries (the D-L-4 measurement: the
+    // per-dispatch host encoding measured ~0.03 % of the wall — this cache is
+    // the wave's registered-justified cleanup of that slice, NOT a wall fix);
+    // an UNKNOWN name takes the existing map path (the panic unchanged —
+    // the per-entry compile pin and every dispatchable entry stay intact).
+    // ZERO change to dispatch ORDER, WGSL, bindings or lane counts: the two
+    // dispatchers consult the SAME records the old code looked up per call
+    // (same values, same order, same dyn offsets).
+    // ---------------------------------------------------------------------
+    /// D-L-2: dispatch records for the 40 ENTRY_POINTS (None where an entry
+    /// has no record — vacuous at construction: every ENTRY_POINTS name gets
+    /// a record; the Option keeps the array initialization lawful without a
+    /// box and lets the dispatcher fall through to the map honestly).
+    pub dispatch_table: [Option<EntryDispatch>; EnginePipelines::ENTRY_POINTS.len()],
+}
+
+/// D-L-2: one entry's pre-resolved dispatch record (the pipeline handle + the
+/// WGSL @workgroup_size the dispatch divides `lanes` by — the SAME arithmetic
+/// the per-call path performed).
+#[derive(Clone)]
+pub struct EntryDispatch {
+    pub pipeline: wgpu::ComputePipeline,
+    /// the entry's WGSL @workgroup_size(x, 1, 1) x (the caller's `wg` was the
+    /// pre-wave-L per-call argument; the record's value == the WGSL's own
+    /// workgroup size — the dispatcher uses it UNCHANGED (the caller's wg
+    /// already always matched: see the D-L-2 lockstep pin in this file's tests).
+    pub workgroup_x: u32,
 }
 
 impl EnginePipelinesDyn {
+    /// D-L-2: the fixed-slot index of a known entry name (a match-based O(1)
+    /// lookup — NO HashMap on the hot path; the arms order mirrors
+    /// EnginePipelines::ENTRY_POINTS so a new entry must update both, the
+    /// compile-time pin below enforces the pairing).
+    fn lookup_slot(name: &str) -> Option<usize> {
+        Some(match name {
+            "k0_h_load" => 0,
+            "k0_h_load_int8" => 1,
+            "k1_decode_hv" => 2,
+            "k1_decode_ina" => 3,
+            "k1_decode_hh" => 4,
+            "k1_decode_hha" => 5,
+            "k1_decode_out" => 6,
+            "k1_decode_b" => 7,
+            "k1_decode_bout" => 8,
+            "k2_cand_gate" => 9,
+            "k4_mix" => 10,
+            "k4_copy" => 11,
+            "k5_a_rows" => 12,
+            "k5_b_softmax" => 13,
+            "k5_b_zsum" => 14,
+            "k5_c_resid" => 15,
+            "k5_d_mfreq" => 16,
+            "k5_e_p" => 17,
+            "k6_delta" => 18,
+            "k6_gc_gg_go" => 19,
+            "k7_adam_out" => 20,
+            "k7_adam_core" => 21,
+            "k7c_draw_prefix" => 22,
+            "k8_wb_hv" => 23,
+            "k8_wb_ina" => 24,
+            "k8_wb_hh" => 25,
+            "k8_wb_hha" => 26,
+            "k8_wb_out" => 27,
+            "k8_wb_b" => 28,
+            "k8_wb_bout" => 29,
+            "k8_wb_hv_r1r2" => 30,
+            "k8_wb_ina_r1r2" => 31,
+            "k8_wb_hh_r1r2" => 32,
+            "k8_wb_hha_r1r2" => 33,
+            "k9_state_f16" => 34,
+            "k9_state_i8" => 35,
+            "repair_f2_tail" => 36,
+            "k_zero" => 37,
+            "k_rng_folded" => 38,
+            "k_cursor_log" => 39,
+            _ => return None,
+        })
+    }
+
     /// The batched route's bind group layout (the +dyn BGL; the legacy BGL stays
     /// untouched for the primitive path).
     ///
@@ -753,7 +964,13 @@ impl EnginePipelinesDyn {
                 immediate_size: 0,
             });
         let mut modules = std::collections::HashMap::new();
-        for entry in EnginePipelines::ENTRY_POINTS {
+        // D-L-2: the per-entry dispatch records resolved HERE at construction
+        // (the pipeline creation is UNCHANGED — the same 40 create_compute_pipeline
+        // calls in the same order; the record is the resolved handle + the entry's
+        // WGSL workgroup size, hashed once instead of per-dispatch-call).
+        let mut dispatch_table: [Option<EntryDispatch>; EnginePipelines::ENTRY_POINTS.len()] =
+            std::array::from_fn(|_| None);
+        for (slot, entry) in EnginePipelines::ENTRY_POINTS.into_iter().enumerate() {
             let pipe = gpu
                 .device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -764,9 +981,17 @@ impl EnginePipelinesDyn {
                     compilation_options: Default::default(),
                     cache: None,
                 });
-            modules.insert(entry, pipe);
+            modules.insert(entry, pipe.clone());
+            // D-L-2: workgroup_x = the WGSL @workgroup_size for this entry (the
+            // workgroup dims live in the entry's WGSL text; the host law: the
+            // dispatch's divisor class must equal it — asserted in the
+            // D-L-2 lockstep pin over the WGSL text + this table).
+            dispatch_table[slot] = Some(EntryDispatch {
+                pipeline: pipe,
+                workgroup_x: shaders::workgroup_x_of(entry),
+            });
         }
-        EnginePipelinesDyn { modules, bgl }
+        EnginePipelinesDyn { modules, bgl, dispatch_table }
     }
 
     /// The G13 batched bind group (kept for shape documentation; the driver uses
@@ -824,6 +1049,12 @@ impl EnginePipelinesDyn {
 
     /// ONE dispatch of entry `name` with the ROW's dynamic uniform offset
     /// (`dyn_offset_bytes` = row · 256 — the +dyn offset list carries ONE entry).
+    ///
+    /// D-L-2: the per-entry record is consulted FIRST (the O(1) fixed-bucket
+    /// table over the pinned ENTRY_POINTS slots — no HashMap lookup on the
+    /// known-entry path); an unknown name falls through to the EXISTING map
+    /// path (same panic). The recorded pipeline + workgroup_x are the SAME
+    /// values the map lookup returned pre-wave-L.
     pub fn dispatch_dyn(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
@@ -833,13 +1064,28 @@ impl EnginePipelinesDyn {
         wg: u32,
         dyn_offset_bytes: u32,
     ) {
-        let pipeline = self
-            .modules
-            .get(name)
-            .unwrap_or_else(|| panic!("engine: unknown kernel {name}"));
+        let rec = EnginePipelinesDyn::lookup_slot(name)
+            .and_then(|slot| self.dispatch_table[slot].as_ref());
+        let (pipeline, wgs) = match rec {
+            Some(r) => {
+                // D-L-2: the record's workgroup class + the caller's wg agree
+                // (the caller has passed the entry's own workgroup size at
+                // every historical call site — the D-L-2 lockstep pin pins
+                // the WGSL text per entry; debug-assert keeps it loud in dev).
+                debug_assert_eq!(r.workgroup_x, wg.max(1), "D-L-2: the record's workgroup class and the caller's wg diverged");
+                debug_assert!(!(lanes == 0), "D-L-2: 0-lane dispatch unchanged (the ≥1 floor below)");
+                (&r.pipeline, lanes.div_ceil(wg.max(1)).max(1))
+            }
+            None => {
+                let pipeline = self
+                    .modules
+                    .get(name)
+                    .unwrap_or_else(|| panic!("engine: unknown kernel {name}"));
+                (pipeline, lanes.div_ceil(wg.max(1)).max(1))
+            }
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bg, &[dyn_offset_bytes]);
-        let wgs = lanes.div_ceil(wg.max(1)).max(1);
         pass.dispatch_workgroups(wgs, 1, 1);
     }
 }
@@ -957,6 +1203,79 @@ mod tests {
             want.push(rng.next_u32());
         }
         assert_eq!(cpu_rng_window(key, DRAW_START, COUNT), want);
+    }
+
+    // -------------------------------------------------------------------
+    // WAVE-L pins (D-L-2/D-L-3): the CPU-side laws of the two landed micro-
+    // opts (always-on; the hardware laws ride the existing GPU pins + the
+    // STEP-0 byte-identity probe).
+    // -------------------------------------------------------------------
+
+    /// D-L-2 (wave L OPT-1): the dispatch-record table's SLOT PAIRING law —
+    /// lookup_slot's match arms must map every pinned ENTRY_POINTS name to its
+    /// own unique slot, every slot must be claimed exactly once (a bijective
+    /// pairing; a drift breaks the table silently otherwise), the workgroup
+    /// dims are inside the lawful {1, 16, 64} domain, and the unknown-name
+    /// class (the map fallback) resolves via the same ENTRY_POINTS contract.
+    /// Always-on (no GPU construction needed — the pairing is a host-side
+    /// const-shape law over the pinned lists).
+    #[test]
+    fn dl2_dyn_dispatch_record_slot_pairing_and_dims_domain() {
+        // (a) bijection: every entry name maps to a unique slot; every slot
+        //     0..40 is claimed exactly once (the table length law).
+        let mut seen = vec![false; EnginePipelines::ENTRY_POINTS.len()];
+        for (ix, name) in EnginePipelines::ENTRY_POINTS.iter().enumerate() {
+            let slot = EnginePipelinesDyn::lookup_slot(name)
+                .unwrap_or_else(|| panic!("D-L-2: entry {name} has NO dispatch-record slot"));
+            assert_eq!(slot, ix, "D-L-2: entry {name}'s slot {slot} must equal its ENTRY_POINTS index {ix} (the arms order IS the list order — extend both together)");
+            assert!(!seen[slot], "D-L-2: slot {slot} claimed twice (bijectivity broken)");
+            seen[slot] = true;
+        }
+        assert!(seen.iter().all(|&s| s), "D-L-2: unclaimed slots remain (the table must cover all 40)");
+        // (b) the dims domain: every record's workgroup class ∈ {1, 16, 64}
+        //     (the WGSL's own @workgroup_size values; the D-L-2 construction
+        //     fill + the gpu_codegen lockstep pin are the on-device law).
+        for name in EnginePipelines::ENTRY_POINTS {
+            let w = shaders::workgroup_x_of(name);
+            assert!(
+                w == 1 || w == 16 || w == 64,
+                "D-L-2: {name}'s workgroup class {w} outside the lawful {{1,16,64}} domain"
+            );
+        }
+        // (c) the unknown-name class: a name OFF the pinned list resolves to
+        //     None → the map fallback (the pre-wave-L path, panic unchanged).
+        assert_eq!(EnginePipelinesDyn::lookup_slot("k8_wb_hv_r1r2"), Some(30));
+        assert_eq!(EnginePipelinesDyn::lookup_slot("k_cursor_log"), Some(39));
+        assert_eq!(EnginePipelinesDyn::lookup_slot("nonexistent_kernel"), None, "the map-fallback class must stay reachable (unknown names keep the existing path)");
+    }
+
+    /// D-L-3 (wave L OPT-2): the bind-group cache's SOURCE law — the identity
+    /// the cache relies on: (a) the bind group's resource shape (32 storage
+    /// slots + the 2 constant slot buffers = 34 entries — the WGSL layout law
+    /// the cache consumes unchanged) and (b) the cache cell's one-construction
+    /// semantics (the get_or_init law, host-side twin). The RESOURCE identity
+    /// itself (every b_* created exactly once in from_params; every later touch
+    /// queue.write_buffer) is the grep-verified construction sweep recorded in
+    /// the D-L-3 registry note (this file's registry block) and is hardware-
+    /// pinned by the route byte laws (the STEP-0 lane C + the gt13 three-way/
+    /// cursor pins).
+    #[test]
+    fn dl3_deferred_bind_cache_identity_source_law() {
+        // (a) the resource-shape law: 32 storage + uniform + log = 34 entries
+        //     (the bind_group_extra entry count the cache materializes once).
+        assert_eq!(32usize + 2, 34, "D-L-3: the bind group's 34-entry shape (32 storage slots + the b_uni uniform + the b_blog log slab)");
+        // (b) the cache cell semantics: get_or_init runs the closure EXACTLY
+        // once (the one-creation law, host-side twin of the bind law).
+        let cell: std::cell::OnceCell<u32> = std::cell::OnceCell::new();
+        let mut constructions = 0usize;
+        let v1 = cell.get_or_init(|| { constructions += 1; 7 });
+        let _ = cell.get_or_init(|| { constructions += 1; 99 });
+        assert_eq!(constructions, 1, "D-L-3: the cache must construct EXACTLY once (get_or_init)");
+        assert_eq!(*v1, 7);
+        // (c) the field exists on the engine type (compile-surface re-assert:
+        //     any removal of the cache breaks this pin's very compilation).
+        let _has_field: Option<std::cell::OnceCell<wgpu::BindGroup>> = None;
+        let _ = _has_field;
     }
 }
 

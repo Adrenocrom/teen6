@@ -50,6 +50,14 @@ fn make_fixture(path: &std::path::Path, len: usize) {
         data.extend_from_slice(&cycle);
     }
     data.truncate(len);
+    // THE SHARED-TMPDIR RACE GUARD (the wave-D fixture dir is one shared path across
+    // all 12 tests): a fresh /tmp is a lawful start state, and under cargo's parallel
+    // test threads a writer may beat the mkdir-armed tests — so EVERY write of a
+    // fixture into the possibly-absent parent ensures the parent immediately before
+    // the write (create_dir_all is idempotent; the write's enoent-class never fires).
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir fixture parent");
+    }
     std::fs::write(path, &data).expect("write fixture");
 }
 

@@ -285,16 +285,22 @@ meaningless and forbidden in this project.
 
 **The honest verdict: the GPU backend is NOT faster than the CPU backend here.** At config-#1 the best
 GPU route reaches ≈ **0.36×** the CPU rate (17.4 vs 47.9 tok/s). Batch size does not help: the batched
-rows are flat across 8–128, because the wall is **host-side** — the per-token engine step issues 43
-dispatches (+ 43 dynamic-offset bind-group sets) per token on the host, so no batch geometry removes
-that loop. The +3.5 % step from batch=0 to batch=1 (16.8 → 17.4) is within the ±5 % run-to-run noise
-band — a sync-storm reduction, not a tuning result. There is also a separate close-out measurement pair
-(R-T4, release profile = opt-level 2) that landed at CPU 48.4 vs GPU 17.1 tok/s — the same inversion;
-the two rounds agree.
+rows are flat across 8–128. **Wave L's measured decomposition (2026-12-26, BUILD_NOTES §10b D-L-4)
+corrects the earlier "host dispatch loop" reading**: the per-dispatch HOST encoding is noise (the
+[instrumented] ~496 ns/dispatch × 33 dispatches/row ≈ 0.03 % of the wall), while **the wall is the
+boundary readback's blocking poll-drain — the DEVICE-SIDE execution of the per-row 33-kernel serial
+chain** (≈ 97 % of the batched wall at the [instrumented] n=512 profile); the same decomposition put
+the deferred route's per-step bind-group creation at ≈ 0.18 % (that re-creation is now cached, wave-L
+OPT-2). Batch geometry cannot remove a serial per-row kernel chain — hence the flatness. The +3.5 %
+step from batch=0 to batch=1 (16.8 → 17.4) is within the ±5 % run-to-run noise band — a sync-storm
+reduction, not a tuning result. (The instrument's own static count: EXACTLY 33 dispatch encodings
+per row at (R0, fp32) — the older "43 dispatches" cite is the mixed-rung head count whose enumeration
+counts 33 at fp32, the k9 slot skipped.)
 
-Next levers (documented, none implemented): **kernel-graph-level fusion** of the per-step 43-dispatch
-plan (a non-additive change, outside the current GPU contract's additive-only scope), **GPU-side
-structural events and eval walks** (structural ticks, R_gate decisions and eval orchestration are
+Next levers (documented, none implemented): **kernel-graph-level fusion** of the per-step serial
+kernel chain (a non-additive change, outside the current GPU contract's additive-only scope — wave-L
+REGISTERED it as the wave-L2 plan with its contract-amendment precondition, BUILD_NOTES §10b D-L-5),
+**GPU-side structural events and eval walks** (structural ticks, R_gate decisions and eval orchestration are
 CPU-resident today), and **multi-token kernels** (compute several tokens per dispatch instead of one).
 
 Finally, the ceiling: a GPU run is also **capped in length** — the stream-ceiling law (§6 above) ends a
@@ -360,21 +366,29 @@ failures). **Wave I (2026-12-23) brings the suite to 284/284** (was 273 post-H2;
   p5_compare 5 (new; the other 21 groups unchanged), details below) — the
 wave's STEP-0 calibrate gold (both invocations stdout-FNV 4044715167, bit-identical
 pre/post-change modulo the additive D-D11 echo) and the wave-H no-default-change proofs
-all held. Breakdown by
+all held. **Waves J + K brought it further: 291 (wave-J calibration/CE-conditionality
+pins) → 300/300 (wave K's +4 vram_probe pins + +3 zz_wavek_step0_probe pins, +2
+supervisor-tallied vram_probe legs)** — the supervisor-verified full-suite number at
+wave-K close. **Wave L (2026-12-26) brings the suite target to 304/304** (pending the
+supervisor's full run; +4: the wave-L step0 latch/identity probe 1 + the lib dispatch-
+record slot-pairing/dims pin 1 + the lib bind-cache source pin 1 + the gpu_codegen
+WGSL-text lockstep pin 1; every targeted byte-law/regression filter ran green this
+session — see task.md's wave-L ledger) with the wave-L STEP-0 byte-identity probe
+GREEN post-edit (the OPT-1/OPT-2 caches byte-invisible). Breakdown by
 test-file group, per `BUILD_NOTES.md` and the `#[test]` inventory (the per-group
-counts below remain the wave-H2 snapshot; the wave-I deltas are named in the
+counts below remain the wave-H2 snapshot; the wave-I/J/K/L deltas are named in the
 updated rows):
 
 | Group | Count | What it pins |
 |---|---|---|
-| lib (unit, `src/`) | 104 (96 + 8 wave-H2) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, **§5.2 half-capacity init law (N_init = 256 of 512; odd-N floor) + the REAL-RUN mitosis birth pin (fresh-model run, no hand edits, wave-A)**, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence/F(d), P4 (i)/(ii)/P4-H — D-C1..C10)**, **§5.5 calibration units (nearest-rank percentile hand ref, degeneracy fallback, THZ0-echo layout laws, θ-source rows — D-D1..D-D10)**, **Annex C: TrackCtx::reset law (adaptive zeroed / fixed B,G kept), the 786,432-trace memory coverage law, the §4.3 zero-point no-draw quirk (D-A16)**, **wave-G2 §6.5 cost-row units (MFLOPs d=512 anchors 2.0972/12.06 bit-pinned, the d=4096 column + ×36/×8/×40 factors, bytes/param rows, the full cost_rows law) — D-G2a..D-G2f**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5: the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 no-scale-inheritance law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac ≥1%-block/<1%-promote arms, the parity promote + the D-VH-5 refusal, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable coupling shape, the driver wiring/counters, the shared-interrupt-site reset law, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume continuation, the §4.4 coupling blocked/satisfied arms, the revert-precedes-gating order — D-VH-1..14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8: the A_YOUNG independence + own_rung shape, the ownership dispatch element-exact at a mixed maturity set, the writeback-sweep ownership + the real-sweep shape, the structural-tick maturation with the FRESH-α hand reference, the mitosis born-young byte-shape + the cooldown/T_cool twins law, the ladder promotion+revert both-populations law incl. the young RTNE(dequant) golden, the maturity-view tracker equivalence, the bottom-rung bit-exact merge+disarm — D-VY-1..13)** |
+| lib (unit, `src/`) | 104 (96 + 8 wave-H2; **+2 wave-L: the D-L-2 dispatch-record slot-pairing/dims pin + the D-L-3 bind-cache source pin → 109 at the supervisor's count**) | f16 RTNE hand tables, fp8-e4m3 tables, SR unbiasedness/support/martingale laws, R1/R2 (int8 α, TWN) laws, state rung SR roundtrips + e_state, param-count + audited VRAM table pins (9,286,676 B strict, P3 band 9,100,942 … 9,472,410), b_out log-uniform init, R_gate transitions, d_out all-256 law, softcap Jacobian, H₁/H₂ laws, CE-window law, mitosis cooldowns + pool-exhaustion no-op, **§5.2 half-capacity init law (N_init = 256 of 512; odd-N floor) + the REAL-RUN mitosis birth pin (fresh-model run, no hand edits, wave-A)**, P0/P2 real-probe wiring, ChaCha8 restore, RNG draw-table laws, **wave-C damage/replay units (trained-point CE law, ReplayStore cadence/F(d), P4 (i)/(ii)/P4-H — D-C1..C10)**, **§5.5 calibration units (nearest-rank percentile hand ref, degeneracy fallback, THZ0-echo layout laws, θ-source rows — D-D1..D-D10)**, **Annex C: TrackCtx::reset law (adaptive zeroed / fixed B,G kept), the 786,432-trace memory coverage law, the §4.3 zero-point no-draw quirk (D-A16)**, **wave-G2 §6.5 cost-row units (MFLOPs d=512 anchors 2.0972/12.06 bit-pinned, the d=4096 column + ×36/×8/×40 factors, bytes/param rows, the full cost_rows law) — D-G2a..D-G2f**, **wave-H1 §4.7 ladder units (src/ladder.rs 11 + src/train.rs 5: the §4.2 α-re-derivation law exact, the R1→R2 TWN-on-dequantized-int8 no-scale-inheritance law, the RTNE(dequant) revert golden, the G-CE budget boundary via ce_within_budget, the stuck-frac ≥1%-block/<1%-promote arms, the parity promote + the D-VH-5 refusal, the realized-revert arm, the R0-bottom restart class, the window/top-rung hygiene, the weight_stable coupling shape, the driver wiring/counters, the shared-interrupt-site reset law, the single-window stuck equality, the forced-R1 in-run refusal, the WLAD roundtrip + warm-resume continuation, the §4.4 coupling blocked/satisfied arms, the revert-precedes-gating order — D-VH-1..14)**, **wave-H2 §5.4 young-matter units (src/young.rs 8 — D-VY-1..13)**, **wave-L §gpu dispatch units (src/gpu/mod.rs 2: the D-L-2 slot-pairing + dims domain, the D-L-3 cache-source law — D-L-1..5)** |
 
 | `cli_exit_codes.rs` | 13 | exit 1/2/3 mapping, η_out ≤ 100 law, P0 non-vacuity + vacuous→exit-3, `vram` audited totals, V-B CPU train exit-0, V-B GPU refusal exit-1, V-B gates/damage refusal exit-1 |
 | `eval_restore.rs` | 2 | snapshot/restore bit-identical continuation; interleaved eval leaves the online stream untouched |
 | `gen_utf8.rs` | 2 | UTF-8 mask never emits torn sequences; cold bootstrap + greedy determinism |
 | `gpu_batched_stream.rs` (G-T13) | 8 | three-way batch 0/1/16 stream equivalence (bit-exact), boundary clamping with zero structural events, eval pauses across batch positions, checkpoint cursor-reseat continuation, fresh-promotion K0 row law, batch sweep final-byte identity, the G-T13 perf sweep artifact, **the stream-ceiling hard law panic + lawful near-ceiling roundtrips** |
 | `gpu_closeout.rs` | 8 | CLI `--backend gpu` end-to-end smoke, exit-2 no-adapter message, savefile-through-GPU structure + byte law, eval pause/restore through the GPU, structural event CPU-applied Q-codes bit-equal, int8-state step lockstep, C2 perf pair, R1 zero-slab transition draw law |
-| `gpu_codegen.rs` | 12 | every WGSL entry point compiles; golden-window/packing RNG laws; SR-f16 GPU bit-exactness (4096-value + edge classes); f16/e4m3 GPU codec tables vs host; parity tanh ≤ 2 ulp; sigmoid/softcap-Jacobian spots |
+| `gpu_codegen.rs` | 13 (12 + 1 wave-L) | every WGSL entry point compiles; golden-window/packing RNG laws; SR-f16 GPU bit-exactness (4096-value + edge classes); f16/e4m3 GPU codec tables vs host; parity tanh ≤ 2 ulp; sigmoid/softcap-Jacobian spots; **+1 wave-L: the D-L-2 dispatch-record/WGSL-text lockstep pin (the host records == engine.wgsl's own @workgroup_size per entry, adapterless)** |
 | `gpu_drift_trace.rs` | 2 | 64-step n=512 R0 drift trace; r1-int8-weights + int8-state trace with bounded CE walk |
 | `gpu_engine_parity.rs` | 5 | one-step CPU-vs-GPU parity (n=16, R0/SR/softcap), 8-step GPU determinism bit-identical, fp16-state draw lockstep + e_state, RNG draw lockstep fp32, load/restore roundtrip |
 | `gpu_ladder_climb.rs` | 2 | full R_gate ladder climb fp32→FP16+SR through the live GPU scheduler at n=512; mandatory revert restores posture bytes |
@@ -393,10 +407,13 @@ updated rows):
 | `cli_ladder.rs` | 5 | wave H1 (§4.7): **the STEP-0 savefile-hash + report-row no-default-change proof (the pre-edit binary's artifact: 60,908 B, FNV-1a 0x39818b7f — the D-VH-9 no-tail compat law)**; the two EXACT ladder-scope route refusals (V-B, quoting §3.4/§2.3-row-4 "R0 only"; GPU, quoting GPU_PORT_CONTRACT §5) via a loaded R1 rung savefile; the D-VH-8 CLI-priority × loaded-rung mismatch refusal; the CPU-route R1 warm resume (train --load + gen walk on the R1 codes) |
 | `p5_compare.rs` | 5 | wave I (§6.4 P5 research harness, src/p5.rs D-P5-1..3): the byte-identical two-invocation determinism law (the ONE filtered machine row = `measured wall:`), the delta row + parseable CE columns, the arm-F fixed-size shape (zero births/prunes/noops/tick-rows; end-N = N_max) vs arm-M's full T_evo cadence rows + the arms' IDENTICAL eval-tick counts (the shared §6.2 law), the exact D-P5-3 refusal wording set (gpu/vb/×4-track/young-matter/gates-damage/save-load-save-every + the tokens/T_evo floor + the unknown-flag audit class), the PINNED D-P5-2 defaults row + the preset echo ordering, the knobs-flow law (seed and tokens consumed in BOTH arms), the open-growth law (arm M births under --warmup 1 --age-min 1 while arm F stays fixed) |
 | `vram_probe.rs` | 4 | wave K (the measured-VRAM-peak instrument, src/vram_probe.rs D-K-1..D-K-5): the available-arm hardware-executed pin (the opt-in `vram --vram-sample` measured session on the real adapter — the additive row's byte shape, the mechanism name, the band edges, the lawful verdict strings, plausibility-pinned peak), the DEFAULT-path no-row law (D-K-5: knob absent ⇒ NO measured row, never a fake number), the band-verdict mapping at the exact audited edges (lib twin), and the train-route cadence law (D-K-4: the opt-in report field exists / the default is None + the sampler's bit-stream-neutrality proven bitwise over the paired runs' CE series) |
+| `zz_wavel_step0_probe.rs` | 1 | wave L (the STEP-0 latch, tests/zz_wavel_step0_probe.rs D-L-1): the ONE latch/byte-identity test — the PRE-edit binary parks `target/waveL_step0_before.txt` (never rewritten) with three deterministic lanes (the flagless default train transcript; the p5-compare two-arm digest with the machine row excluded; the GPU two-route driver digest — deferred ≡ batched bits asserted in-process), every later run re-captures and asserts BYTE-EQUALITY — the wave-L OPT caches proven byte-invisible |
+| `zz_wavel_dispatch_probe.rs` | 0 | wave L's retired [temp] measurement probe (the comment-stub class): the ONE honest instrumentation pass produced `target/waveL_dispatch_probe.txt` (the D-L-4 decomposition; the [temp] src edits fully reverted before delivery) |
 | `smoke_train.rs` | 1 | the §6.2 smoke demonstration run (CE below the uniform reference) |
 
-**Disclosed: four 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
-`tests/probe_scratch.rs`, `tests/g1_baseline_capture.rs` and `tests/zz_golden_probe.rs` are
+**Disclosed: five 0-test placeholder targets exist** — `tests/a_probe_scratch.rs`,
+`tests/probe_scratch.rs`, `tests/g1_baseline_capture.rs`, `tests/zz_golden_probe.rs` and
+`tests/zz_wavel_dispatch_probe.rs` are
 valid-but-empty integration targets (Phase-B1 comment stubs, kept because no tool existed to
 delete a Cargo test target cleanly; `zz_golden_probe.rs` is the Annex C round's retired
 golden-capture probe, whose captured values live hard-coded in `tests/annexc_tracks.rs`;
@@ -404,7 +421,10 @@ golden-capture probe, whose captured values live hard-coded in `tests/annexc_tra
 provenance stub after its pins landed — the wave-I capture transcripts park at
 `target/step0_calibrate_golden.txt` (the pre-I binary's calibrate goldens, both
 invocations stdout-FNV 4044715167) and `target/step0_calibrate_golden_4k.txt`, values
-hard-coded in `tests/calib_cli.rs`) plus wave-F's `tests/docs_consistency.rs` (3 pins on the
+hard-coded in `tests/calib_cli.rs`) — and `zz_wavel_dispatch_probe.rs` is wave-L's
+retired [temp] dispatch-decomposition probe (its transcript
+`target/waveL_dispatch_probe.txt` is quoted into BUILD_NOTES §10b; the [temp] src
+instrument fully reverted) plus wave-F's `tests/docs_consistency.rs` (3 pins on the
 doc artifacts). The three G-era placeholders contribute 0 tests and are honest dead weight,
 not hidden coverage.
 
@@ -450,11 +470,14 @@ Honest accounting; each item is verifiable in the repo:
 5. **The GPU stream ceiling caps run length**: config-#1 GPU runs cannot exceed ≈ 4.7k tokens of stream
    (u32 device addressing, hard law, remedy-naming panic). Long runs must use `--backend cpu` or be
    split via savefile checkpoints.
-6. **GPU throughput is ≈ 0.36× CPU at config-#1** (opt-level-2, §7 numbers): the 43-dispatches-per-step
-   host wall stands; until kernel-graph fusion lands, the GPU backend's honest value here is
-   bit-exactness parity and hardware pinning, not speed.
-7. **Three 0-test placeholder targets** (`a_probe_scratch.rs`, `probe_scratch.rs`,
-   `zz_golden_probe.rs`) remain in the test tree (disclosed in §9).
+6. **GPU throughput is ≈ 0.36× CPU at config-#1** (opt-level-2, §7 numbers): the wall is the per-row
+   33-kernel serial device chain (wave-L's measured decomposition corrected the earlier
+   host-dispatch-loop reading — BUILD_NOTES §10b D-L-4); until kernel-graph fusion lands (wave-L's
+   registered wave-L2 plan, contract-amendment precondition — D-L-5), the GPU backend's honest value
+   here is bit-exactness parity and hardware pinning, not speed.
+7. **Four 0-test placeholder targets** (`a_probe_scratch.rs`, `probe_scratch.rs`,
+   `zz_golden_probe.rs`, wave-L's retired `zz_wavel_dispatch_probe.rs`) remain in the test tree
+   (disclosed in §9).
 8. **Spec §4.7 R_gate window at the default cadence** (the 2^18-token default `max_tokens` stream): the
    ladder-climb end-to-end at the full default stream length is exercised by pins at reduced n/geometry
    (`gpu_ladder_climb.rs` runs n=512 with a scripted fixture), while the full 2^18-token default-cadence

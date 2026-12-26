@@ -81,6 +81,11 @@ impl GpuEngine {
         self.state = new;
         self.layout = l;
         self.state_valid = false;
+        // D-L-3 (wave L OPT-2) note: the posture change writes buffer CONTENT
+        // (above) — no buffer is re-created, so the deferred route's cached bind
+        // group stays resource-identical and CORRECT (the bind group binds the
+        // buffers, not their contents); the cache is NOT invalidated here — the
+        // identity the cache relies on is buffer identity, which this path keeps.
         if reset_ema {
             self.e_state_ema = 0.0; // the demote law (model.rs demote_state resets the EMA)
         }
