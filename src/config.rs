@@ -1,7 +1,5 @@
 use crate::matter::VOCAB;
-use crate::model::Params;
 
-pub const TEVO: u64 = 128;
 pub const GAMMA_CAND: f32 = 2.0 / 3.0;
 pub const ADAM_B1: f32 = 0.9;
 pub const ADAM_B2: f32 = 0.999;
@@ -51,12 +49,4 @@ pub struct TrainReport {
     pub tok_per_sec: f64,
     pub h1: Option<f64>,
     pub h2: Option<f64>,
-}
-
-pub fn struct_tick_log_line(tick_no: u64, births: u64, prunes: u64, noop_pool: u64, cum_noops: u64) -> String {
-    format!("tick={tick_no} births={births} prunes={prunes} noop_pool={noop_pool} cum_noops={cum_noops}")
-}
-
-pub fn w_out_l1(params: &Params) -> f32 {
-    params.w_out.dequant_all().iter().map(|x| x.abs()).sum()
 }

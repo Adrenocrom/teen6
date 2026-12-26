@@ -25,19 +25,6 @@ impl SplitMix64 {
     }
 }
 
-#[inline]
-pub fn splitmix32(x: u64) -> u32 {
-    let mut z = x;
-    z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AA19);
-    z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
-    (z ^ (z >> 15)) as u32
-}
-
-#[inline]
-pub fn edge_parity(child: usize, j: usize, salt: u64) -> u32 {
-    splitmix32(((child as u64) << 32) ^ (j as u64) ^ salt)
-}
-
 pub struct ChaCha8 {
     key: [u32; 8],
     counter: u64,
@@ -151,9 +138,6 @@ impl ChaCha8 {
         self.refill();
         self.pos = prefill_pos;
     }
-    pub fn stream_pos(&self) -> u64 {
-        self.counter.wrapping_mul(16).wrapping_add((self.pos / 4) as u64)
-    }
     pub fn true_draws(&self) -> u64 {
         if self.pos >= 64 {
             self.counter.wrapping_mul(16)
@@ -177,13 +161,6 @@ fn quarter(w: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     w[c] = w[c].wrapping_add(w[d]);
     w[b] ^= w[c];
     w[b] = w[b].rotate_left(7);
-}
-
-pub fn next_normal(rng: &mut ChaCha8) -> f32 {
-    let u1 = rng.next_f01();
-    let u2 = rng.next_f01();
-    let u1 = if u1 <= f32::EPSILON { f32::EPSILON } else { u1 };
-    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
 }
 
 pub fn f32_to_f16_rtne(v: f32) -> u16 {
@@ -413,15 +390,5 @@ pub fn fnv1a32(data: &[u8]) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
-}
-
-pub fn percentile(samples: &mut [f32], p: f64) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = samples.len();
-    let idx = ((p / 100.0) * (n as f64 - 1.0)).round() as usize;
-    samples[idx.min(n - 1)]
 }
 

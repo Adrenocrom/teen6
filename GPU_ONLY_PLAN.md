@@ -162,11 +162,7 @@ Delete from `engine.wgsl` + `ENTRY_POINTS` + matter.rs: `k0_h_load_int8`, `k9_st
 ```sh
 git rm -r --cached . && git add .   # only if you want a clean split commit first
 rm -rf tests
-rm -f README.md BUILD_NOTES.md GPU_PORT_CONTRACT.md paper.md task.md \
-      spec_v_1_0.md spec_v_2_0.md spec_v_2_1.md spec_v_3_0.md spec_v_4_0.md \
-      spec_v_5_0.md spec_v_5_1.md spec_v_6_0.md \
-      gpu_improvements.txt dynamic_entropy_patching.txt \
-      src/annexc.rs src/vb.rs src/gates.rs src/damage.rs src/calib.rs src/p5.rs \
+rm -f  src/annexc.rs src/vb.rs src/gates.rs src/damage.rs src/calib.rs src/p5.rs \
       src/young.rs src/ladder.rs src/vram_probe.rs src/cost.rs src/r_gate.rs \
       src/train.rs src/engine.rs \
       src/gpu/shaders/codec.wgsl

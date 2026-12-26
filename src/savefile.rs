@@ -1,14 +1,19 @@
 use crate::matter::Rung;
-use crate::model::{AdamMoments, Exec, Params};
+use crate::model::{Exec, Params};
 use crate::state_matter::StateMatter;
 use crate::u::{fnv1a32, SplitMix64};
 
 pub const MAGIC: &[u8; 8] = b"TEENV600";
 
+pub const CORE_SECTION_IDS: [u32; 12] = [1, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25];
+
 #[derive(Debug, PartialEq)]
 pub enum SaveError {
     BadMagic,
     BadVersion,
+    LegacyTail,
+    UnknownSection,
+    StatePayload,
     Checksum,
     Truncated,
     RangeViolation,
@@ -19,6 +24,9 @@ impl std::fmt::Display for SaveError {
         match self {
             SaveError::BadMagic => write!(f, "savefile: bad magic (not TEENV600)"),
             SaveError::BadVersion => write!(f, "savefile: bad version/section id"),
+            SaveError::LegacyTail => write!(f, "savefile: legacy tail section (THZ0/WLAD/YNGM/VB01); teen6-min refuses these savefiles"),
+            SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 20 21 22 23 24 25)"),
+            SaveError::StatePayload => write!(f, "savefile: quantized state payload persisted; teen6-min stores state in fp32 only"),
             SaveError::Checksum => write!(f, "savefile: section checksum mismatch"),
             SaveError::Truncated => write!(f, "savefile: truncated payload"),
             SaveError::RangeViolation => write!(f, "savefile: range violation"),
@@ -47,8 +55,7 @@ fn section(out: &mut Vec<u8>, id: u32, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMoments) -> Vec<u8> {
-    let _ = adama;
+pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
 
@@ -113,7 +120,7 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta, adama: &AdamMome
     put_u64(&mut s6, exec.wb_writes);
     put_u64(&mut s6, exec.wb_changes);
     put_f32_vec(&mut s6, &[exec.e_state_ema, exec.ce_decay_ema]);
-    put_u64(&mut s6, exec.r_gate_tick);
+    put_u64(&mut s6, 0);
     section(&mut out, 6, &s6);
 
     let mut s7 = Vec::new();
@@ -259,8 +266,14 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     exec.state = state;
     let s5 = get(5)?;
     let hq_len = rd_u64(&s5, 8) as usize;
-    exec.h_q = s5[16..16 + hq_len].to_vec();
+    if hq_len != 0 {
+        return Err(SaveError::StatePayload);
+    }
+    if s5.len() != 16 + 4 * nh {
+        return Err(SaveError::RangeViolation);
+    }
     let hbase = 16 + hq_len;
+    exec.h_q = Vec::new();
     for (i, v) in exec.h.iter_mut().enumerate() {
         *v = f32::from_le_bytes(s5[hbase + 4 * i..hbase + 4 * i + 4].try_into().unwrap());
     }
@@ -324,26 +337,22 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         exec.e_state_ema = f32::from_le_bytes(s6[o..o + 4].try_into().unwrap());
         exec.ce_decay_ema = f32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
         o += 8;
-        exec.r_gate_tick = rd_u64q(&s6, o)?;
         o += 8;
+        exec.r_gate_tick = 0;
         if s6.len() != o {
             return Err(SaveError::RangeViolation);
         }
     }
-    let _ = AdamMoments::new(crate::model::param_count(nh));
     if sections.iter().any(|(i, _)| *i == 10) {
-        return Err(SaveError::BadVersion);
+        return Err(SaveError::LegacyTail);
+    }
+    let mut present = sections.iter().map(|(i, _)| *i).collect::<Vec<u32>>();
+    present.sort_unstable();
+    present.dedup();
+    for id in &present {
+        if !CORE_SECTION_IDS.contains(id) {
+            return Err(SaveError::UnknownSection);
+        }
     }
     Ok((params, exec, meta))
-}
-
-pub fn roundtrip_check(nh: usize, slab: usize) -> Result<bool, SaveError> {
-    let mut sm = SplitMix64::new(0xBEEF);
-    let params = Params::new(nh, slab, Rung::R0, &mut sm);
-    let exec = Exec::new(nh, 14);
-    let meta = EvalMeta { heldout_start: 0, eval_shift: 14, seed_chain: 1, gen_seed: 0, runlog_digest: 0 };
-    let adam = AdamMoments::new(crate::model::param_count(nh));
-    let bytes = save(&params, &exec, &meta, &adam);
-    let (p2, e2, _m2) = load(&bytes)?;
-    Ok(p2.w_hv.codes == params.w_hv.codes && p2.b_out == params.b_out && e2.n_tokens == 0)
 }

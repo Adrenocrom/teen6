@@ -295,82 +295,6 @@ impl WTensor {
         }
     }
 
-    pub fn writeback_scalar(&mut self, r: usize, j: usize, w_new: f32, rng: &mut ChaCha8, rule: WritebackRule) {
-        let mut row = vec![0.0f32; self.cols];
-        self.dequant_row_into(r, &mut row);
-        row[j] = w_new;
-        match self.rung {
-            Rung::R1 => {
-                let s = j / self.slab;
-                let lo = s * self.slab;
-                let hi = ((s + 1) * self.slab).min(self.cols);
-                let mut mx: f32 = 0.0;
-                for k in lo..hi {
-                    mx = mx.max(row[k].abs());
-                }
-                self.alpha[r * self.nslab + s] = fp8_e4m3_encode(mx / 127.0);
-                let af = self.alpha_of(r, s);
-                let c = if rule == WritebackRule::SR {
-                    if af == 0.0 {
-                        0i32
-                    } else {
-                        let q = w_new as f64 / af as f64;
-                        let nn = q.floor();
-                        let frac = ((q - nn).max(0.0).min(0.999_999_9)) as f32;
-                        let up = (rng.next_f01() < frac) as i32;
-                        ((nn as i32) + up).clamp(-127, 127)
-                    }
-                } else if af == 0.0 {
-                    0i32
-                } else {
-                    (round_ties_even(w_new / af) as i32).clamp(-127, 127)
-                };
-                self.set_i8(r, j, c);
-            }
-            Rung::R2 => {
-                self.quantize_row(r, &row);
-            }
-            Rung::R0 => {
-                let code = match rule {
-                    WritebackRule::SR => sr_f16_code(w_new, rng),
-                    WritebackRule::RN => f32_to_f16_rtne(w_new),
-                };
-                self.set_f16(r, j, code);
-            }
-        }
-    }
-
-    pub fn copy_row(&mut self, dst: usize, src: usize) {
-        let rl = self.row_code_len();
-        self.codes.copy_within(src * rl..(src + 1) * rl, dst * rl);
-        self.alpha.copy_within(src * self.nslab..(src + 1) * self.nslab, dst * self.nslab);
-    }
-
-    pub fn zero_row(&mut self, r: usize) {
-        let rl = row_len(self.rung, self.cols);
-        for x in &mut self.codes[r * rl..(r + 1) * rl] {
-            *x = 0;
-        }
-        for x in &mut self.alpha[r * self.nslab..(r + 1) * self.nslab] {
-            *x = 0;
-        }
-    }
-
-    pub fn zero_col(&mut self, c: usize) {
-        let rl = row_len(self.rung, self.cols);
-        for r in 0..self.rows {
-            match self.rung {
-                Rung::R0 => {
-                    let o = r * rl + 2 * c;
-                    self.codes[o] = 0;
-                    self.codes[o + 1] = 0;
-                }
-                Rung::R1 => self.codes[r * rl + c] = 0,
-                Rung::R2 => self.set_trit(r, c, 0),
-            }
-        }
-    }
-
     pub fn dequant_all(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows * self.cols];
         for r in 0..self.rows {
@@ -382,27 +306,4 @@ impl WTensor {
 
 pub fn f16_code(v: f32) -> u16 {
     f32_to_f16_rtne(v)
-}
-
-pub fn writeback_vec_f16(codes: &mut [u16], w: &[f32], rng: &mut ChaCha8, rule: WritebackRule) -> u64 {
-    let old: Vec<u16> = codes.to_vec();
-    for (c, v) in codes.iter_mut().zip(w.iter()) {
-        *c = match rule {
-            WritebackRule::SR => sr_f16_code(*v, rng),
-            WritebackRule::RN => f32_to_f16_rtne(*v),
-        };
-    }
-    let mut n = 0u64;
-    for (a, b) in old.iter().zip(codes.iter()) {
-        if a != b {
-            n += 1;
-        }
-    }
-    n
-}
-
-pub fn dequant_vec_f16(codes: &[u16], out: &mut [f32]) {
-    for (o, c) in out.iter_mut().zip(codes.iter()) {
-        *o = f16_to_f32(*c);
-    }
 }

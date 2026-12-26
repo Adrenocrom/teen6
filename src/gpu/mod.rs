@@ -2,7 +2,7 @@ pub mod pack;
 pub mod engine;
 pub mod driver;
 
-pub use pack::{build_layout, dequant_family_row, unpack_param_bytes, Layout, Packed};
+pub use pack::{build_layout, unpack_param_bytes, Layout, Packed};
 
 pub mod shaders {
     pub const RNG_WGSL: &str = include_str!("shaders/rng.wgsl");

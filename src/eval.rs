@@ -1,4 +1,3 @@
-use crate::model::Exec;
 use crate::model::Params;
 
 #[derive(Clone, Copy)]
@@ -6,26 +5,6 @@ pub struct EvalTick {
     pub tick: u64,
     pub ce: f32,
     pub delta1: f32,
-}
-
-pub fn eval_tick(params: &Params, _exec: &Exec, held_out: &[u8], h0: &[f32], tick: u64, _eval_shift: u32, weval: usize, h1: f64) -> (EvalTick, Vec<f32>) {
-    let burn = 1usize << 12;
-    let mut ce_sum = 0.0f64;
-    let mut ce_n = 0usize;
-    let mut h_state = h0.to_vec();
-    for (i, &b) in held_out.iter().take(weval).enumerate() {
-        let ce = forward_ce(params, &h_state, b, held_out.get(i + 1).copied().unwrap_or(b));
-        h_state = next_state(params, &h_state, b);
-        if i >= burn {
-            ce_sum += ce as f64;
-            ce_n += 1;
-        }
-    }
-    let ce = if ce_n > 0 { (ce_sum / ce_n as f64) as f32 } else { f32::NAN };
-    (
-        EvalTick { tick, ce, delta1: ce - h1 as f32 },
-        h_state,
-    )
 }
 
 pub fn forward_ce(params: &Params, h: &[f32], x_t: u8, x_t1: u8) -> f32 {

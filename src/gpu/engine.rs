@@ -327,10 +327,6 @@ impl GpuEngine {
         );
     }
 
-    pub fn reseat_device_cursor(&mut self) {
-        self.write_device_cursor(self.rng.true_draws());
-    }
-
     fn sync_rng_mirror(&self) {
         let cap = (self.params_count + self.n as u64) as u32;
         let nblocks = cap.div_ceil(16);
@@ -439,16 +435,6 @@ impl GpuEngine {
             u[U_P16] = log_row;
         }
         u
-    }
-
-    #[doc(hidden)]
-    pub fn bind(&self) -> wgpu::BindGroup {
-        self.bind_with_g13()
-    }
-
-    #[doc(hidden)]
-    pub fn dyn_slot_buffers(&self) -> [&wgpu::Buffer; 32] {
-        BIND_ORDER.map(|f| f(self))
     }
 
     #[doc(hidden)]
@@ -726,15 +712,6 @@ impl GpuEngine {
         log
     }
 
-    pub fn read_adam(&self) -> (Vec<f32>, Vec<f32>) {
-        let m = pollster::block_on(self.gpu.read_words(&self.b_m, self.mv_words));
-        let v = pollster::block_on(self.gpu.read_words(&self.b_v, self.mv_words));
-        (
-            m.iter().map(|&w| f32::from_bits(w)).collect(),
-            v.iter().map(|&w| f32::from_bits(w)).collect(),
-        )
-    }
-
     pub async fn read_packed_words(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let codes = self.gpu.read_words(&self.b_codes, self.layout.codes_words).await;
         let alpha = self
@@ -748,30 +725,6 @@ impl GpuEngine {
             self.gpu.read_words(&self.b_hq, sw).await
         };
         (codes, alpha, state)
-    }
-
-    pub fn load_from_host_carrying_moments(
-        &mut self,
-        params: &Params,
-        exec: &Exec,
-        adam: &mut AdamMoments,
-    ) {
-        self.load_from_host(params, exec, adam);
-        self.write_moments(&adam.m, &adam.v);
-    }
-
-    pub fn write_moments(&mut self, m: &[f32], v: &[f32]) {
-        debug_assert!(m.len() <= self.mv_words && v.len() <= self.mv_words);
-        let mut mw = vec![0u32; self.mv_words];
-        for (i, &x) in m.iter().enumerate() {
-            mw[i] = x.to_bits();
-        }
-        let mut vw = vec![0u32; self.mv_words];
-        for (i, &x) in v.iter().enumerate() {
-            vw[i] = x.to_bits();
-        }
-        self.gpu.queue.write_buffer(&self.b_m, 0, &bytewise(&mw));
-        self.gpu.queue.write_buffer(&self.b_v, 0, &bytewise(&vw));
     }
 }
 
@@ -814,9 +767,12 @@ fn rehydrate_wtensor(
 impl GpuEngine {
     pub fn sync_to_host(&mut self, adam: &mut AdamMoments) -> (Params, Exec) {
         self.sync_host_scratch();
-        let (m, v) = self.read_adam();
-        adam.m = m;
-        adam.v = v;
+        if !adam.m.is_empty() && !adam.v.is_empty() {
+            let m = pollster::block_on(self.gpu.read_words(&self.b_m, self.mv_words));
+            let v = pollster::block_on(self.gpu.read_words(&self.b_v, self.mv_words));
+            adam.m = m.iter().map(|&w| f32::from_bits(w)).collect();
+            adam.v = v.iter().map(|&w| f32::from_bits(w)).collect();
+        }
         let (codes_w, alpha_w, state_w) =
             pollster::block_on(self.read_packed_words());
         let (codes_bytes, alpha_bytes, state_bytes) = unpack_param_bytes(
@@ -855,49 +811,6 @@ impl GpuEngine {
         exec.wb_changes = self.wb_changes;
         exec.m_freq = self.mfreq_host.clone();
         (params, exec)
-    }
-
-    pub fn load_from_host(&mut self, params: &Params, exec: &Exec, adam: &mut AdamMoments) {
-        debug_assert_eq!(params.nh, self.n, "load: model geometry must match the device state");
-        debug_assert_eq!(exec.state, self.state, "load: state rung must match (run transitions CPU-side at the boundary)");
-        let (packed, layout) = pack_params(params, exec.state, &exec.h_q);
-        self.packed = packed.clone();
-        self.layout = layout;
-        self.gpu.queue.write_buffer(&self.b_codes, 0, &bytewise(&packed.codes));
-        self.gpu.queue.write_buffer(&self.b_alpha, 0, &bytewise(&packed.alpha));
-        if !packed.state.is_empty() {
-            debug_assert!(
-                packed.state.len() <= self.b_hq.size() as usize / 4,
-                "load: state stream must fit the device hqw buffer"
-            );
-            self.gpu.queue.write_buffer(&self.b_hq, 0, &bytewise(&packed.state));
-        }
-        let h_bits: Vec<u32> = exec.h.iter().map(|v| v.to_bits()).collect();
-        self.gpu.queue.write_buffer(&self.b_h, 0, &bytewise(&h_bits));
-        let da: Vec<u32> = exec.d_act.iter().map(|v| v.to_bits()).collect();
-        let dg: Vec<u32> = exec.d_gate.iter().map(|v| v.to_bits()).collect();
-        let doto: Vec<u32> = exec.d_out.iter().map(|v| v.to_bits()).collect();
-        self.gpu.queue.write_buffer(&self.b_dact, 0, &bytewise(&da));
-        self.gpu.queue.write_buffer(&self.b_dgate, 0, &bytewise(&dg));
-        self.gpu.queue.write_buffer(&self.b_dout, 0, &bytewise(&doto));
-        let mf: Vec<u32> = exec.m_freq.iter().map(|&v| v as i32 as u32).collect();
-        self.gpu.queue.write_buffer(&self.b_mfreq, 0, &bytewise(&mf));
-        self.gpu.queue.write_buffer(&self.b_chg, 0, &bytewise(&vec![0u32; CHG_WORDS]));
-        let zero_m = vec![0u32; self.mv_words];
-        self.gpu.queue.write_buffer(&self.b_m, 0, &bytewise(&zero_m));
-        self.gpu.queue.write_buffer(&self.b_v, 0, &bytewise(&zero_m));
-        adam.m = vec![0.0; adam.m.len()];
-        adam.v = vec![0.0; adam.v.len()];
-        self.h_host = exec.h.clone();
-        self.dact_host = exec.d_act.clone();
-        self.dgate_host = exec.d_gate.clone();
-        self.dout_host = exec.d_out.clone();
-        self.e_state_ema = exec.e_state_ema;
-        self.wb_writes = exec.wb_writes;
-        self.wb_changes = exec.wb_changes;
-        self.mfreq_host = exec.m_freq.clone();
-        self.state_valid = !exec.h_q.is_empty();
-        self.write_device_cursor(self.rng.true_draws());
     }
 
     pub fn set_rng_mirror(&mut self, key: [u32; 8], stream_pos: u64) {

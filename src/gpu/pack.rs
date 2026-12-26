@@ -188,54 +188,6 @@ pub fn unpack_param_bytes(
     (codes_out, alpha_out, state_out)
 }
 
-pub fn dequant_family_row(
-    layout: &Layout,
-    codes: &[u32],
-    alpha: &[u32],
-    fi: usize,
-    r: usize,
-    out: &mut Vec<f32>,
-) {
-    let f = &layout.fams[fi];
-    let rl = row_len(f.rung, f.cols);
-    let pad = rl % 2;
-    let row_words = (rl + pad) / 2;
-    let w0 = f.code_word_off + r * row_words;
-    let row = bytes_word::unpack_bytes_le(&codes[w0..w0 + row_words], rl);
-    let alpha_at = |k: usize| -> u8 {
-        let w = alpha[k / 4];
-        ((w >> (8 * (k % 4))) & 0xFF) as u8
-    };
-    let a0 = f.alpha_byte_off + r * f.nslab;
-    for j in 0..f.cols {
-        let v = match f.rung {
-            Rung::R0 => {
-                let o = 2 * j;
-                let code = u16::from_le_bytes([row[o], row[o + 1]]);
-                crate::u::f16_to_f32(code)
-            }
-            Rung::R1 => {
-                let s = j / layout.slab;
-                let a = crate::u::fp8_e4m3_decode(alpha_at(a0 + s));
-                let c = row[j] as i8 as f32;
-                a * c
-            }
-            Rung::R2 => {
-                let s = j / layout.slab;
-                let a = crate::u::fp8_e4m3_decode(alpha_at(a0 + s));
-                let byte = row[j >> 2];
-                let t = crate::matter::code_trit((byte >> ((j & 3) * 2)) & 0x3);
-                if t == 0 {
-                    0.0
-                } else {
-                    a * (t as f32)
-                }
-            }
-        };
-        out.push(v);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FamKind {
     Hv,

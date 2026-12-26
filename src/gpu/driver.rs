@@ -1,3 +1,4 @@
+use crate::config::CE_DECAY;
 use crate::gpu::engine::GpuEngine;
 use crate::gpu::Gpu;
 use crate::matter::Rung;
@@ -65,7 +66,6 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
     params.seed_input_rows(&mut sm, 0.05);
     let mut exec = Exec::new(nh, 14);
     exec.state = state_rung;
-    exec.weight_rung = matter_rung;
     let np = param_count(nh);
     let mut adam = AdamMoments::new(np);
     let step_rng = &mut ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
@@ -79,11 +79,7 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
     let mut ce_ema = f32::NAN;
     let mut online_last: Vec<f32> = Vec::with_capacity(1024);
     let mut t: u64 = 0;
-    let mut h_state: Vec<f32> = vec![0.0; nh];
-    let mut held_cursor: usize = 0;
     let mut last_checked_tick: u64 = 0;
-    let mut sum_h1 = 0.0f64;
-    let mut n_h1 = 0usize;
 
     while t < target {
         let flush = 32usize;
@@ -119,7 +115,7 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
                 ce_ema = if ce_ema.is_nan() {
                     ce
                 } else {
-                    0.995 * ce_ema + 0.005 * ce
+                    CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce
                 };
                 if online_last.len() == 1024 {
                     online_last.remove(0);
@@ -130,25 +126,6 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             ge.replay_deferred_rows(0, rows as usize, t + 1, &y_tokens, &mut cb);
         }
         t += want as u64;
-
-        let ce_window_now = if online_last.is_empty() {
-            online_sum / (online_n.max(1) as f64)
-        } else {
-            (online_last.iter().sum::<f32>() / online_last.len() as f32) as f64
-        };
-
-        if (t % 128) == 0 && held_cursor < held_slice.len() {
-            let end = (held_cursor + flush.max(held_slice.len() / 8)).min(held_slice.len());
-            let mut h = h_state.clone();
-            for &b in &held_slice[held_cursor..end] {
-                let ce = crate::eval::forward_ce(&params, &h, b, b);
-                sum_h1 += ce as f64;
-                n_h1 += 1;
-                h = crate::eval::next_state(&params, &h, b);
-            }
-            h_state = h;
-            held_cursor = end;
-        }
 
         let tokens_now = t;
 
@@ -163,12 +140,11 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
                         seed_chain: seed,
                         gen_seed: 0,
                         runlog_digest: 0,
-                    }, &adam);
+                    });
                     let _ = std::fs::write(format!("{base}.snap{tokens_now}"), &bytes);
                 }
             }
         }
-        let _ = ce_window_now;
     }
 
     let (params_f, exec_f) = ge.sync_to_host(&mut adam);
@@ -181,19 +157,14 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             gen_seed: 0,
             runlog_digest: 0,
         };
-        let bytes = crate::savefile::save(&params_f, &exec_f, &meta, &adam);
+        let bytes = crate::savefile::save(&params_f, &exec_f, &meta);
         let _ = std::fs::write(path, &bytes);
     }
 
     let l1_now: f32 = params_f.w_out.dequant_all().iter().map(|x: &f32| x.abs()).sum::<f32>() / 1.0;
 
     let mean = (online_sum / online_n.max(1) as f64) as f32;
-    let last_window = if online_last.is_empty() {
-        mean
-    } else {
-        online_last.iter().sum::<f32>() / online_last.len() as f32
-    };
-    let _ = (l1_now, last_window, sum_h1, n_h1, ce_ema);
+    let _ = (l1_now, mean);
     let wall_secs = wall_start.elapsed().as_secs_f64();
     let tok_per_sec = if wall_secs > 0.0 { target as f64 / wall_secs } else { 0.0 };
 

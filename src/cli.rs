@@ -325,12 +325,16 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
         }
     };
     let corpus = read_flag_file("--source", &src)?;
-    let heldout_frac = match argv.value("--heldout-frac") {
+    let _heldout_frac = match argv.value("--heldout-frac") {
         Some(v) => pnum::<f64>("--heldout-frac", &v, "a float (f64)")?,
         None => 0.1,
     };
-    let cut = (((corpus.len() as f64) * (1.0 - heldout_frac)) as usize).min(corpus.len());
-    let held = &corpus[cut..];
+    let stored = meta.heldout_start.min(corpus.len());
+    if stored == corpus.len() {
+        eprintln!("eval: the stored carve (heldout_start={stored}) leaves nothing held out of {src} ({n} bytes)", n = corpus.len());
+        return Err(2);
+    }
+    let held = &corpus[stored..];
     let h1 = crate::vbytes::h1_unigram(held);
     let ticks = crate::eval::heldout_protocol(&params, held, meta.eval_shift, h1);
     for t in ticks {

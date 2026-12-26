@@ -17,11 +17,12 @@ cargo build --release   # wgpu 30 + pollster, normal dependencies, nothing featu
 | Verb | Required | Flags (default) |
 |---|---|---|
 | `train` | `--source` | `--max-tokens` (262144), `--hidden`/`-d` (512), `--slab` (64), `--eta-core` (1e-4), `--eta-out-factor` (100.0), `--heldout-frac` (0.1), `--seed` (0x5EED6), `--matter-rung R0\|R1\|R2` (R0), `--state-rung fp32\|fp16\|int8` (fp32), `--save` PATH, `--save-every` N (needs `--save`) |
-| `eval` | `--load` | `--source` (held-out stream override), `--heldout-frac` (0.1) |
+| `eval` | `--load` | `--source` (held-out stream override) |
 | `gen` | `--load` | `--prompt-b` HEX \| `--prompt-text` STR, `--len` (64), `--gen-temp` (absent = greedy), `--gen-seed` (falls back to `--seed`) |
 
 `--matter-rung R1` trains with int8 matter (R2 = ternary); the rung is chosen at construction and
 fixed. Savefiles round-trip all three matter rungs and all three state arms.
+eval walks only the held-out carve recorded in the savefile (heldout_start): the tail of the --source bytes from that offset onward.
 
 ## Exit codes
 

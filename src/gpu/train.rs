@@ -1,1 +1,1 @@
-// orphaned by teen6-min; delete this file
+// min: deleted (GPU_ONLY_PLAN §7)

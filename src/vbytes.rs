@@ -36,12 +36,3 @@ pub fn h2_bigram(data: &[u8]) -> f64 {
     h
 }
 
-pub fn periodic_fixture(len: usize, motif: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        out.extend_from_slice(motif);
-    }
-    out.truncate(len);
-    out
-}
-
