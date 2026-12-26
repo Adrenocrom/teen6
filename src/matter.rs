@@ -1,4 +1,4 @@
-use crate::u::{f16_to_f32, f32_to_f16_rtne, sr_f16_code, ChaCha8, fp8_e4m3_decode, fp8_e4m3_encode, round_ties_even};
+use crate::u::{f16_to_f32, f32_to_f16_rtne, fp8_e4m3_decode, fp8_e4m3_encode, round_ties_even};
 
 pub const VOCAB: usize = 256;
 
@@ -237,60 +237,6 @@ impl WTensor {
                         self.set_trit(r, lo + k, t);
                     }
                 }
-            }
-        }
-    }
-
-    pub fn writeback_row(&mut self, r: usize, w: &[f32], rng: &mut ChaCha8, rule: WritebackRule) -> u64 {
-        let rl = row_len(self.rung, self.cols);
-        let base = r * rl;
-        let changed_at = |old: &Vec<u8>, new: &[u8]| -> u64 {
-            let mut n = 0u64;
-            for (a, b) in old.iter().zip(new.iter()) {
-                if a != b {
-                    n += 1;
-                }
-            }
-            n
-        };
-        match self.rung {
-            Rung::R0 => {
-                let old = self.codes[base..base + rl].to_vec();
-                for j in 0..self.cols {
-                    let code = match rule {
-                        WritebackRule::SR => sr_f16_code(w[j], rng),
-                        WritebackRule::RN => f32_to_f16_rtne(w[j]),
-                    };
-                    self.set_f16(r, j, code);
-                }
-                changed_at(&old, &self.codes[base..base + rl])
-            }
-            Rung::R1 => {
-                let old = self.codes[base..base + rl].to_vec();
-                self.quantize_row(r, w);
-                if rule == WritebackRule::SR {
-                    for s in 0..self.nslab {
-                        let af = self.alpha_of(r, s);
-                        if af == 0.0 {
-                            continue;
-                        }
-                        let lo = s * self.slab;
-                        let hi = ((s + 1) * self.slab).min(self.cols);
-                        for j in lo..hi {
-                            let q = w[j] as f64 / af as f64;
-                            let nn = q.floor();
-                            let frac = ((q - nn).max(0.0).min(0.999_999_9)) as f32;
-                            let up = (rng.next_f01() < frac) as i32;
-                            self.set_i8(r, j, ((nn as i32) + up).clamp(-127, 127));
-                        }
-                    }
-                }
-                changed_at(&old, &self.codes[base..base + rl])
-            }
-            Rung::R2 => {
-                let old = self.codes[base..base + rl].to_vec();
-                self.quantize_row(r, w);
-                changed_at(&old, &self.codes[base..base + rl])
             }
         }
     }

@@ -112,11 +112,7 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             let mut cb = |i: usize, ce: f32| {
                 online_sum += ce as f64;
                 online_n += 1;
-                ce_ema = if ce_ema.is_nan() {
-                    ce
-                } else {
-                    CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce
-                };
+                ce_ema = CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce;
                 if online_last.len() == 1024 {
                     online_last.remove(0);
                 }
@@ -161,10 +157,7 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
         let _ = std::fs::write(path, &bytes);
     }
 
-    let l1_now: f32 = params_f.w_out.dequant_all().iter().map(|x: &f32| x.abs()).sum::<f32>() / 1.0;
-
     let mean = (online_sum / online_n.max(1) as f64) as f32;
-    let _ = (l1_now, mean);
     let wall_secs = wall_start.elapsed().as_secs_f64();
     let tok_per_sec = if wall_secs > 0.0 { target as f64 / wall_secs } else { 0.0 };
 

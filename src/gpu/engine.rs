@@ -712,6 +712,15 @@ impl GpuEngine {
         log
     }
 
+    pub fn read_adam(&self) -> (Vec<f32>, Vec<f32>) {
+        let m = pollster::block_on(self.gpu.read_words(&self.b_m, self.mv_words));
+        let v = pollster::block_on(self.gpu.read_words(&self.b_v, self.mv_words));
+        (
+            m.iter().map(|&w| f32::from_bits(w)).collect(),
+            v.iter().map(|&w| f32::from_bits(w)).collect(),
+        )
+    }
+
     pub async fn read_packed_words(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let codes = self.gpu.read_words(&self.b_codes, self.layout.codes_words).await;
         let alpha = self
@@ -767,12 +776,9 @@ fn rehydrate_wtensor(
 impl GpuEngine {
     pub fn sync_to_host(&mut self, adam: &mut AdamMoments) -> (Params, Exec) {
         self.sync_host_scratch();
-        if !adam.m.is_empty() && !adam.v.is_empty() {
-            let m = pollster::block_on(self.gpu.read_words(&self.b_m, self.mv_words));
-            let v = pollster::block_on(self.gpu.read_words(&self.b_v, self.mv_words));
-            adam.m = m.iter().map(|&w| f32::from_bits(w)).collect();
-            adam.v = v.iter().map(|&w| f32::from_bits(w)).collect();
-        }
+        let (m, v) = self.read_adam();
+        adam.m = m;
+        adam.v = v;
         let (codes_w, alpha_w, state_w) =
             pollster::block_on(self.read_packed_words());
         let (codes_bytes, alpha_bytes, state_bytes) = unpack_param_bytes(
