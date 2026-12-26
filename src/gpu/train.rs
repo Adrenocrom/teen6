@@ -81,6 +81,11 @@ impl GpuEngine {
         self.state = new;
         self.layout = l;
         self.state_valid = false;
+        // D-L-3 (wave L OPT-2) note: the posture change writes buffer CONTENT
+        // (above) — no buffer is re-created, so the deferred route's cached bind
+        // group stays resource-identical and CORRECT (the bind group binds the
+        // buffers, not their contents); the cache is NOT invalidated here — the
+        // identity the cache relies on is buffer identity, which this path keeps.
         if reset_ema {
             self.e_state_ema = 0.0; // the demote law (model.rs demote_state resets the EMA)
         }
@@ -569,6 +574,10 @@ fn _train_stream_gpu_dev(
         young_matter_armed_end: false,
         young_matter_units_end: 0,
         young_matter_a_young: 0,
+        // wave K (D-K-2/D-K-4): the GPU route carries NO fdinfo sampler cadence in its
+        // stream (the zero-touch law) — the route's measured peak rides the vram verb's
+        // own measured_engine_session instead (the opt-in arm); honestly None here.
+        vram_peak_delta: None,
     };
     (rep, params_f, exec_f)
 }

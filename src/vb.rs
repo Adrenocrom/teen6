@@ -929,6 +929,9 @@ pub fn train_stream_vb(
         young_matter_armed_end: false,
         young_matter_units_end: 0,
         young_matter_a_young: 0,
+        // wave K (D-K-2/D-K-4): the V-B route carries no fdinfo sampler (the zero-touch
+        // law); the vram verb's measured_engine_session is the opt-in arm — None here.
+        vram_peak_delta: None,
     };
     (rep, params, exec)
 }

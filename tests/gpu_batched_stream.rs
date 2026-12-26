@@ -129,6 +129,7 @@ fn pin_cfg(batch: usize, eval_shift: u32, max_tokens: u64) -> TrainCfg {
         freq_lr: false,
         structural_enabled: true, // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default ON)
         fixed_n_init: false,      // §6.4 P5 (wave I, D-P5-1): full-literal cfg (default OFF)
+        optin_vram_sample: false, // §6.5 (wave K, D-K-4/D-K-5): full-literal cfg (the measured session is opt-in; default OFF)
     }
 }
 

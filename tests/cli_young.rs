@@ -279,6 +279,11 @@ fn h2_young_forced_r1_run_completes_and_persists_the_armed_state() {
 #[test]
 fn h2_gen_walks_a_young_matter_state_deterministically_and_dispatches() {
     let dir = std::env::temp_dir().join("teen6_h2_young");
+    // THE SHARED-TMPDIR RACE GUARD (the calib_cli.rs make_fixture law): unlike every
+    // other site in this file, this test never calls corpus() (its savefiles are built
+    // lib-side), so a fresh /tmp would enoent the genA/genB writes — ensure the shared
+    // dir immediately before them (create_dir_all is idempotent under parallel tests).
+    std::fs::create_dir_all(&dir).expect("mkdir");
     // the armed population: unit 0 young, all rows seeded (seed_input_rows's law)
     let gen_file = |young_row0: Option<&[f32]>| -> Vec<u8> {
         let n = 8usize;

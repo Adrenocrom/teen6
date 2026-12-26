@@ -228,7 +228,8 @@ const COMMON_FLAGS: FlagTable = &[
 /// TRAIN-ONLY extras (§7 persistence row: train carries the gen-seed chain to [8]; the
 /// generation verb composes its own chain from the savefile — the D-G9 law; gates/
 /// damage/calibrate have no [8] writer, so --gen-seed stays out of their vocabularies).
-const TRAIN_EXTRA_FLAGS: FlagTable = &[("--gen-seed", FLAG_VALUE)];
+const TRAIN_EXTRA_FLAGS: FlagTable =
+    &[("--gen-seed", FLAG_VALUE), ("--vram-sample", FLAG_BARE)];
 
 fn verb_flags(verb: &str) -> Vec<(&'static str, bool)> {
     let mut flags: Vec<(&'static str, bool)> = match verb {
@@ -250,8 +251,9 @@ fn verb_flags(verb: &str) -> Vec<(&'static str, bool)> {
             ("--heldout-frac", FLAG_VALUE),
             ("--eval-every", FLAG_VALUE),
         ],
-        // vram: cmd_vram reads --hidden/--slab ONLY.
-        "vram" => vec![("--hidden", FLAG_VALUE), ("--slab", FLAG_VALUE)],
+        // vram: cmd_vram reads --hidden/--slab ONLY (plus the wave-K opt-in
+        // --vram-sample, D-K-5: known, FLAG_BARE, default-invisible).
+        "vram" => vec![("--hidden", FLAG_VALUE), ("--slab", FLAG_VALUE), ("--vram-sample", FLAG_BARE)],
         "damage" => vec![("--source", FLAG_VALUE)],
         // p5-compare (wave I, D-P5-2): the research harness's OWN small flag set (the
         // COMMON cluster is deliberately NOT part of it — D-P5-3 refuses the
@@ -295,6 +297,10 @@ fn verb_flags(verb: &str) -> Vec<(&'static str, bool)> {
     }
     if verb == "gates" {
         flags.push(("--gate", FLAG_VALUE));
+        // wave K (D-K-5): the gates verb's opt-in measured-VRAM flag (the same knob
+        // family the train/vram verbs carry; default-invisible, the (iii) arm stays
+        // None without it).
+        flags.push(("--vram-sample", FLAG_BARE));
     }
     if verb == "calibrate" {
         flags.push(("--calibrate-source", FLAG_VALUE));
@@ -1260,6 +1266,16 @@ fn cmd_train(argv: &Argv) -> i32 {
     let (corr, held) = corpus.split_at(cut);
     let mut c2 = cfg.clone();
     c2.max_tokens = argv.value("--max-tokens").and_then(|v| v.parse().ok()).unwrap_or(c2.max_tokens);
+    // ---- wave K (D-K-4): the train route's opt-in measured-VRAM session. The flag
+    // --vram-sample (or the TEEN6_VRAM_SAMPLE=1 env) arms the driver's out-of-band
+    // fdinfo sampler at the registered D-K-4 cadence (the loop's own tick boundaries);
+    // the DEFAULT (flag-less) path carries optin_vram_sample = false and is
+    // byte-identical to the pre-wave-K driver (D-K-5; the STEP-0 latch proves it).
+    if argv.present("--vram-sample")
+        || matches!(std::env::var(crate::vram_probe::ENV_VRAM_SAMPLE).ok().as_deref(), Some("1"))
+    {
+        c2.optin_vram_sample = true;
+    }
     // §4.4 CLI knob (BLK-9): --state-rung auto|fp32|fp16|int8 (default auto; logged override)
     if let Some(v) = argv.value("--state-rung") {
         match v.as_str() {
@@ -1444,6 +1460,11 @@ fn cmd_train(argv: &Argv) -> i32 {
         );
     }
     println!("VRAM computed (config #1 table, nh={} slab={}): {} B", c2.nh, c2.slab, rep.vram_computed);
+    // ---- wave K (D-K-2/D-K-4): the measured delta-peak row — PRINTED ONLY on an
+    // opt-in run (the flag/env knob); the default report is byte-identical (D-K-5).
+    if let Some(peak) = rep.vram_peak_delta {
+        println!("{}", crate::vram_probe::measured_row(peak, rep.vram_computed));
+    }
     if let Some(p) = argv.value("--save") {
         // §A.2 config-echo law (wave D, D-D6): a run that CONSUMED the calibrated θ
         // (--struct-theta reproduce mode / the §A.1 echo-priority path) persists the
@@ -1728,13 +1749,35 @@ fn cmd_gates(argv: &Argv) -> i32 {
                 .find(|(n, _)| n == "wall-time/byte")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| "unavailable (no wall seam on this route)".to_string());
+            // (iii): the wave-K opt-in measurement (D-K-2): when the verb was
+            // invoked with --vram-sample (or the TEEN6_VRAM_SAMPLE=1 env), the
+            // run MEASURED the delta peak via the out-of-band fdinfo session and
+            // passes Some(peak) — the (iii) row consumes a real measurement with
+            // a measured band verdict; the DEFAULT (flag-less/knob-absent) stays
+            // None — the honest NOT-DECIDABLE arm (D-G2f), byte-identical (D-K-5).
+            let opt_in_vram_gates = argv.present("--vram-sample")
+                || matches!(
+                    std::env::var(crate::vram_probe::ENV_VRAM_SAMPLE).ok().as_deref(),
+                    Some("1")
+                );
+            let vram_measured_p3: Option<u64> = if opt_in_vram_gates {
+                crate::vram_probe::measured_engine_session_flag(cfg.nh, cfg.slab, true).0
+            } else {
+                None // (iii): no measured peak on this harness — the honest arm (D-G2f)
+            };
             let row = crate::gates::p3_backbone(
                 rep.escaped_sustained,
-                None, // (iii): no measured peak on this harness — the honest arm (D-G2f)
+                vram_measured_p3,
                 data.computed_vram,
                 true,
                 &wall_report,
             );
+            // D-K-2's disclosure: when the measurement exists, print the additive
+            // measured row too (the same row the vram verb prints) — the verdict
+            // is the gate row's own numbers, never a duplication of a computed row.
+            if let Some(peak) = vram_measured_p3 {
+                println!("{}", crate::vram_probe::measured_row(peak, data.computed_vram));
+            }
             println!("P3: {} | {}", if row.pass { "PASS" } else { "FAIL" }, row.detail);
             // publish the computed VRAM row + band explicitly (§6.4 (iii) "VRAM tables
             // published"): the cost block's VRAM row (computed + band + the honest
@@ -2099,6 +2142,12 @@ fn cmd_p5_compare(argv: &Argv) -> i32 {
 }
 
 fn cmd_vram(argv: &Argv) -> i32 {
+    // ---- wave K (D-K-5): the DEFAULT path is byte-identical to the pre-wave-K
+    // verb (the D-G2e cost block); the measured session exists ONLY behind the
+    // opt-in flag + the env knob (either is sufficient; the flag is the CLI form,
+    // the knob the test-facing form — both documented in BUILD_NOTES §wave-K).
+    let opt_in = argv.present("--vram-sample")
+        || matches!(std::env::var(crate::vram_probe::ENV_VRAM_SAMPLE).ok().as_deref(), Some("1"));
     let nh = argv.value("--hidden").and_then(|v| v.parse().ok()).unwrap_or(NH_DEFAULT);
     let slab = argv.value("--slab").and_then(|v| v.parse().ok()).unwrap_or(SLAB_DEFAULT);
     println!("params = {}", crate::model::param_count(nh));
@@ -2112,6 +2161,21 @@ fn cmd_vram(argv: &Argv) -> i32 {
     let (rows, _data) = crate::cost::cost_rows(nh, crate::matter::Rung::R0, slab, WEVAL_DEFAULT_SHIFT, None);
     for (name, value) in rows {
         println!("cost {name}: {value}");
+    }
+    // ---- wave K (D-K-2/D-K-4): the MEASURED session (opt-in only; the default
+    // path above is untouched and byte-identical — D-K-5). The brief's additive
+    // line format, exactly; the honest-unavailable line replaces it when the
+    // host/run produced no measurement (D-K-1: never a fake pass).
+    if opt_in {
+        let computed = crate::model::vram_table_bytes(nh, slab, crate::matter::Rung::R0, WEVAL_DEFAULT_SHIFT, false);
+        let (peak, reason) = crate::vram_probe::measured_engine_session_flag(nh, slab, true);
+        match peak {
+            Some(p) => println!("{}", crate::vram_probe::measured_row(p, computed)),
+            None => {
+                let why = reason.unwrap_or_else(|| "the measured session produced no reading (D-K-1)".to_string());
+                println!("vram measured peak delta = UNAVAILABLE ({why})");
+            }
+        }
     }
     0
 }

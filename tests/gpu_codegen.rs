@@ -1125,3 +1125,66 @@ fn gt6_softcap_jacobian_spots() {
     assert_eq!(jac_sat, 0.0, "saturation: jac at the cap = 1 - (C/C)^2 = 0");
 }
 
+// ---------------------------------------------------------------------------
+// D-L-2 (wave L OPT-1): the dispatch-record table's WGSL-TEXT LOCKSTEP pin —
+// always-on (adapterless: a pure text law). For every pinned ENTRY_POINTS name,
+// the host-side `shaders::workgroup_x_of(name)` (the record's workgroup class,
+// resolved at EnginePipelinesDyn construction) must EQUAL the @workgroup_size x
+// declared in engine.wgsl's OWN text for that entry fn. A new entry added to
+// ENTRY_POINTS without its dims in workgroup_x_of (or a moved @workgroup_size
+// in the WGSL) fails HERE — the silent divisor drift the pre-wave-L per-call
+// `wg` argument could mask is now loud.
+// ---------------------------------------------------------------------------
+#[test]
+fn dl2_dispatch_records_lockstep_with_wgsl_workgroup_sizes() {
+    // parse every "@compute\n@workgroup_size(N)\nfn <name>(" triple out of the
+    // engine.wgsl TEXT (the module's own source, include_str!-embedded).
+    let src = teen6::gpu::shaders::ENGINE_WGSL;
+    let mut wgsl_dims: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut rest = src;
+    while let Some(at) = rest.find("@workgroup_size(") {
+        let after = &rest[at + "@workgroup_size(".len()..];
+        let close = after.find(')').expect("workgroup_size close paren");
+        let head: String = after[..close]
+            .split(',')
+            .next()
+            .unwrap_or("0")
+            .trim()
+            .chars()
+            .collect();
+        let dim: u32 = head.parse().expect("workgroup_size first component u32");
+        // the fn name follows: "fn <name>(" after the size annotation
+        let fn_at = after[close..].find("fn ").expect("fn after workgroup_size");
+        let name_start = &after[close + fn_at + 3..];
+        let name_end = name_start.find('(').expect("fn name close");
+        let name: String = name_start[..name_end].chars().collect();
+        wgsl_dims.insert(leak_tmp(&name), dim);
+        rest = &after[close + fn_at..];
+    }
+    // (a) every pinned entry carries a workgroup_size in the WGSL text.
+    for name in teen6::gpu::EnginePipelines::ENTRY_POINTS {
+        let got = wgsl_dims
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| panic!("D-L-2: entry {name} has NO @workgroup_size in engine.wgsl text"));
+        // (b) the host record's class equals the WGSL's own dims.
+        assert_eq!(
+            teen6::gpu::shaders::workgroup_x_of(name),
+            got,
+            "D-L-2: {name}'s dispatch-record class vs the WGSL @workgroup_size diverged (the divisor law)"
+        );
+    }
+    // (c) the record table covers exactly the pinned 40 (the same count the WGSL
+    //     entry fns carry — the additive G13 kernels INCLUDED).
+    assert_eq!(
+        wgsl_dims.len(),
+        40,
+        "D-L-2: engine.wgsl's @compute entry count must stay the pinned 40 (the ENTRY_POINTS pairing)"
+    );
+}
+
+/// tiny leak helper for the parse (the pin's static keys; process-local).
+fn leak_tmp(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+

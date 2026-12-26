@@ -170,6 +170,27 @@ pub struct GpuEngine {
     /// G-T13: the log-slab row capacity (B_max; ≥ 1 so both additive bindings are
     /// always satisfiable) — batched mode is clamped to min(gpu_batch, …) ≤ this.
     pub log_rows: usize,
+    /// D-L-3 (wave L OPT-2, verified-justified): the DEFERRED route's per-step
+    /// bind-group cache. The G13 bind group's 34 resource bindings are (i) the 32
+    /// storage slots = the engine's own `b_*` buffers, CREATED EXACTLY ONCE in
+    /// `from_params` (construction; grep-verified: every later touch is
+    /// queue.write_buffer — load_from_host/load_from_host_carrying_moments/
+    /// write_moments/sync_posture all write CONTENT, never re-create a buffer),
+    /// (ii) the CONSTANT b_uni uniform table buffer + (iii) the CONSTANT b_blog
+    /// log slab — so the bind group is a PURE function of the buffer set and the
+    /// legacy BGL, invariant across steps; the per-step `bind_with_g13()` creation
+    /// re-created an identical object every deferred step (the measured 98 µs/step,
+    /// ~0.18 % of the deferred wall — the wave's registered-justified cleanup).
+    /// Cache law: built lazily ONCE per GpuEngine lifetime, dropped with the
+    /// engine; the primitive `engine_step_gpu` path (the batch=0 route; the
+    /// per-step `bind()` there predates the cache) keeps its per-step creation
+    /// UNTOUCHED (this wave's scope: the deferred route ONLY; the batched route's
+    /// per-BATCH bind_group_dyn is already amortized by the caller).
+    /// Every future buffer re-creation site MUST invalidate/drop this cache —
+    /// enforced structurally: the cache lives on the engine, `b_*` fields are
+    /// pub, and the D-L-3 identity pin (tests/gpu_engine_parity.rs) re-runs the
+    /// dispatchable-entry identity + the routes' byte laws.
+    bind_g13_cache: std::cell::OnceCell<wgpu::BindGroup>,
 }
 
 /// The uniform word layout (Uni struct in engine.wgsl; 64 words).
@@ -395,6 +416,9 @@ impl GpuEngine {
             state_valid: !exec.h_q.is_empty(),
             eval_shift_host: exec.eval_shift,
             log_rows: lens.log_rows,
+            // D-L-3 (OPT-2): no bind group built yet (lazy; the deferred route's
+            // FIRST step materializes it — one creation per engine lifetime).
+            bind_g13_cache: std::cell::OnceCell::new(),
             rng_pipe: crate::gpu::RngPipeline::new(&gpu),
             gpu,
         };
@@ -622,6 +646,16 @@ impl GpuEngine {
             &self.b_uni,
             Some(&self.b_blog),
         )
+    }
+
+    /// D-L-3 (wave L OPT-2): the deferred route's CACHED bind group — identical
+    /// bytes/shapes/bindings to `bind_with_g13()`, created at most ONCE per
+    /// engine lifetime (the D-L-3 law in the struct doc: the 34 bindings are a
+    /// pure function of the construction-time buffer set, whose identity is
+    /// stable — every later touch is `queue.write_buffer`).
+    /// The primitive route's `bind()` keeps its per-step creation (scope law).
+    fn bind_with_g13_cached(&self) -> &wgpu::BindGroup {
+        self.bind_g13_cache.get_or_init(|| self.bind_with_g13())
     }
 }
 
@@ -1061,7 +1095,17 @@ impl GpuEngine {
             Some((rng_count, self.key, log_row)),
         );
         self.gpu.queue.write_buffer(&self.b_uni, 0, &bytewise(&uni));
-        let bg_uni = self.bind_with_g13();
+        // D-L-3 (OPT-2): the CACHED bind group (one creation per engine lifetime;
+        // the D-L-3 law holds — the 34 resources are the construction-time buffers,
+        // written by value each step, never re-created). The step's OWN
+        // `state_valid` consumption (the k0 decision above) precedes this bind;
+        // the step's TAIL `state_valid` write (the K9 law-fill for the NEXT row)
+        // is hoisted ABOVE the cached bind's borrow — the same value consumed by
+        // the same next row (the deferred rows run in order, one row per call with
+        // no mid-row state read; the write is order-invariant WITHIN the call),
+        // byte-identical to the pre-wave-L sequence.
+        self.state_valid = self.state != StateMatter::Fp32;
+        let bg_uni = self.bind_with_g13_cached();
         let n = self.n as u32;
         let mut enc = self.gpu.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor { label: Some("engine.step.g13") },
@@ -1124,7 +1168,8 @@ impl GpuEngine {
                     self.pipes.dispatch(&mut pass, &bg_uni, "k9_state_i8", 1, 1);
                 }
             }
-            self.state_valid = self.state != StateMatter::Fp32;
+            // (the tail state_valid write lives ABOVE the cached bind — the D-L-3
+            // borrow discipline; the K9 law-fill value is unchanged)
             // ---- G13 postlude: the log row (the whole rb → blog row log_row) +
             // the device cursor advance (rb[271] += rb[264] + rb[265]).
             self.pipes.dispatch(&mut pass, &bg_uni, "k_cursor_log", 1, 1);

@@ -1116,6 +1116,121 @@ D-J-3-A..E classes). GPU_PORT_CONTRACT.md gains §10 (the test-law rows: the
 calibration-probe row, the dynamic-offset law, the FMA rule, the CE
 conditionality, the R1 residual row).
 
+## 10. Wave K — the measured-VRAM-peak instrument (spec v6.0, 2026-12-23)
+
+Wave K (a `p5-compare`-style, flag-gated, EPHEMERAL §0 instrument; GPU_PORT_CONTRACT
+UNTOUCHED — no bit-stream/dispatch/quantization code was read or modified) lands the
+measured-VRAM-peak measurement the §6.4-P3 (iii) arm could only disclose as unavailable
+before, via an OUT-OF-BAND passive sampler. Its home registry is `src/vram_probe.rs`
+(D-K-1..5; the anti-drift rule: the ids below are the §6 index, src/vram_probe.rs is the
+authoritative full-length text):
+
+| id | one-line law |
+|---|---|
+| D-K-1 | host-capability probe + fallback ladder (MEASURED): amdgpu drm-fdinfo per-fd VRAM accounting is live on this host (kernel 7.3.9-arch1-1) WITHOUT any module param; the debugfs `amdgpu_vram_client` fallback is root-only and `sudo -n` is unavailable (both measured, `target/wavek_k1_k3_probe.txt` + `target/wavek_gpu_fdinfo_probe.txt`); `drm-active-vram`/`drm-pending-vram` DO NOT exist on this KMD (the measured line set is total/shared/resident/purgeable × memory kinds + amd-* rows); units are KiB strings; the dedupe law = max per `drm-client-id`, sum across clients; the fd filter = readlink startswith /dev/dri/renderD AND drm-driver: amdgpu; a read failure degrades the probe loudly-to-honestly, NEVER a fake pass |
+| D-K-2 | the delta-sampling law: fdinfo = process-resident VRAM (engine buffers + driver overhead — measured: a fresh idle RADV client holds 4116 KiB, the n=16 engine session grew the fd's client by ~16 MiB on top of a ~198 MiB residency), so the P3 ±2 % band (computed-table 9,286,676 B; band 9,100,942 … 9,472,410) is compared against the measured DELTA PEAK vs the t₀ baseline taken BEFORE the engine process's first GPU device request; the overhead components are named in the residual, never mixed into the comparison |
+| D-K-3 | the wgpu-30 non-exposure claim MEASURED (the D-G2f reason upgrade): the public `wgpu::Device` of wgpu 30.0.2 (…/wgpu-30.0.2/src/api/device.rs, 37,890 B measured) exposes NO memory/budget/vram/heap query (measured pub-fn list incl. get_internal_counters + generate_allocator_report); `generate_allocator_report` measured on the live RADV device = the allocator's bookkeeping (allocations=4 blocks=2 total_allocated_bytes=524,736 total_reserved_bytes=201,326,592), not a live VRAM read; memory_budget/VK_EXT_memory_budget appear ONLY inside wgpu-hal-30.0.2 (vulkan/{adapter,device,instance,mod}.rs and dx12/*; the wgpu-30 facade tree carries ZERO hits) — HAL-internal, not on the public device object |
+| D-K-4 | the sampling cadence + the zero-touch law: samples ONLY at registered points (baseline before the device request, after it, after the engine buffer construction, after one engine step, end — via `measured_engine_session`), main-thread file IO only, no new GPU sync, no dispatch reordering, no interior-loop sampling (the syscall-storm gotcha); pinned by the full-suite bit-identity + the STEP-0 pair |
+| D-K-5 | the default-path byte-identity law: the DEFAULT path (TEEN6_VRAM_SAMPLE unset) is byte-identical to the pre-wave-K binary (the tests/zz_wavek_step0_probe.rs latch pair — the vram cost block + the deterministic train transcript, captured from the PRE-wave-K binary into target/step0_k_before.txt and never rewritten; byte-equality assert; the brief's literal `vram --config first` / `vram --gen-seed 5 --n-tokens 256` shapes are additionally recorded AND audited out of the wave-E vram/flag vocabulary — the audit trail + the corrected default-path equivalents live in the probe's header) |
+
+**Wave-K CLI/verb surface (additive, env-gated):** `vram --vram-sample` (known flag;
+when passed) + the env knob `TEEN6_VRAM_SAMPLE=1` run `measured_engine_session` and print
+ONE additive line `vram measured peak delta = <n> B …` (or the honest-unavailable line
+naming the measured reason); the DEFAULT (flag-less) `vram` run is byte-identical
+(D-K-5). The §6.5 honest-unavailability sentence stays (D-G2g precedent): on the
+CPU-only default path the measured peak row keeps its UNAVAILABLE wording — the
+instrument is an OPT-IN arm, never a default-path substitution of the published
+computed table.
+
+**D-G2f supercedence decision (the §11 supercedence law):** the scope of D-G2f ("the
+measured-VRAM-peak is UNAVAILABLE on this harness; absent ⇒ (iii) NOT-DECIDABLE") is
+NOT superseded — the honest (iii) shape stands for every run that did not opt in
+(default, CPU-only, adapterless); wave K adds the capability-conditional measurement
+(D-K-1). D-G2f therefore KEEPS its name and its full-text entry UNCHANGED in the
+registry (no @-suffix is lawful here; its doc-comment gains one wave-K pointer line),
+while D-K-3 records the measured upgrade of its REASON ("not exposed" is now a
+measured fact, not an assumed one).
+
+The measured facts quoted above live in ./target/wavek_k1_k3_probe.txt and
+./target/wavek_gpu_fdinfo_probe.txt (the gpu_dj5_isolation.txt pattern); the
+[wave-K addendum: complete; the (iii) predicate upgrade rides the gates CLI's
+P3 arm via the vram --vram-sample / TEEN6_VRAM_SAMPLE=1 opt-in — see the phase-2
+block below once landed.]
+
+[todo-phase2: the gates --gate p3 (iii) arm's Option-threading + the train-route
+tick-boundary cadence (D-K-4) + the tests/vram_probe.rs two-arm pin (phase-3).
+This block is superseded by the phase-2/3 completion notes; kept as the stub
+audit trail per the [temp]-marker pattern.]
+
+**Wave-K phase-2/3 COMPLETION (supersedes the [todo-phase2] stub above):**
+
+- **CLI (src/cli.rs):** the known flag `--vram-sample` added to the vram and gates
+  verb vocabularies + the train-only extras (FLAG_BARE; the unknown-flag audit
+  consumes it); `cmd_vram` composes the opt-in (flag ∨ TEEN6_VRAM_SAMPLE=1) and, ONLY
+  when opted in, prints the one additive line via
+  `crate::vram_probe::measured_engine_session_flag(nh, slab, true)` — measured peak ⇒
+  `vram measured peak delta = <n> B (amdgpu drm-fdinfo, delta-vs-baseline sample,
+  D-K-2), computed = 9286676 B, band = 9100942...9472410 B, verdict = <…>`; no
+  measurement ⇒ `vram measured peak delta = UNAVAILABLE (<the D-K-1 measured
+  reason>)` (never a fake pass). The DEFAULT (flag-less, knob-absent) verb bytes are
+  UNCHANGED (D-K-5; the STEP-0 latch + the cli_exit/behavior vram pins prove it).
+- **gates --gate p3 (the (iii) thread):** the arm's `vram_measured` input is
+  Some(peak) ONLY behind the same opt-in (the additive measured row prints with the
+  gate row); without it the pre-wave `None` (D-G2f NOT-DECIDABLE) rides byte-identical
+  (the behavior_programs P3 pin green UNMODIFIED).
+- **train route (src/train.rs + src/cli.rs cmd_train):** `TrainCfg.optin_vram_sample`
+  (defaulted false, the wave-I full-literal-cfg precedent — the TWO gpu test cfgs
+  gained the field), the driver's D-K-4 cadence (baseline BEFORE token 0; one sample
+  after every already-crossing scheduled-eval-tick block; one END sample after the
+  loop — the fdinfo reads are main-thread file IO ONLY at those points, no interior
+  sampling, no new sync); the report field `TrainReport.vram_peak_delta` (None on the
+  default path; gpu/vb route ctors carry the honest None); the CLI's train additive
+  row prints ONLY when Some (after the VRAM computed line); **bit-stream-neutrality
+  proven bitwise** (tests/vram_probe.rs: paired opt-in/flag-off runs' CE series equal
+  in every f32 bit). NOTE: on the CPU route the probe is the honest-zero case (no GPU
+  device touched) — the measured DELTA on the CPU route is 0/None-per-host, the
+  meaningful measurement is the vram/gates verb's GPU session (the engine-side
+  session `measured_engine_session`, which is where the 223,715,328 B measured delta
+  peak landed).
+- **tests/vram_probe.rs (4 pins):** the available-arm hardware-executed row-format +
+  band-verdict + plausibility pin; the default-path no-row pin (D-K-5); the
+  band-edge mapping lib twin; the train-route cadence + bit-neutrality pin.
+- **Registry:** tests/docs_consistency.rs 114 ids (D-K-1..D-K-5 appended in the
+  established per-wave list format). README §9 (the vram_probe.rs row) + §11 items
+  15/16. GPU_PORT_CONTRACT: UNTOUCHED (stated here per the wave law — no bit-stream/
+  dispatch/quantization surface was read or modified by wave K's code).
+
+[The stub's [temp]-marker duty is discharged: the pinned surfaces are named above;
+the transcripts remain at ./target/wavek_k1_k3_probe.txt and
+./target/wavek_gpu_fdinfo_probe.txt.]
+
+## 10b. Wave L — the measured dispatch decomposition + the two micro-opts (2026-12-26)
+
+Wave L is a MEASUREMENT round with two measured-justified micro-opts; the registry
+home is `src/gpu/mod.rs` (the D-L-1..5 block, the established per-wave format) and
+the artifacts are `target/waveL_step0_before.txt` (the PRE-edit latch, D-L-1),
+`target/waveL_step0_now.txt` (the post-edit capture, byte-EQUAL — the probe run
+green post-edit) and `target/waveL_dispatch_probe.txt` (the [temp]-instrumented
+decomposition, D-L-4). GPU_PORT_CONTRACT.md UNTOUCHED (grep-verified at close; the
+D-L-5 fusion plan is REGISTERED, not applied — it needs a contract amendment first).
+
+| id | one-line law |
+|---|---|
+| D-L-1 | the wave-L STEP-0 latch (tests/zz_wavel_step0_probe.rs, ONE test; the wave-K D-K-5 pattern): the PRE-edit binary parks `target/waveL_step0_before.txt` (NEVER rewritten) with THREE deterministic lanes — (A) the flagless default-path CPU train transcript (the wave-K cmd-B shape: the SplitMix64(0xF00D) cycle32 fixture, `--hidden 32 --slab 8 --max-tokens 12288 --seed 42`, stdout+stderr + savefile bytes), (B) the §6.4-P5 two-arm `p5-compare --tokens 512 --seed 42` digest (the ONE machine-dependent `measured wall:` row EXCLUDED per D-P5-2), (C) the deterministic GPU two-route digest through the REAL driver (`train_stream_gpu_on` at gpu_batch 1 DEFERRED + 16 BATCHED, n=32/slab=8, 2048 tokens, seed 0x1DEA600D — fnv1a32 of CE bits / packed codes / alphas / savefile both routes; the deferred≡batched bit law asserted in-process). Post-edit byte-identity: GREEN (the OPT caches are byte-invisible). Adapterless hosts skip lane C graceful (the contract skip law). |
+| D-L-2 | OPT-1, the dispatch-record table (src/gpu/mod.rs EnginePipelinesDyn): the per-entry `(pipeline handle, workgroup_x)` records resolved at CONSTRUCTION into a fixed 40-slot array keyed by the pinned ENTRY_POINTS slots (lookup_slot = match-based O(1); NO modules.get HashMap on the known-entry path); an UNKNOWN name falls through to the existing map path with the same panic — the per-entry compile pin stays intact; ZERO change to dispatch order, WGSL, bindings or lane counts. Pins: `dl2_dyn_dispatch_record_slot_pairing_and_dims_domain` (lib, bijectivity + the {1,16,64} dims domain + the unknown-name class) and `dl2_dispatch_records_lockstep_with_wgsl_workgroup_sizes` (tests/gpu_codegen.rs, adapterless: the host records == the engine.wgsl text's own @workgroup_size per entry). |
+| D-L-3 | OPT-2, the deferred route's bind-group cache (src/gpu/engine.rs `bind_g13_cache: OnceCell<wgpu::BindGroup>` + `bind_with_g13_cached()`): the G13 bind group's 34 resources are the engine's construction-time buffers (created EXACTLY ONCE in from_params — VERIFIED by the grep sweep BEFORE implementation: every later touch of b_* is `queue.write_buffer` CONTENT — load_from_host/_carrying_moments, write_moments, sync_posture — never a re-creation; had any re-creation path existed, OPT-2 was SKIPPED by the plan) + the constant b_uni/b_blog; the DEFERRED route (gpu_batch == 1) now consumes the cached bind (one creation per engine lifetime; the measured 98 µs/step re-creation gone), the PRIMITIVE engine_step_gpu keeps its per-step `bind()` UNTOUCHED (scope law), the batched per-BATCH bind_group_dyn stays caller-amortized. The ONE borrow-driven reorder is disclosed: the step-tail `state_valid` write hoisted above the cached bind's borrow — the value consumed by the NEXT row is identical (the current row's k0 decision precedes the bind; no kernel reads the field; order-invariant within the call). Pin: `dl3_deferred_bind_cache_identity_source_law` (lib: the 34-entry shape + the get_or_init one-construction law + the compile-surface field). |
+| D-L-4 | the MEASURED decomposition ([temp] instrument, FULLY REVERTED before delivery; `tests/zz_wavel_dispatch_probe.rs` retired to its comment stub per the g1_baseline_capture precedent): n=512/slab=64, R0 matter, fp32 state, 200 steps, dev profile (candidly labeled; the Instant reads add ns-scale per-call overhead — the honest caveat), gpu_batch 16 (batched) and 1 (deferred): (i) dispatch encoding ≈ 496 ns/call × 33 calls/row ≈ 3.3 ms of the 12.3 s batched wall ≈ **0.03 %** (the `modules.get` slice ≈ 207 ns/call ≈ 0.01 %); (ii) **THE WALL = the boundary readback's poll-drain (read_staging_words' blocking poll(Wait)) ≈ 917 ms/call × 13 calls ≈ 11.9 s ≈ 97 % of the batched wall — the DEVICE-SIDE execution time of the batch's 16-row × 33-kernel serial chains, drained at the boundary**, mirrored on the deferred route (≈ 1.53 s/call × 7 flush-readbacks ≈ 10.7 s); (iii) host replay ≈ 0.2 ms (negligible); (iv) batched host prep ≈ 4.7 ms/batch of which the bind-group creation ≈ 197 µs; (iv-2) the deferred per-step `bind_with_g13` ≈ 98 µs/step ≈ 19.6 ms ≈ 0.18 % of the deferred wall. CONSEQUENCES: the wave-K-era "the per-token HOST dispatch loop is the wall" reading (README §6 / contract §9 / this file's G-T13 note) is CORRECTED — submit-boundary folding was already exhausted and the host-side per-dispatch work is noise; the wall is the per-row KERNEL SERIAL CHAIN behind the blocking boundary drain ⇒ the real lever is the registered fusion plan (D-L-5). THE STATIC COUNT: the instrument counted EXACTLY 33.00 dispatch encodings per row at (R0, fp32) — the standing "43 dispatches" cite (README/contract/task audit) is the MIXED-RUNG head count whose own enumeration counts 33 at fp32 (the k9 slot skipped; the 7 non-decode R0-set arm = 7); the instrument, not the narrative, is the artifact. |
+| D-L-5 | the REGISTERED wave-L2 plan (NOT applied; zero WGSL bytes touched this wave): kernel-graph fusion of ADJACENT engine.wgsl entries with IDENTICAL math order — a merged kernel replays each constituent's arithmetic per lane in the exact same order, so the G-T13 byte law is preservable IN PRINCIPLE — targeting the serial per-row chain D-L-4 measured as the wall (the k1 decode row + the per-row K2/K4 legs are the candidate class; the boundary readback amortization is NOT the lever — the drain time is the device work itself). PRECONDITION recorded: a GPU_PORT_CONTRACT §11 amendment ("kernel-graph fusion") is required FIRST — the contract's own §9 wording ("kernel-graph fusion OUTSIDE this contract's additive-only scope") stands until the host amends it. The §A.3 value-parity carve-out sentence carried verbatim for the plan's budget rows: "Where an activation feeds only a *value-parity* path (relaxed 2e-3), the calibration carve-out applies instead" (spec_v_6_0.md §A.3) — a fused kernel inherits each constituent path's own class (bit-pinned paths stay bit-pinned, value-parity paths stay ≤ 2e-3). |
+
+**Wave-L registry:** tests/docs_consistency.rs 114 → **119** ids (D-L-1..5 appended in
+the established per-wave list format). Pin delta: +3 (lib mod.rs 2: the D-L-2 pairing
++ dims-domain pin, the D-L-3 cache-source pin; gpu_codegen.rs 1: the D-L-2 WGSL-text
+lockstep pin) + the wave-L step0 probe (1 test, the latch/identity pair — README §9
+count refreshed). The temp dispatch-probe target is retired to its 0-test comment stub
+(the disclosed-placeholder class, README §9 row kept). Suite count: 300 → **304**
+pending the supervisor's full run (the targeted filters all green this session; the
+per-test lines are in the wave-L task.md ledger).
+
 ## 11. File tree notes (the contract's "documented in BUILD_NOTES file tree")
 
 The two Phase-B1 probe-stub targets (`tests/a_probe_scratch.rs`,
@@ -1151,8 +1266,10 @@ a pinned artifact, not prose:
    D-A1..D-A16, the damage D-C1..C10, the calibration D-D1..D-D11, the
    parser-honesty D-E2, the wave-G1 §7-knob D-G1..D-G11, the wave-G2 §6.5-cost
    D-G2a..D-G2g, the wave-H1 §4.7-ladder D-VH-1..D-VH-14, the wave-H2
-   §5.4-young-matter D-VY-1..D-VY-13, and the wave-I P5-harness D-P5-1..D-P5-3
-   — 99 ids). The in-code registry
+   §5.4-young-matter D-VY-1..D-VY-13, the wave-I P5-harness D-P5-1..D-P5-3
+   — 99 ids), the wave-J GPU-Annex D-J-1..D-J-5 (+ the D-J-3-A..E classes —
+   109 ids after wave J) and the wave-K measured-VRAM instrument D-K-1..D-K-5
+   (114 ids after wave K). The in-code registry
    is authoritative; this index is the
    map. A new registry id added in code MUST land in this file — the pin fails
    the suite otherwise.
