@@ -47,9 +47,31 @@ The **law itself is kept** — it is not on the deletion list:
   dequantize, writes still SR-quantize.
 - also dropped: state-side quantization (min stores h in fp32) and the V-B fast-weight f16 posture
   (`vb.rs` deleted wholesale).
-- future re-enable (out of scope): the R1/R2 GPU writeback kernels (`k8_wb_*_r1r2`) exist but were
-  never CLI-reachable on gpu; re-enabling = port the α-recompute into the deferred dispatch + CLI arm
-  — keep `matter.rs`'s int8/TWN `quantize_row` paths by **skipping stage 4** to make that easier.
+- deeper rungs (verified from source 2026-12-26): the deferred route is **already rung-generic end
+  to end** — reads: `dequant_one` dispatches per block kind via `fam_rung(fi)` → `uni.rung`
+  (engine.wgsl:258); writeback: `match self.rung` already arms `k8_wb_{hv,ina,hh,hha}_r1r2` for
+  R1/R2 in the deferred pass (engine.rs:934–956); state: `--state-rung int8` already drives
+  `k9_state_i8` + `k0_h_load_int8` on gpu; pack/savefile: TEENV600 round-trips R1/R2 and int8-state
+  (pinned unit tests in pack.rs). The earlier "port the α-recompute" note was stale — k7c/k8 already
+  recompute slab alphas fresh per writeback (spec §4.3 R1 law). The only blockers are CLI policy
+  (`--force-rung` refused on gpu, cli.rs:1225) and GPU_PORT_CONTRACT §5 ("matter fixed at
+  construction rung") — a 2-line relaxation each. Feasibility details → §1.2.
+
+## 1.2 Option B — "rungs-kept" variant (if deeper rungs are wanted)
+
+| Scope kept | Extra LOC vs min | What it takes |
+|---|---|---|
+| R1 int8 / R2 TWN / R3-state as **fixed start choice** | ≈ +800 (total 6.5–8k) | skip stage 4 entirely; skip the stage-3 matter.rs/state_matter.rs trims; savefile accepts R1/R2 + int8-state payloads (VB01 still refused exit 3); one CLI flag `--matter-rung R0\|R1\|R2` as *construction* rung (it just feeds `Params::new(..., cfg.rung, …)`, gpu/train.rs:148); `--state-rung fp32\|fp16\|int8` stays, fixed. Zero new kernel/pack code; §7 rm of `r_gate.rs` moves to optional. |
+| Mid-run rung transitions (ladder/r-gate promotion) | ≈ +400–1,200 more | keep `ladder.rs` core (`promote_weights`, gate arms) + `auto` state rung (r_gate.rs, +150). **Not recommended** — pure transition machinery, the surface the min cut exists to remove. |
+| Adam m/v int8 ("R3 full") | +300–500 **new** law | exists in no spec and no kernel (spec §2.1: moments "fp32, never quantized, never persisted"). Inventing math — **rejected**. |
+
+Verification (no suite; extends §6): one 2048-token train at `--matter-rung R1` and one at `R2`,
+each run twice → byte-identical savefiles, CE finite/descending; `eval`/`gen` on those savefiles.
+This re-covers what the deleted `gpu_rung_parity` test covered, per rung.
+
+Risk note: R1/R2 GPU in-train writeback was never CLI-exercised, only test-pinned. With the suite
+gone, the per-rung smokes above are the only net — but the kernels stay byte-frozen from the stage-0
+tag (`teen6-full-pre-min`), so residual risk is wiring, not math.
 
 ## 2. Why this shape (evidence anchors)
 
