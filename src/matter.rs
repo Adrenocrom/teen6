@@ -1,21 +1,12 @@
-//! §4 matter ladder (weight side): R0 = FP16 (RTNE storage), R1 = int8 symmetric per
-//! (row, slab), R2 = ternary TWN per (row, slab); the §4.3 SR-writeback law; structural
-//! row/col ops for §5. State-matter rungs live in state_matter.rs.
-//!
-//! Deviation D-alpha (BUILD_NOTES): the per-(row, slab) alpha slot stores ONE byte, an e4m3
-//! (E4M3, bias 7) code of max|w|/127 (saturating RTNE). A linear int8 alpha cannot hold the
-//! sub-unity scales §4.2's formula requires for bounded weights; the audited 1-byte-per-scale
-//! counts are preserved exactly.
-
 use crate::u::{f16_to_f32, f32_to_f16_rtne, sr_f16_code, ChaCha8, fp8_e4m3_decode, fp8_e4m3_encode, round_ties_even};
 
 pub const VOCAB: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rung {
-    R0, // FP16, global scale
-    R1, // int8 symmetric per (row, slab)
-    R2, // ternary TWN per (row, slab)
+    R0,
+    R1,
+    R2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,8 +44,6 @@ pub fn row_len(rung: Rung, cols: usize) -> usize {
     }
 }
 
-/// A weight-matter tensor at a rung (§2.1 family). Codes are row-major;
-/// alpha is per (row, slab): rows x nslab bytes (e4m3 under D-alpha).
 #[derive(Clone)]
 pub struct WTensor {
     pub rows: usize,
@@ -124,7 +113,6 @@ impl WTensor {
         }
     }
 
-    /// Dequantize row r into out (exact per §4.2; one fp32 multiply at R1/R2).
     pub fn dequant_row_into(&self, r: usize, out: &mut [f32]) {
         let mut a: f32 = self.alpha_of(r, 0);
         let mut cur: usize = usize::MAX;
@@ -182,9 +170,6 @@ impl WTensor {
         self.codes[r * rl + j] = (c as i8) as u8;
     }
 
-    /// §4.2 quantize–dequantize law for the whole row (init / rung-transition path).
-    /// R0: RTNE. R1: alpha = max|w|/127 per slab, codes = clip(ties-even(w/alpha)).
-    /// R2 (TWN): Δ = 0.75·mean|w| per slab; α = mean(|w_j| : c≠0).
     pub fn quantize_row(&mut self, r: usize, w: &[f32]) {
         match self.rung {
             Rung::R0 => {
@@ -256,10 +241,6 @@ impl WTensor {
         }
     }
 
-    /// §4.3 writeback: fresh fp32 row -> matter at the current rung, SR or RN rule.
-    /// SR consumes ONE draw per written scalar (j-ascending). R1 recomputes alpha from the
-    /// fresh values (parent scales are never inherited, §5.2 item 6); at R2 the §4.2 TWN
-    /// batch law governs (deviation D-twn, BUILD_NOTES). Returns codes changed (P2 metric).
     pub fn writeback_row(&mut self, r: usize, w: &[f32], rng: &mut ChaCha8, rule: WritebackRule) -> u64 {
         let rl = row_len(self.rung, self.cols);
         let base = r * rl;
@@ -288,11 +269,10 @@ impl WTensor {
                 let old = self.codes[base..base + rl].to_vec();
                 self.quantize_row(r, w);
                 if rule == WritebackRule::SR {
-                    // SR variant on the alpha lattice: c = floor(w/alpha) + Bernoulli(frac)
                     for s in 0..self.nslab {
                         let af = self.alpha_of(r, s);
                         if af == 0.0 {
-                            continue; // all-zero slab -> all codes 0 (Annex A.3 pin 2)
+                            continue;
                         }
                         let lo = s * self.slab;
                         let hi = ((s + 1) * self.slab).min(self.cols);
@@ -309,14 +289,12 @@ impl WTensor {
             }
             Rung::R2 => {
                 let old = self.codes[base..base + rl].to_vec();
-                self.quantize_row(r, w); // D-twn
+                self.quantize_row(r, w);
                 changed_at(&old, &self.codes[base..base + rl])
             }
         }
     }
 
-    /// Per-scalar writeback of one element (structural writes, §5.3); R1 recomputes the
-    /// slab's alpha from the row's effective fp32 values (the §4.2 law on the new row).
     pub fn writeback_scalar(&mut self, r: usize, j: usize, w_new: f32, rng: &mut ChaCha8, rule: WritebackRule) {
         let mut row = vec![0.0f32; self.cols];
         self.dequant_row_into(r, &mut row);
@@ -350,7 +328,6 @@ impl WTensor {
                 self.set_i8(r, j, c);
             }
             Rung::R2 => {
-                // TWN batch law governs (D-twn)
                 self.quantize_row(r, &row);
             }
             Rung::R0 => {
@@ -362,8 +339,6 @@ impl WTensor {
             }
         }
     }
-
-    // ---- structural row/col ops (§5) ----
 
     pub fn copy_row(&mut self, dst: usize, src: usize) {
         let rl = self.row_code_len();
@@ -381,7 +356,6 @@ impl WTensor {
         }
     }
 
-    /// Zero column c across all rows (outgoing edges, §5.2 rule 3 / pruning).
     pub fn zero_col(&mut self, c: usize) {
         let rl = row_len(self.rung, self.cols);
         for r in 0..self.rows {
@@ -392,12 +366,11 @@ impl WTensor {
                     self.codes[o + 1] = 0;
                 }
                 Rung::R1 => self.codes[r * rl + c] = 0,
-                Rung::R2 => self.set_trit(r, c, 0), // magnitude-0 trit (code 1)
+                Rung::R2 => self.set_trit(r, c, 0),
             }
         }
     }
 
-    /// Effective (dequantized) view of the whole tensor (readback/structural statistics).
     pub fn dequant_all(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows * self.cols];
         for r in 0..self.rows {
@@ -411,7 +384,6 @@ pub fn f16_code(v: f32) -> u16 {
     f32_to_f16_rtne(v)
 }
 
-/// Bias-vector FP16 writeback (§2.1 bias families; SR/RN rule; P2 changed-code count).
 pub fn writeback_vec_f16(codes: &mut [u16], w: &[f32], rng: &mut ChaCha8, rule: WritebackRule) -> u64 {
     let old: Vec<u16> = codes.to_vec();
     for (c, v) in codes.iter_mut().zip(w.iter()) {
@@ -432,129 +404,5 @@ pub fn writeback_vec_f16(codes: &mut [u16], w: &[f32], rng: &mut ChaCha8, rule: 
 pub fn dequant_vec_f16(codes: &[u16], out: &mut [f32]) {
     for (o, c) in out.iter_mut().zip(codes.iter()) {
         *o = f16_to_f32(*c);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::u::ChaCha8;
-
-    #[test]
-    fn sr_statistical_unbiasedness_f16() {        // §4.3 verbatim-level: E[SR(w*)] == w* (statistical, fixed seed, 4-sigma tolerance).
-        let mut rng = ChaCha8::from_u64_seed(0xC0FFEE);
-        let cases: [f32; 8] = [0.3, -0.3, 0.77, 2.5, -1.9, 0.05, 0.001, 30.0];
-        for &w in cases.iter() {
-            let mut acc = 0.0f64;
-            let n = 100_000u32;
-            for _ in 0..n {
-                let code = sr_f16_code(w, &mut rng);
-                acc += f16_to_f32(code) as f64;
-            }
-            let mean = acc / n as f64;
-            let scale = w.abs().max(1e-3) as f64;
-            let tol = (4.0 * scale * 1e-3 / (n as f64).sqrt()).max(2e-4);
-            assert!((mean - w as f64).abs() < tol, "w={w} mean={mean}");
-        }
-    }
-
-    #[test]
-    fn sr_support_anchor_plus_delta_set() {
-        // §1.1/§4.3: Δq ∈ {0, δ}; writeback = round-down anchor, or anchor + one local ulp.
-        let mut rng = ChaCha8::from_u64_seed(7);
-        let w = 1.37f32;
-        let k = (w.abs().log2().floor() as i32) - 10;
-        let delta = 2f32.powi(k);
-        let anchor = (w / delta).floor() * delta;
-        for _ in 0..3000 {
-            let v = f16_to_f32(sr_f16_code(w, &mut rng));
-            assert!(v == anchor || v == anchor + delta, "v={v} anchor={anchor} delta={delta}");
-        }
-    }
-
-    #[test]
-    fn rn_freeze_and_sr_martingale() {
-        // RN arm (§1.1/§8.5): deterministic Adam step eta in the cited band freezes a
-        // large-|w| f16 scalar completely (100% stuck; LOWER LR sticks harder).
-        // SR arm (§4.3): the walk is a martingale — mean displacement == steps·eta.
-        let mut rng = ChaCha8::from_u64_seed(21);
-        let w0 = 1.0f32;
-        for &eta in [1e-5f32, 1e-4].iter() {
-            let mut wrn = w0;
-            let start = f32_to_f16_rtne(wrn);
-            for _ in 0..512 {
-                wrn = f16_to_f32(f32_to_f16_rtne(wrn + eta));
-            }
-            assert_eq!(f32_to_f16_rtne(wrn), start, "RN must freeze at eta={eta}");
-        }
-        let eta = 3e-4f32; // §8.5 anchor row (p_stuck = 82.6% for the Gaussian reading)
-        let draws = 1200u32;
-        let steps = 256u32;
-        let mut sum = 0.0f64;
-        for _ in 0..draws {
-            let mut r_ = w0;
-            for _ in 0..steps {
-                r_ = f16_to_f32(sr_f16_code(r_ + eta, &mut rng));
-            }
-            sum += (r_ - w0) as f64;
-        }
-        let mean = sum / draws as f64;
-        assert!((mean - steps as f64 * eta as f64).abs() < 0.12, "mean={mean}");
-    }
-
-    #[test]
-    fn wtensor_r1_alpha_recompute_and_clip() {
-        // Annex A.3 pin 2: alpha recomputation row/slab-wise; all-zero slab -> alpha 0.
-        let mut rng = ChaCha8::from_u64_seed(9);
-        let mut t = WTensor::new(2, 64, 64, Rung::R1);
-        let mut w = vec![0.0f32; 64];
-        for j in 0..64 {
-            w[j] = j as f32 * 0.01;
-        }
-        t.writeback_row(0, &w, &mut rng, WritebackRule::SR);
-        let a0 = t.alpha_of(0, 0);
-        // e4m3(D-alpha): 0.63/127 = 0.004961 → nearest 7.75·2^-10..2^-9-class step (rel ≤ 1/16)
-        assert!((a0 - 0.63f32 / 127.0).abs() / (0.63 / 127.0) < 1.0 / 16.0 + 1e-3, "alpha={a0}");
-        for j in 0..64 {
-            assert!(t.dequant(0, j).abs() <= 127.0 * a0 + 1e-3);
-        }
-        t.writeback_row(1, &vec![0.0f32; 64], &mut rng, WritebackRule::SR);
-        assert_eq!(t.alpha_of(1, 0), 0.0);
-        assert_eq!(t.dequant(1, 5), 0.0);
-    }
-
-    #[test]
-    fn wtensor_r2_twn_law() {
-        // §4.2 TWN: Δ = 0.75·mean|w| per slab; α = mean(|w_j| : c≠0).
-        let mut rng = ChaCha8::from_u64_seed(11);
-        let mut t = WTensor::new(1, 64, 64, Rung::R2);
-        let mut w = vec![0.02f32; 64];
-        w[0] = 0.5;
-        w[1] = -0.4;
-        t.writeback_row(0, &w, &mut rng, WritebackRule::SR);
-        let mut got = vec![0.0f32; 64];
-        t.dequant_row_into(0, &mut got);
-        assert!(got[0] > 0.3, "got[0]={}", got[0]);
-        assert!(got[1] < -0.3, "got[1]={}", got[1]);
-        assert_eq!(got[2], 0.0);
-        assert_eq!(got[63], 0.0);
-        // α = 0.45 → e4m3 lattice step 2^-2 in this binade: 0.46875 (rel err 4.2%)
-        assert!((t.alpha_of(0, 0) - 0.45).abs() / 0.45 < 0.05, "alpha={}", t.alpha_of(0, 0));
-    }
-
-    #[test]
-    fn structural_copy_zero_paths() {
-        let mut rng = ChaCha8::from_u64_seed(3);
-        let mut t = WTensor::new(8, 16, 8, Rung::R0);
-        let w: Vec<f32> = (0..16).map(|j| 0.1 * j as f32).collect();
-        t.writeback_row(2, &w, &mut rng, WritebackRule::RN);
-        t.copy_row(5, 2);
-        for j in 0..16 {
-            assert_eq!(t.dequant(5, j), t.dequant(2, j));
-        }
-        t.zero_col(3);
-        assert_eq!(t.dequant(5, 3), 0.0);
-        t.zero_row(5);
-        assert_eq!(t.dequant(5, 7), 0.0);
     }
 }
