@@ -1228,8 +1228,10 @@ the established per-wave list format). Pin delta: +3 (lib mod.rs 2: the D-L-2 pa
 lockstep pin) + the wave-L step0 probe (1 test, the latch/identity pair — README §9
 count refreshed). The temp dispatch-probe target is retired to its 0-test comment stub
 (the disclosed-placeholder class, README §9 row kept). Suite count: 300 → **304**
-pending the supervisor's full run (the targeted filters all green this session; the
-per-test lines are in the wave-L task.md ledger).
+SUPERVISOR-CERTIFIED (2026-12-26 full suite: 304/304, 0 failed, 0 ignored, 9 lib
+warnings; the run exposed + FIXED a latent shared-tmpdir fixture race in
+tests/calib_cli.rs::make_fixture + one tests/cli_young.rs site — see task.md's
+supplementary-repair block; calib_cli was NOT touched by wave-L's src changes).
 
 ## 11. File tree notes (the contract's "documented in BUILD_NOTES file tree")
 
