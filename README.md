@@ -3,8 +3,9 @@
 teen6 trains a language model **online, one byte at a time, on a GPU**. It has a
 256-byte vocabulary (every possible byte, **no tokenizer**), one minGRU-style
 recurrent layer, fp32 math and Adam, and R0/R1/R2 weight storage (fp16, int8, or
-ternary). Weights are stored in their quantized "matter" form and written back
-every step with unbiased stochastic rounding; there is no fp32 master copy.
+ternary). Weights are stored in their quantized "matter" form: R0/R1 weight
+writeback uses unbiased stochastic rounding, R2 uses deterministic ternary
+quantization, and there is no fp32 master copy.
 
 Only **`train` needs a GPU adapter**. **`eval` and `gen` are host-only** walks over
 a saved model, so you can inspect and sample a checkpoint on a machine without a
@@ -68,7 +69,7 @@ cargo build --release
 | **hidden** (`n`, `nh`, width) | Size of the recurrent state vector, set by `--hidden` / `-d` (default 512). This is the model width, **not** a layer count. |
 | **slab** | Quantization group size for weight storage: a run of columns sharing one scale (default 64). It is **not** a layer or a context window. |
 | **matter rung** | How weights are stored: `R0` = fp16, `R1` = int8 with per-slab scales, `R2` = ternary with per-slab scales. Math is still fp32. |
-| **state rung** | How the recurrent hidden state is stored in the savefile: `fp32`, `fp16`, or `int8`. Math is still fp32. |
+| **state rung** | How the recurrent hidden state is stored in the savefile: `fp32` uses no quantized `h_q` payload, while `fp16`/`int8` add one with stochastic rounding. The savefile also carries the fp32 state vector, so quantized state rungs add `h_q` bytes rather than replacing that fp32 copy; math is still fp32. |
 | **CE** | Cross-entropy in nats per predicted byte (natural log). Lower is better. |
 | **savefile vs sidecar** | The TEENV600 savefile (`run.bin`) holds weights/state/metadata. The TEENVOPT sidecar (`run.bin.opt`) holds Adam moments, the RNG cursor, and schedule state. Resume needs both; eval/gen need only the savefile. |
 | **online training** | One pass over adjacent byte pairs in file order, updating after each token. No shuffling, no epochs, no tokenizer. |
@@ -83,9 +84,12 @@ they are and trains on adjacent pairs `(byte[t], byte[t+1])` in file order.
   information forward.
 - `--heldout-frac` (default `0.1`) records a **held-out tail** at the end of the
   corpus. The carve start is stored in the savefile, and `eval` walks that tail.
-- Training does **not** automatically stop at the carve. If `--max-tokens` reaches
-  it, those "held-out" bytes are trained on, and both `train` and `eval` print an
-  in-sample note.
+- Training does **not** automatically stop at the carve. `train` prints an
+  in-sample note when its target reaches the effective carve
+  (`target >= heldout_start`; on resume this is the stored carve). `eval` prints
+  one only when the stored carve starts before the recorded trained end
+  (`heldout_start < trained_end`). At `target == heldout_start`, `train` can warn
+  while `eval` does not.
 
 **Concrete example:** for a 100,000-byte corpus, the default 10% carve starts at
 byte **90,000**. The default `--max-tokens 262144` would train straight through
@@ -117,6 +121,8 @@ target/release/teen6 train \
   --save small.bin
 ```
 
+SMALL is a quick pipeline and experiment check.
+
 ### BIG — wider model
 
 ```sh
@@ -128,6 +134,8 @@ target/release/teen6 train \
   --save big.bin
 ```
 
+BIG trades throughput for additional model capacity.
+
 ### LARGE — capacity/frontier example
 
 ```sh
@@ -137,12 +145,21 @@ target/release/teen6 train \
   --matter-rung R0 --state-rung fp32 \
   --max-tokens 4096 \
   --save large.bin \
-  --save-every 1024 --keep-snapshots 1
+  --save-every 960 --keep-snapshots 1
 ```
+
+LARGE is a memory/frontier demonstration. At hidden=8192 the internal flush is
+30 tokens, so `--save-every 960` aligns with flush boundaries.
 
 **Warning:** the LARGE example is a capacity/frontier demonstration. It can be
 extremely slow and may exceed GPU memory or driver limits. Reduce `--hidden`
 (for example to 2048 or 4096) if it is refused or does not run on your device.
+At this width, one savefile+sidecar pair is about **1.31 GiB**; with
+`--keep-snapshots 1`, one retained snapshot plus the final pair is about
+**2.62 GiB**.
+
+The token counts above are example run lengths, not a quality ladder; LARGE
+intentionally uses fewer tokens.
 
 ### Size reference
 
@@ -158,6 +175,9 @@ For the R0/fp32, slab-64 configuration used above:
 savefile bytes = 129n^2/32 + 1583n + 3212
 sidecar bytes  = 196 + 8*P(n)
 ```
+
+The savefile formula is exact for the listed widths, where `n` is a multiple of
+64; for arbitrary `n`, slab padding/alpha bytes can change the size.
 
 | Example | hidden `n` | Parameters `P(n)` | TEENV600 savefile | `.opt` sidecar |
 |---|---:|---:|---:|---:|
@@ -216,7 +236,8 @@ smaller width.
 
 ### What train prints
 
-Progress is a `\r`-updated stderr line at 128-token ticks:
+Progress is a `\r`-updated stderr line, emitted at internal flush boundaries once
+at least 128 tokens have passed since the previous tick:
 
 ```text
 [train] t/target tok  pct% ce X ema Y rate tok/s eta H:MM:SS
@@ -228,10 +249,14 @@ The final stdout report is one line:
 tokens=... ce_window=... wall_secs=... tok_per_sec=... h1=... h2=...
 ```
 
-`ce_window` is the mean online training CE, and `h1`/`h2` are the unigram/bigram
-entropies of the held-out carve (nats). `tokens` is the absolute token position
-(including earlier sessions on a resume). On a resumed run, `tok_per_sec` covers
-this session's tokens and wall time.
+`ce_window` is the mean online training CE; on a resumed run it is the mean over
+the current session's rows only, just as `tok_per_sec` is session-scoped. On a
+fresh run, `h1`/`h2` are the unigram/bigram entropies of the held-out carve
+(nats). On resume, the artifact keeps saved provenance, but the report's `h1`/`h2`
+come from the current invocation's carve calculation and can differ if
+`--heldout-frac` changed. `tokens` is the absolute token position (including
+earlier sessions on a resume). On a resumed run, `tok_per_sec` covers this
+session's tokens and wall time.
 
 ## Checkpoints, snapshots, and resume
 
@@ -249,10 +274,13 @@ PATH.snapN      PATH.snapN.opt
 ```
 
 Because snapshots ride flush boundaries, this is **not an exact every-N-tokens
-guarantee**. After each successful snapshot, `--keep-snapshots K` prunes the
-oldest snapshot pairs; `.opt` siblings are swept with their snapshot and are not
-counted as separate snapshots. The final `PATH` / `PATH.opt` pair is never
-pruned.
+guarantee**. At very large widths the internal flush can shrink below 32 tokens,
+so the cadence depends on both `N` and the flush boundaries. After each successful
+snapshot, `--keep-snapshots K` prunes the oldest snapshot pairs; `.opt` siblings
+are swept with their snapshot and are not counted as separate snapshots. The
+final `PATH` / `PATH.opt` pair is never pruned. Pruning is skipped for
+extension-less `--save` paths (for example `--save out`), so old snapshots are
+not removed there; the `.bin` examples are unaffected.
 
 **Resume.** `--resume PATH` loads `PATH` and `PATH.opt` automatically. The saved
 shape replaces the construction flags, and any `--hidden`, `--slab`,
@@ -260,8 +288,8 @@ shape replaces the construction flags, and any `--hidden`, `--slab`,
 mismatch). For a non-default model, repeat the original shape flags. Resume also
 checks sidecar/savefile coherence and assumes the **same source stream**; the
 corpus must extend past the checkpoint's token position. The stored carve and
-provenance are carried forward, so a new `--heldout-frac` does not re-carve a
-resumed run.
+provenance are carried forward in the artifact, so a new `--heldout-frac` does
+not re-carve the resumed run's saved metadata.
 
 On resume, `--max-tokens` means **additional** tokens beyond the checkpoint.
 `--save` may name a new artifact path:
@@ -275,6 +303,10 @@ target/release/teen6 train \
   --max-tokens 16384 \
   --save big-continued.bin
 ```
+
+`tests/opt_resume.rs` pins the resume law at hidden=32: with the same shape,
+seed, and budget, a 128-token uninterrupted run and a 64-token run resumed for 64
+more tokens produce byte-identical savefiles and sidecars.
 
 **Budget precedence on resume:** an explicit `--budget N` with `N > 0` wins.
 An absent `--budget`, or an explicit `--budget 0`, falls back to the budget `B`
@@ -292,10 +324,17 @@ Both `--load` and `--source` are required. Eval is host-only.
 - The savefile's **stored carve wins**: eval walks the tail of `--source` from
   the recorded `heldout_start`. `--heldout-frac` only controls a note when it
   disagrees with the fraction implied by the stored carve and this source.
-- If the stored carve overlaps the trained span, eval prints a note that the
-  walk CE is (partly) **in-sample**.
+- If the stored carve starts before the recorded trained end
+  (`heldout_start < trained_end`, where `trained_end` is the recorded token count
+  capped at the source length), eval prints a note that the walk CE is (partly)
+  **in-sample**. This differs from train's `target >= heldout_start` warning: at
+  equality, train can warn while eval does not.
 - If the stored carve leaves no bytes in this source (for example,
   `heldout_start == source length`), eval fails with exit 2.
+
+Burn-in uses an absolute offset into the held-out slice: the first 4096 bytes
+are walked but not scored, and this offset is not reset for each window. A
+held-out slice of 4096 bytes or fewer therefore yields `CE NaN`.
 
 Output lines look like:
 
@@ -395,13 +434,14 @@ cargo test --test big_scale --release
 ```
 
 GPU benches skip cleanly when no adapter is available; host benches always run.
-The full suite is 56 benches across 7 live targets, plus 4 comment-only
-tombstone targets. Tests use `shakespeare.txt` when present, otherwise a
-deterministic synthetic corpus.
+In this checkout, the full suite has 56 benches across 7 live test targets. Tests
+use `shakespeare.txt` when present, otherwise a deterministic synthetic corpus.
 
-The laws bench also pins the measured RNG accounting: the window capacity is
-`param_count + hidden` words, while actual draws are value-class aware (at cold
-init, the first step at hidden=32 consumes 24,832 of 26,912 scalars).
+The laws bench also pins save/load/save byte identity across all three matter
+rungs and all three state arms (the six tested rung/state combinations), and the
+measured RNG accounting: the full window capacity is `param_count + hidden`
+words (26,944 at hidden=32). For R0 cold init at hidden=32,
+`param_count(32) = 26,912` and first-step consumption is 24,832 draws.
 
 As noted above, `gpu_scale_rung_r2_n1024` is a known environmental radv/amdgpu
 context-loss failure on the development machine, not a portable quality signal
@@ -413,20 +453,27 @@ The source documents its behavior as law-comments; `tests/laws.rs` is the bench
 that verifies them. These nine laws are the implementation contract.
 
 1. **RNG stream.** The per-step RNG window has capacity `param_count(nh) + nh`
-   words. Actual consumption is value-class aware — exactly-zero scalars draw
-   nothing — so consumed draws are not the same as window capacity; the device
-   cursor advances by the per-row actual totals. Window generation is bit-equal
-   to sequential ChaCha8 draws, and `ensure_stream_window` fails fast at the
-   u32-draw ceiling with the remedies in the panic message.
-2. **SR writeback.** `w_q = floor(w/δ)·δ + δ·Bernoulli({w/δ})`,
-   `E[ΔW_q] = ΔW` — per step, every rung. R1 int8 slabs recompute their e4m3
-   scales fresh per writeback; R2 is ternary plus unbiased SR. RTNE f16 is done
-   by bit manipulation, never WGSL `round`.
+   words. Draw accounting is rung-specific: R0/fp16 uses per-scalar exit classes
+   (±0, NaN, ±Inf, and |w| ≥ 2^16 consume no draw); R1 draws for every scalar of
+   a nonzero-alpha slab; R2-coded matrices consume zero draws, but `w_out` and
+   the biases remain R0/fp16 and still follow the R0 draw rule. The device cursor
+   advances by the per-row actual totals. At R0 cold init with hidden=32,
+   `param_count(32) = 26,912`, first-step consumption is 24,832 draws, and full
+   window capacity is 26,944 words. Window generation is bit-equal to sequential
+   ChaCha8 draws, and `ensure_stream_window` fails fast at the u32-draw ceiling
+   with the remedies in the panic message.
+2. **SR writeback.** For R0/R1 (and quantized state arms where applicable),
+   `w_q = floor(w/δ)·δ + δ·Bernoulli({w/δ})` and `E[ΔW_q] = ΔW` per step. R1
+   int8 slabs recompute their e4m3 scales fresh per writeback. R2-coded matrices
+   instead use deterministic ternary quantization (D-twn) and consume zero draws;
+   `w_out` and the biases remain R0/fp16 and still follow the R0 draw rule.
+   RTNE f16 is done by bit manipulation, never WGSL `round`.
 3. **Precision and optimizer state.** fp32 math, logits, CE, and Adam moments;
    no fp32 master weight copy — matter is the storage. **TEENV600 itself stores
    no optimizer state; the TEENVOPT `.opt` sidecar does**, so `--resume` restores
-   Adam m/v and the stream cursor. A load without a sidecar starts `m = v = 0`
-   (the documented first-window boost).
+   Adam m/v and the stream cursor. At the library level, a load without a sidecar
+   starts `m = v = 0` (the documented first-window boost); CLI `--resume` always
+   requires `PATH.opt`.
 4. **WGSL numerics.** Parity-tanh (series < 0.35, exp-form ≥ 0.35), stable
    sigmoid, RTNE codecs.
 5. **Softcap.** `tanh(logits/30)·30` is training-only; generation always runs
@@ -438,8 +485,8 @@ that verifies them. These nine laws are the implementation contract.
 7. **Savefile integrity.** `TEENV600` uses per-section framing
    `[u32 id][u64 len][u32 0][u32 fnv1a32]` plus payload. `THZ0` / `WLAD` /
    `YNGM` / `VB01` tails are refused with exit 3, not ignored. Resume = load +
-   continue (seed, tick, SR counters from the file); the TEENVOPT sidecar
-   restores Adam m/v plus the stream cursor (law 3's `m = v = 0` is the
+   continue: weights, state, and counters come from TEENV600; Adam m/v plus the
+   RNG key/cursor come from TEENVOPT (law 3's `m = v = 0` is the library-level
    no-sidecar fallback). The sidecar loader is **total over bytes**: a malformed
    sidecar never panics — exit 3 with one line.
 8. **No adapter.** Exit 2, one clear line, before any partial state exists.
