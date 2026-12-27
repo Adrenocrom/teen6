@@ -66,6 +66,55 @@ impl Params {
         }
     }
 
+    /// Fresh-run initialization for the CLI/driver path.
+    ///
+    /// R0 keeps the historical input-only σ=0.05 law byte-for-byte. The quantized
+    /// rungs additionally seed the recurrent core: their e4m3 slab scales underflow
+    /// to zero for Adam-sized fresh weights, so a zero-initialized recurrent slab can
+    /// never ignite. R1 also needs a wider input σ because its scale is
+    /// e4m3(max|w|/127), whose positive floor is max|w| > 127·2⁻¹⁰ ≈ 0.124.
+    ///
+    /// One anchor per slab is forced to ±σ. That makes every R1 slab clear the
+    /// e4m3 floor for every lawful `--slab` (including slab=1), while the remaining
+    /// values keep the uniform distribution. `w_out` and `b` stay zero: once the
+    /// seeded core produces a nonzero state, the readout gradient is nonzero and
+    /// learns normally.
+    pub fn seed_fresh(&mut self, rng: &mut SplitMix64) {
+        let (sigma, seed_core) = match self.w_hv.rung {
+            Rung::R0 => (0.05, false),
+            Rung::R1 => (0.25, true),
+            Rung::R2 => (0.05, true),
+        };
+        self.seed_input_rows(rng, sigma);
+        if !seed_core {
+            return;
+        }
+
+        let n = self.nh;
+        let mut row = vec![0.0f32; n];
+        for r in 0..n {
+            for j in 0..n {
+                row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
+            }
+            // Anchor each slab so R1's max|w|/127 scale cannot underflow, even
+            // when the random draw for a tiny slab happened to land near zero.
+            for s in 0..self.w_hh.nslab {
+                let j = s * self.slab;
+                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+            }
+            self.w_hh.quantize_row(r, &row);
+
+            for j in 0..n {
+                row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
+            }
+            for s in 0..self.w_hha.nslab {
+                let j = s * self.slab;
+                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+            }
+            self.w_hha.quantize_row(r, &row);
+        }
+    }
+
     pub fn row_dequant(&self, slot: usize, r: usize, j: usize) -> f32 {
         self.family_main(slot).dequant(r, j)
     }

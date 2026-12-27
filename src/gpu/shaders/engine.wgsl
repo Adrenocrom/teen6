@@ -139,8 +139,8 @@
 //     readout branch guards lanes < 256): the reviewed constant-256 driver dispatch
 //     starved core rows ≥ 256 at n > 256.
 //   · F2: the changed-code count is changed CODE BYTES (the whole-row word-snapshot
-//     diff in wb_row_f16's byte-pair counting + the R1/R2 whole-row word diff) and
-//     repair_f2_tail copies chg[0..7] → rb[256..263].
+//     diff in wb_row_f16's byte-pair counting + the R1 per-scalar markers and R2
+//     packed-byte tracker) and repair_f2_tail copies chg[0..7] → rb[256..263].
 //   · R-T2 law-order repair (2026-12-20): K7c is the LAW-ORDER
 //     prefix at EVERY rung (R1's count = the fresh-alpha value-blind law — prediction
 //     == actual by construction; R2 = the D-twn zero-draw law); K8b consumes stream
@@ -1309,16 +1309,6 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         // per-scalar chg_mask: array<u32,256> indexed by ABSOLUTE j went out of
         // bounds at cols > 256).
         let nslab = nslab_of(fi);
-        let rung_row = fam_rung(fi);
-        let cols_row = col_count(fi);
-        let row_word0 = uni_base(fi) + r * row_words(rung_row, cols_row);
-        // (D.6: an unused `let rl = row_len_bytes(...)` here was deleted — the whole
-        // row-word snapshot needs only row_words below.)
-        let rw = min(row_words(rung_row, cols_row), 256u);
-        var pre: array<u32, 256>; // whole-row WORD snapshot (code bytes only)
-        for (var w: u32 = 0u; w < rw; w++) {
-            pre[w] = codes[row_word0 + w];
-        }
         let base = uni_row_slot(fi, r); // LAW-ORDER prefix slot (K7c, fresh-alpha law)
         var d: u32 = 0u; // row-local draw index (value-blind over CONSUMING scalars)
         for (var s: u32 = 0u; s < nslab; s++) {
@@ -1328,7 +1318,13 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             for (var j = lo; j < hi; j++) {
                 mx = max(mx, abs(family_w(fi, r, j)));
             }
-            let a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
+            var a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
+        // Positive-underflow floor (state_matter.rs twin): a nonzero slab whose
+        // mx/127 rounds below e4m3's 2⁻⁹ subnormal would otherwise store alpha=0
+        // and erase the recurrent state. True zero slabs stay alpha=0/draw-free.
+        if (a_enc == 0u && mx > 0.0) {
+            a_enc = 1u;
+        }
             // (alpha-byte changes are NOT part of the changed-CODE count: the
             // changed-BYTE law diffs the row's CODE stream only (the retired
             // teen6-full host mirror's law — see the store_code_f16_byte header) —
@@ -1343,7 +1339,7 @@ fn wb_row_r1r2(fi: u32, r: u32) {
                 // advanced — so the NEXT consuming scalar reads the NEXT law word,
                 // exactly as the CPU's stream does).
                 for (var j = lo; j < hi; j++) {
-                    _ = set_code_i8_trit(fi, r, j, 0i); // phony assign (naga)
+                    changed = changed + set_code_i8_trit(fi, r, j, 0i);
                 }
             } else {
                 for (var j = lo; j < hi; j++) {
@@ -1363,28 +1359,15 @@ fn wb_row_r1r2(fi: u32, r: u32) {
                     var cc = i32(nn) + up;
                     if cc > 127 { cc = 127; }
                     if cc < -127 { cc = -127; }
-                    _ = set_code_i8_trit(fi, r, j, cc); // phony assign (naga)
+                    changed = changed + set_code_i8_trit(fi, r, j, cc);
                 }
             }
         }
         consumed = d; // the row's ACTUAL consumption (0 for an all-zero row)
-        // R-T2 byte law: POST-rewrite WORD diff vs the pre-rewrite snapshot (the
-        // changed-BYTE law on the row's code BYTE stream — the device-side diff
-        // whose host twin is the retired teen6-full mirror (engine.rs replays the
-        // rb[256..263] stats); pack pads sit at row
-        // ends and never change, so a word-diff over row_words counts only real
-        // code/pad bytes — pads are written once at pack time and never here).
-        var cnt1: u32 = 0u;
-        for (var w: u32 = 0u; w < rw; w++) {
-            let nw = codes[row_word0 + w];
-            var xw = nw ^ pre[w];
-            // count differing BYTES within the word (two at a time, exact)
-            for (var by: u32 = 0u; by < 4u; by++) {
-                cnt1 = cnt1 + select(0u, 1u, (xw & 0xFFu) != 0u);
-                xw = xw >> 8u;
-            }
-        }
-        changed = changed + cnt1;
+        // R-T2 BYTE LAW: each R1 scalar owns exactly one code byte and is written
+        // exactly once, so the per-scalar set_code_i8_trit markers summed above ARE
+        // the whole-row changed-byte count. This is exact at every lawful width —
+        // the retired 256-word snapshot silently dropped bytes past cols=1024.
     } else if rung == 2u {
         // R2 TWN batch law (D-twn): Δ = 0.75·mean|w| per slab; α = mean|w| over
         // nonzeros; ascending-j Kahan f32 accumulation (the contract-shipped law; the
@@ -1405,14 +1388,14 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         let rung_r2 = fam_rung(fi); // == 2u here
         let cols_row = col_count(fi);
         let row_word0 = uni_base(fi) + r * row_words(rung_r2, cols_row);
-        let rl = row_len_bytes(rung_r2, cols_row);
-        // whole-row pre-rewrite snapshot (rl ≤ 256 B covers every cols ≤ 1024 row;
-        // the GPU-tested geometry is cols ≤ 512 → rl ≤ 128)
-        var pre: array<u32, 256>; // zero-initialized (naga var-default)
-        for (var b: u32 = 0u; b < min(rl, 256u); b++) {
-            pre[b] = word_byte(codes[row_word0 + b / 4u], b & 3u);
-        }
         var trits: array<u32, 256>; // per-slab scratch, consumed in-slab
+        // O(1) changed-byte tracker. Trit writes are j-ascending, so all writes to
+        // one packed code byte are contiguous even when a slab boundary splits the
+        // byte. Capture the old byte on entry, compare once on exit — exact at any
+        // lawful width (the retired 256-byte whole-row snapshot truncated at 1025).
+        var have_byte = false;
+        var cur_byte = 0u;
+        var old_byte = 0u;
         // HOST GEOMETRY LAW (E.1): uni.slab ≤ 256 exists EXACTLY for this scratch —
         // the slab-local count min(uni.slab, cols − s·uni.slab) must never exceed the
         // fixed array<u32, 256> bound (cli.rs + device_pregate refuse slab > 256).
@@ -1456,21 +1439,31 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             // (alpha-byte changes are NOT part of the changed-CODE count — the
             // changed-BYTE law diffs the row's CODE stream only.)
             store_alpha_byte(fi, r, s, a_enc);
-            // REWRITE this slab's scalar trit codes (the scratch's ONLY consumer)
+            // REWRITE this slab's scalar trit codes (the scratch's ONLY consumer).
+            // Track each packed byte's pre-image on entry and compare on exit; the
+            // ascending j order makes the writes to a byte contiguous.
             for (var jj: u32 = 0u; jj < hi - lo; jj++) {
+                let j = lo + jj;
+                let bidx = j >> 2u;
+                if !have_byte || bidx != cur_byte {
+                    if have_byte {
+                        let nb = word_byte(codes[row_word0 + cur_byte / 4u], cur_byte & 3u);
+                        changed = changed + select(0u, 1u, old_byte != nb);
+                    }
+                    have_byte = true;
+                    cur_byte = bidx;
+                    old_byte = word_byte(codes[row_word0 + bidx / 4u], bidx & 3u);
+                }
                 let t: i32 = i32(trits[jj]) - 2;
-                _ = set_code_i8_trit(fi, r, lo + jj, t); // phony assign (naga)
+                _ = set_code_i8_trit(fi, r, j, t); // phony assign (naga)
             }
         }
         // (w_out stays R0 always — this fn is never called for fi == 4.)
-        // POST-rewrite whole-row byte diff (the changed-BYTE law, device-side; the
-        // host twin is the retired teen6-full mirror — engine.rs replays the rb stats)
-        var cnt2: u32 = 0u;
-        for (var b: u32 = 0u; b < min(rl, 256u); b++) {
-            let nb = word_byte(codes[row_word0 + b / 4u], b & 3u);
-            cnt2 = cnt2 + select(0u, 1u, nb != pre[b]);
+        // Close the final packed byte's old/final comparison.
+        if have_byte {
+            let nb = word_byte(codes[row_word0 + cur_byte / 4u], cur_byte & 3u);
+            changed = changed + select(0u, 1u, old_byte != nb);
         }
-        changed = changed + cnt2; // F2: changed code BYTES
     }
     if consumed != 0u {
         atomicAdd(&chg[8u + fi], consumed); // F4: the family's actual-consumed total
@@ -1490,10 +1483,9 @@ fn wb_row_r1r2(fi: u32, r: u32) {
 //     set_i8 merge visits each scalar exactly once, so the sum IS the byte count).
 //   · R2: FOUR 2-bit trits share ONE code byte (the CPU's set_trit byte merge), so
 //     the byte count is the count of DISTINCT byte positions whose stored trit
-//     pattern differs — the R-T2 law-order repair replaced the old
-//     scratch-array byte-diff with the whole-row PRE/post word snapshot inlined in
-//     wb_row_r1r2 (the same law; the per-slab scratch is consumed inside the slab
-//     loop, so the diff must be whole-row).
+//     pattern differs — wb_row_r1r2 tracks each packed byte's pre-image on entry
+//     and compares once on exit (ascending-j writes make a byte's writes
+//     contiguous), exact at every lawful width.
 // ---------------------------------------------------------------------------
 // (the retired R-T2-superceded helpers — changed_marker / byte_sum_mask /
 // r2_changed_bytes — are removed. The changed-BYTE law now lives in
@@ -1570,7 +1562,13 @@ fn k9_state_i8(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k = lo; k < hi; k++) {
             mx = max(mx, abs(h_buf[k]));
         }
-        let a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
+        var a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
+        // Positive-underflow floor (state_matter.rs twin): a nonzero slab whose
+        // mx/127 rounds below e4m3's 2⁻⁹ subnormal would otherwise store alpha=0
+        // and erase the recurrent state. True zero slabs stay alpha=0/draw-free.
+        if (a_enc == 0u && mx > 0.0) {
+            a_enc = 1u;
+        }
         // alpha buffer state region (byte a_state + s, packed 4 B/word LE) —
         // C1 lane fix: a_state is a host-layout BYTE offset (pack.rs even-pad law,
         // word-aligned mod 4 by construction); the byte lane is byteoff & 3.

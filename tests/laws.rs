@@ -36,7 +36,7 @@ use teen6::gpu::Gpu;
 use teen6::matter::{Rung, WritebackRule, VOCAB};
 use teen6::model::{param_count, AdamMoments, Exec, Params};
 use teen6::savefile::{self, EvalMeta, SaveError, CORE_SECTION_IDS};
-use teen6::state_matter::{state_writeback, StateMatter, STATE_SLAB};
+use teen6::state_matter::{state_dequant, state_writeback, StateMatter, STATE_SLAB};
 use teen6::u::{
     f16_to_f32, f32_to_f16_rtne, fp8_e4m3_decode, fp8_e4m3_encode, fnv1a32, sr_f16_code, ChaCha8,
     SplitMix64,
@@ -229,9 +229,29 @@ impl Harness {
     /// Seed-identical construction to `driver::train_run`, except the ring may be pre-warmed
     /// through `warm_bytes` (so a quantized state rung actually carries a payload on disk).
     fn new(gpu: Gpu, seed: u64, rung: Rung, state: StateMatter, warm_bytes: &[u8]) -> Self {
+        Self::new_with_init(gpu, seed, rung, state, warm_bytes, false)
+    }
+
+    /// Driver-identical fresh initialization (R1/R2 seed the recurrent core).
+    fn new_fresh(gpu: Gpu, seed: u64, rung: Rung, state: StateMatter, warm_bytes: &[u8]) -> Self {
+        Self::new_with_init(gpu, seed, rung, state, warm_bytes, true)
+    }
+
+    fn new_with_init(
+        gpu: Gpu,
+        seed: u64,
+        rung: Rung,
+        state: StateMatter,
+        warm_bytes: &[u8],
+        fresh: bool,
+    ) -> Self {
         let mut sm = SplitMix64::new(seed);
         let mut params = Params::new(32, 64, rung, &mut sm);
-        params.seed_input_rows(&mut sm, 0.05);
+        if fresh {
+            params.seed_fresh(&mut sm);
+        } else {
+            params.seed_input_rows(&mut sm, 0.05);
+        }
         let mut exec = Exec::new(32, 14);
         exec.state = state;
         if !warm_bytes.is_empty() {
@@ -564,6 +584,67 @@ fn gpu_learns_fixture_above_unigram_end_gate() {
         mean < h1,
         "end gate: fixture CE {mean:.4} must be below the unigram bound h1 {h1:.4}"
     );
+}
+
+/// Shared fresh-rung learning gate: driver-identical init, train on repeated fixture
+/// passes, then require the host-walk CE to beat the unigram bound and the recurrent
+/// matter to stay alive (a bigram-only input path must not satisfy this silently).
+fn assert_fresh_rung_learns_above_unigram(rung: Rung) {
+    let Some(gpu) = gpu_or_skip() else { return };
+    let seed = 0xB1A5_0007;
+    let mut h = Harness::new_fresh(gpu, seed, rung, StateMatter::Fp32, b"");
+    let repeats = 64;
+    let mut stream = Vec::with_capacity(FIXTURE.len() * repeats);
+    for _ in 0..repeats {
+        stream.extend_from_slice(FIXTURE);
+    }
+    let rows = h.train(&stream, 0);
+    assert_eq!(rows.len(), stream.len() - 1);
+    let (params_f, exec_f) = h.ge.sync_to_host(&mut h.adam);
+    assert!(exec_f.h.iter().all(|v| v.is_finite()), "{rung:?}: state must stay finite");
+    for (name, t) in [
+        ("w_hv", &params_f.w_hv),
+        ("w_ina", &params_f.w_ina),
+        ("w_hh", &params_f.w_hh),
+        ("w_hha", &params_f.w_hha),
+    ] {
+        assert!(
+            t.alpha.iter().any(|&a| a != 0),
+            "{rung:?}: {name} must stay live after training"
+        );
+    }
+
+    let mut hh = vec![0.0f32; 32];
+    for &b in FIXTURE {
+        hh = eval::next_state(&params_f, &hh, b);
+    }
+    let mut ce_sum = 0.0f64;
+    let mut n = 0usize;
+    for i in 0..FIXTURE.len() - 1 {
+        let ce = eval::forward_ce(&params_f, &hh, FIXTURE[i], FIXTURE[i + 1]) as f64;
+        ce_sum += ce;
+        n += 1;
+        hh = eval::next_state(&params_f, &hh, FIXTURE[i]);
+    }
+    let mean = ce_sum / n as f64;
+    let h1 = vbytes::h1_unigram(FIXTURE);
+    assert!(h1.is_finite() && h1 > 0.0, "fixture unigram entropy must be usable");
+    assert!(
+        mean < h1,
+        "{rung:?} end gate: fixture CE {mean:.4} must be below unigram h1 {h1:.4}"
+    );
+}
+
+#[test]
+fn gpu_learns_fixture_above_unigram_end_gate_r1() {
+    let _serial = gpu_serial();
+    assert_fresh_rung_learns_above_unigram(Rung::R1);
+}
+
+#[test]
+fn gpu_learns_fixture_above_unigram_end_gate_r2() {
+    let _serial = gpu_serial();
+    assert_fresh_rung_learns_above_unigram(Rung::R2);
 }
 
 /// LAWS-BENCH — throughput/wall instrument on the real corpus: prints tokens/s and CE;
@@ -1186,6 +1267,119 @@ fn host_codec_rtne_and_draw_classes() {
     assert_eq!(r0.true_draws(), 0, "0/NaN/inf consume no draw");
     let _ = sr_f16_code(1e-10, &mut r0); // subnormal with fraction: consumes exactly one draw
     assert_eq!(r0.true_draws(), 1, "fractional subnormal consumes one draw");
+}
+
+/// R1 fresh-init law: the CLI/driver initializer must escape the exact zero fixed
+/// point. R1's e4m3(max|w|/127) scale underflows for σ=0.05, and zero recurrent
+/// slabs have zero gradient forever; seed_fresh must leave every recurrent slab
+/// live and produce a nonzero state on the first host walk.
+#[test]
+fn host_r1_fresh_init_escapes_zero_fixed_point() {
+    for slab in [1usize, 3, 64] {
+        let mut sm = SplitMix64::new(0xF12_0001);
+        let mut params = Params::new(32, slab, Rung::R1, &mut sm);
+        params.seed_fresh(&mut sm);
+        for (name, t) in [
+            ("w_hv", &params.w_hv),
+            ("w_ina", &params.w_ina),
+            ("w_hh", &params.w_hh),
+            ("w_hha", &params.w_hha),
+        ] {
+            assert!(
+                t.alpha.iter().any(|&a| a != 0),
+                "slab={slab} {name}: fresh R1 must have a live scale"
+            );
+        }
+        // The recurrent slabs are anchored, so EVERY slab is live at every lawful
+        // slab width (the input rows may legitimately contain zero slabs).
+        for (name, t) in [("w_hh", &params.w_hh), ("w_hha", &params.w_hha)] {
+            assert!(
+                t.alpha.iter().all(|&a| a != 0),
+                "slab={slab} {name}: every anchored recurrent slab must be live"
+            );
+        }
+        let mut h = vec![0.0f32; 32];
+        for &b in FIXTURE {
+            h = eval::next_state(&params, &h, b);
+        }
+        assert!(h.iter().any(|&v| v != 0.0), "slab={slab}: fresh R1 state must ignite");
+        assert!(h.iter().all(|v| v.is_finite()), "slab={slab}: state must stay finite");
+    }
+}
+
+/// GPU twin of the int8 state floor: K9 must store the same floored alpha as the
+/// host state_writeback for a tiny nonzero state, and the next K0 load must see it.
+#[test]
+fn gpu_int8_state_scale_floor_matches_host() {
+    let _serial = gpu_serial();
+    let Some(gpu) = gpu_or_skip() else { return };
+    let seed = 0xF12_0004;
+    let mut sm = SplitMix64::new(seed);
+    let params = Params::new(32, 64, Rung::R0, &mut sm); // zero core: h_new = 0.05
+    let mut exec = Exec::new(32, 14);
+    exec.state = StateMatter::Int8Sr;
+    exec.h = vec![0.1f32; 32];
+    let (hq, _rel) = state_writeback(&exec.h, StateMatter::Int8Sr, &mut ChaCha8::from_u64_seed(seed));
+    exec.h_q = hq;
+    let mut adam = AdamMoments::new(param_count(32));
+    let mut step_rng = ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
+    let mut ge = GpuEngine::new(gpu, &params, &exec, &adam, &mut step_rng);
+    let rng_w = rng_window_words(ge.params_count, ge.n);
+    ge.engine_step_deferred(WritebackRule::SR, true, 0.0, 100.0, 0, 0, 1, 0, rng_w);
+    let (_params_f, exec_f) = ge.sync_to_host(&mut adam);
+    assert!(exec_f.h.iter().all(|&v| v.abs() < 0.124), "test setup must stay in the floor regime");
+    let (want, _rel) = state_writeback(&exec_f.h, StateMatter::Int8Sr, &mut ChaCha8::from_u64_seed(seed));
+    assert_eq!(exec_f.h_q.len(), 32 + 1, "int8 state wire length");
+    assert_eq!(exec_f.h_q[32], 0x01, "K9 must floor a tiny nonzero state slab");
+    assert_eq!(exec_f.h_q[32..], want[32..], "K9 alpha must match host state_writeback");
+}
+
+/// R0 non-regression: seed_fresh is exactly the historical seed_input_rows(0.05)
+/// path, so the default CLI stream and every R0 golden stay byte-identical.
+#[test]
+fn host_fresh_init_r0_matches_legacy_seed_input_rows() {
+    let mut sm_a = SplitMix64::new(0xF12_0002);
+    let mut a = Params::new(32, 64, Rung::R0, &mut sm_a);
+    a.seed_input_rows(&mut sm_a, 0.05);
+
+    let mut sm_b = SplitMix64::new(0xF12_0002);
+    let mut b = Params::new(32, 64, Rung::R0, &mut sm_b);
+    b.seed_fresh(&mut sm_b);
+
+    for (name, ta, tb) in [
+        ("w_hv", &a.w_hv, &b.w_hv),
+        ("w_ina", &a.w_ina, &b.w_ina),
+        ("w_hh", &a.w_hh, &b.w_hh),
+        ("w_hha", &a.w_hha, &b.w_hha),
+        ("w_out", &a.w_out, &b.w_out),
+    ] {
+        assert_eq!(ta.codes, tb.codes, "{name}: R0 codes must match legacy init");
+        assert_eq!(ta.alpha, tb.alpha, "{name}: R0 alphas must match legacy init");
+    }
+    assert_eq!(a.b, b.b, "b must match legacy init");
+    assert_eq!(a.b_out, b.b_out, "b_out must match legacy init");
+}
+
+/// Int8 state scale floor: a tiny nonzero slab must not quantize to alpha=0 (which
+/// would erase recurrent memory), while a true zero slab stays alpha=0/draw-free.
+#[test]
+fn host_int8_state_scale_floor_preserves_tiny_nonzero_slabs() {
+    let mut h = vec![0.0f32; STATE_SLAB];
+    h[0] = 0.1;
+    let mut rng = ChaCha8::from_u64_seed(0xF12_0003);
+    let (bytes, rel) = state_writeback(&h, StateMatter::Int8Sr, &mut rng);
+    assert_eq!(bytes[STATE_SLAB], 0x01, "tiny nonzero slab floors to e4m3 2⁻⁹");
+    assert_eq!(rng.true_draws(), STATE_SLAB as u64, "floored slab consumes one draw/scalar");
+    let mut out = vec![0.0f32; STATE_SLAB];
+    state_dequant(&bytes, STATE_SLAB, StateMatter::Int8Sr, &mut out);
+    assert!(out.iter().any(|&v| v != 0.0), "floored slab must dequantize nonzero");
+    assert!(rel < 1.0, "floored slab must not report total erasure (rel={rel})");
+
+    let zero = vec![0.0f32; STATE_SLAB];
+    let mut rng0 = ChaCha8::from_u64_seed(0xF12_0003);
+    let (zbytes, _zrel) = state_writeback(&zero, StateMatter::Int8Sr, &mut rng0);
+    assert_eq!(zbytes[STATE_SLAB], 0x00, "true zero slab keeps alpha=0");
+    assert_eq!(rng0.true_draws(), 0, "true zero slab stays draw-free");
 }
 
 /// LAW 6 arm — UTF-8 continuation mask on the host: leads pend exactly 1/2/3 continuations,

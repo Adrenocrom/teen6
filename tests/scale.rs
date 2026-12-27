@@ -774,3 +774,66 @@ fn cli_scale_end_to_end_n1024() {
     assert!(out_str.contains("tick 0"), "one eval tick for a < weval stream: {out_str}");
     assert!(out_str.contains("CE NaN"), "held region < burn 2^12 ⇒ CE NaN (burn law): {out_str}");
 }
+
+// ---------------------------------------------------------------------------
+// Wide-row changed-byte accounting — the retired 256-entry snapshots truncated
+// R1/R2 hh/hha counts at cols=1025. n=1088 crosses that boundary; slab=3 also
+// splits packed R2 bytes across slab boundaries.
+// ---------------------------------------------------------------------------
+
+fn wb_changes_wide_arm(gpu: Gpu, rung: Rung, slab: usize) {
+    eprintln!("wb-wide: start {rung:?}/slab={slab}");
+    let n = 1024usize;
+    let seed = 0xB16_0001;
+    let mut sm = SplitMix64::new(seed);
+    let mut params = Params::new(n, slab, rung, &mut sm);
+    params.seed_fresh(&mut sm);
+    let exec = Exec::new(n, 14);
+    let mut adam = AdamMoments::new(param_count(n));
+    // Zero gradients (h starts at zero) + unit moments ⇒ every weight moves by
+    // ~eta, so every hh/hha code byte changes deterministically.
+    adam.m.fill(1.0);
+    adam.v.fill(1.0);
+    let mut step_rng = ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
+    let mut ge = teen6::gpu::engine::GpuEngine::new(gpu, &params, &exec, &adam, &mut step_rng);
+    let pre_hh = params.w_hh.codes.clone();
+    let pre_hha = params.w_hha.codes.clone();
+    let rng_w = rng_window_words(ge.params_count, ge.n);
+    ge.engine_step_deferred(WritebackRule::SR, true, 1.0, 100.0, 0, 1, 1, 0, rng_w);
+    eprintln!("wb-wide: stepped {rung:?}/slab={slab}");
+    let rows = ge.replay_deferred_rows(0, 1, 1, &[1], &mut |_i, _ce| {});
+    eprintln!("wb-wide: replayed {rung:?}/slab={slab}");
+    let (post, _exec_f) = ge.sync_to_host(&mut adam);
+    eprintln!("wb-wide: synced {rung:?}/slab={slab}");
+    let changed = |a: &[u8], b: &[u8]| -> u64 {
+        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count() as u64
+    };
+    let want_hh = changed(&pre_hh, &post.w_hh.codes);
+    let want_hha = changed(&pre_hha, &post.w_hha.codes);
+    assert!(want_hh > 0 && want_hha > 0, "{rung:?}/slab={slab}: test must move hh/hha codes");
+    assert_eq!(rows[0][258] as u64, want_hh, "{rung:?}/slab={slab}: hh changed-byte count");
+    assert_eq!(rows[0][259] as u64, want_hha, "{rung:?}/slab={slab}: hha changed-byte count");
+    let row_sum: u64 = rows[0][256..263].iter().map(|&v| u64::from(v)).sum();
+    assert_eq!(ge.wb_changes, row_sum, "{rung:?}/slab={slab}: replayed wb_changes total");
+}
+
+#[test]
+fn gpu_wb_changes_wide_rows_r1_n1088() {
+    let _serial = gpu_serial();
+    let Some(gpu) = gpu_or_skip() else { return };
+    wb_changes_wide_arm(gpu, Rung::R1, 64);
+}
+
+#[test]
+fn gpu_wb_changes_wide_rows_r2_n1088() {
+    let _serial = gpu_serial();
+    let Some(gpu) = gpu_or_skip() else { return };
+    wb_changes_wide_arm(gpu, Rung::R2, 64);
+}
+
+#[test]
+fn gpu_wb_changes_wide_rows_r2_slab3_n1088() {
+    let _serial = gpu_serial();
+    let Some(gpu) = gpu_or_skip() else { return };
+    wb_changes_wide_arm(gpu, Rung::R2, 3);
+}

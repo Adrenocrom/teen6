@@ -40,7 +40,14 @@ pub fn state_writeback(h: &[f32], matter: StateMatter, rng: &mut ChaCha8) -> (Ve
                 for v in &h[lo..hi] {
                     mx = mx.max(v.abs());
                 }
-                let a = fp8_e4m3_encode(mx / 127.0);
+                let mut a = fp8_e4m3_encode(mx / 127.0);
+                // Positive-underflow floor: e4m3's smallest subnormal is 2⁻⁹, so
+                // mx/127 below 2⁻¹⁰ (mx ≲ 0.124) would otherwise encode to zero and
+                // erase an ordinary early-training state slab. Keep true zero slabs
+                // at alpha=0 (and draw-free); lift only nonzero slabs to 0x01.
+                if a == 0 && mx > 0.0 {
+                    a = 0x01;
+                }
                 let af = fp8_e4m3_decode(a);
                 alphas[s] = a;
                 for k in lo..hi {

@@ -597,7 +597,7 @@ fn train_run(
         device_pregate(nh, slab, gpu.device.limits().max_buffer_size)?;
         let mut sm = SplitMix64::new(seed);
         let mut params_new = Params::new(nh, slab, matter_rung, &mut sm);
-        params_new.seed_input_rows(&mut sm, 0.05);
+        params_new.seed_fresh(&mut sm);
         let mut exec_new = Exec::new(nh, 14);
         exec_new.state = state_rung;
         let np = param_count(nh);
