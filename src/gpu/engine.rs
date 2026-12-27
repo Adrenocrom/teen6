@@ -915,6 +915,9 @@ impl GpuEngine {
         Params {
             nh: n,
             slab: self.slab,
+            layers: 1,
+            mixed_rungs: false,
+            deep: None,
             w_hv: crate::matter::WTensor::new(n, VOCAB, self.slab, self.rung),
             w_hh: crate::matter::WTensor::new(n, n, self.slab, self.rung),
             w_ina: crate::matter::WTensor::new(n, VOCAB, self.slab, self.rung),

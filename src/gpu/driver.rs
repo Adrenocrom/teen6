@@ -55,6 +55,33 @@ pub fn progress_line(t: u64, target: u64, ce: f32, ce_ema: f32, rate: f64, eta_s
 }
 
 pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::TrainReport, TrainFail> {
+    train_stream_gpu_ex(cfg, crate::config::DeepOptions::default())
+}
+
+/// Extended entry point: the legacy `TrainCfg` plus the deep-stack options
+/// (more_depth.md). `train_stream_gpu` is the legacy-compatible wrapper.
+pub fn train_stream_gpu_ex(
+    cfg: crate::config::TrainCfg,
+    deep: crate::config::DeepOptions,
+) -> Result<crate::config::TrainReport, TrainFail> {
+    if deep.layers == 0 || deep.layers > 64 {
+        return Err(TrainFail::Usage(format!(
+            "--layers: must be in 1..=64 (a stack of minGRU blocks); got {}",
+            deep.layers
+        )));
+    }
+    if deep.chunk == 0 || deep.chunk > 4096 {
+        return Err(TrainFail::Usage(format!(
+            "--chunk: must be in 1..=4096 (bytes per BPTT chunk/update); got {}",
+            deep.chunk
+        )));
+    }
+    if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
+        return Err(TrainFail::Usage(
+            "--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)"
+                .to_string(),
+        ));
+    }
     let Some(gpu) = pollster::block_on(Gpu::try_new()) else {
         return Err(TrainFail::NoAdapter);
     };
@@ -62,6 +89,23 @@ pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::T
         Ok(bytes) => bytes,
         Err(e) => return Err(TrainFail::Io(e)),
     };
+    // Deep-stack dispatch (more_depth.md): a fresh --layers > 1 run, or a resume
+    // whose savefile carries section 26, goes to the deep driver. A --layers 1
+    // resume of a deep file is routed there too so the shape mismatch is
+    // reported as an integrity failure (exit 3), not silently re-shaped.
+    let mut is_deep = deep.layers > 1;
+    if !is_deep {
+        if let Some(path) = cfg.resume.as_ref() {
+            if let Ok(bytes) = std::fs::read(path) {
+                if matches!(crate::savefile::peek_layers(&bytes), Ok(Some(_))) {
+                    is_deep = true;
+                }
+            }
+        }
+    }
+    if is_deep {
+        return crate::gpu::deep_driver::train_stream_gpu_deep(gpu, cfg, deep, &source);
+    }
     train_run(gpu, cfg, &source)
 }
 
@@ -76,7 +120,7 @@ pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::T
 /// on CoW/sync filesystems the open/sync is a no-op or fails harmlessly).
 /// On any error the tmp is best-effort removed and the destination is left holding
 /// the PREVIOUS complete artifact.
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
     let write = || -> std::io::Result<()> {
         std::fs::write(&tmp, bytes)?;
@@ -121,7 +165,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// cannot be walked safely (e.g. base `run.snap` renders final artifact `run.snap`
 /// — matching `{file_name}.snap` exactly), so the walk refuses (the final `--save`
 /// artifact carries NO `.snap{N}` suffix and is never a prune candidate either way).
-fn prune_snapshots(base: &str, keep: usize) {
+pub(crate) fn prune_snapshots(base: &str, keep: usize) {
     const SUFFIX: &str = ".snap";
     let base_path = std::path::Path::new(base);
     if base_path.extension().is_none() {
@@ -367,7 +411,7 @@ pub fn resume_stream_start(stream_pos: u64, cap: u64) -> u64 {
     }
 }
 
-fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
+pub(crate) fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
     debug_assert!(t_abs >= 1, "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)");
     if budget == 0 {
         // schedule off: constant — the pure-function arm the bit-identity law points at.

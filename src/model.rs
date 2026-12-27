@@ -22,6 +22,14 @@ impl AdamMoments {
 pub struct Params {
     pub nh: usize,
     pub slab: usize,
+    /// Number of minGRU blocks. 1 = the legacy single-layer model (the fields
+    /// below); >= 2 = the deep pre-RMSNorm residual stack in `deep`.
+    pub layers: usize,
+    /// Mixed-rung law (more_depth.md idea 3): embedding, output head and norm
+    /// parameters stay R0/fp16 while the large middle matrices run R1/int8.
+    pub mixed_rungs: bool,
+    /// The deep stack. `None` for the legacy one-layer model.
+    pub deep: Option<DeepParams>,
     pub w_hv: WTensor,
     pub w_hh: WTensor,
     pub w_ina: WTensor,
@@ -44,6 +52,9 @@ impl Params {
         Self {
             nh,
             slab,
+            layers: 1,
+            mixed_rungs: false,
+            deep: None,
             w_hv,
             w_hh: WTensor::new(nh, nh, slab, rung),
             w_ina,
@@ -129,10 +140,188 @@ impl Params {
     }
 }
 
+/// One pre-RMSNorm residual minGRU block of the deep stack (more_depth.md idea 1).
+/// All four matrices are n×n: the block input is the previous block's residual
+/// stream (an n-vector), so there is no byte-column special case here.
+#[derive(Clone)]
+pub struct DeepLayer {
+    pub w_in_c: WTensor,
+    pub w_in_g: WTensor,
+    pub w_rec_c: WTensor,
+    pub w_rec_g: WTensor,
+    pub b: Vec<u16>,
+    pub norm_g: Vec<u16>,
+}
+
+/// The deep model: byte embedding -> L pre-RMSNorm residual minGRU blocks ->
+/// final RMSNorm -> output head. `embed` is the n×256 input embedding (R0 under
+/// the mixed-rung law); `w_out` is the 256×n output head (always R0, like the
+/// legacy readout).
+#[derive(Clone)]
+pub struct DeepParams {
+    pub nh: usize,
+    pub slab: usize,
+    pub layers: usize,
+    pub mixed_rungs: bool,
+    pub embed: WTensor,
+    pub blocks: Vec<DeepLayer>,
+    pub out_norm_g: Vec<u16>,
+    pub w_out: WTensor,
+    pub b_out: Vec<u16>,
+}
+
+/// Exact parameter count of the deep stack:
+/// embed 256n + L·(4n² + 2n) + out_norm n + w_out 256n + b_out 256.
+pub fn deep_param_count(nh: usize, layers: usize) -> u64 {
+    let n = nh as u128;
+    let l = layers as u128;
+    let pc = 256 * n + l * (4 * n * n + 2 * n) + n + 256 * n + 256;
+    u64::try_from(pc).unwrap_or(u64::MAX)
+}
+
+fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: bool) {
+    let mut row = vec![0.0f32; t.cols];
+    for r in 0..t.rows {
+        for j in 0..t.cols {
+            row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
+        }
+        if anchor {
+            // Same e4m3-underflow anchor law as Params::seed_fresh: one ±σ
+            // anchor per slab keeps every R1 slab above the scale floor.
+            for s in 0..t.nslab {
+                let j = s * t.slab;
+                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+            }
+        }
+        t.quantize_row(r, &row);
+    }
+}
+
+fn seed_for_rung(rung: Rung) -> (f32, bool) {
+    match rung {
+        Rung::R0 => (0.05, false),
+        Rung::R1 => (0.25, true),
+        Rung::R2 => (0.05, true),
+    }
+}
+
+impl DeepLayer {
+    fn new(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+        let (sigma, anchor) = seed_for_rung(rung);
+        let mut w_in_c = WTensor::new(nh, nh, slab, rung);
+        let mut w_in_g = WTensor::new(nh, nh, slab, rung);
+        let mut w_rec_c = WTensor::new(nh, nh, slab, rung);
+        let mut w_rec_g = WTensor::new(nh, nh, slab, rung);
+        seed_tensor_fresh(&mut w_in_c, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_in_g, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_rec_c, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_rec_g, rng, sigma, anchor);
+        Self {
+            w_in_c,
+            w_in_g,
+            w_rec_c,
+            w_rec_g,
+            b: vec![0u16; nh],
+            norm_g: vec![crate::matter::f16_code(1.0); nh],
+        }
+    }
+}
+
+impl DeepParams {
+    pub fn new(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        rng: &mut SplitMix64,
+    ) -> Self {
+        // Mixed rungs (more_depth.md idea 3): embedding + output head + norms in
+        // R0/fp16, the large middle matrices in R1/int8. Without the flag every
+        // matrix uses the requested matter rung (the output head stays R0, the
+        // legacy readout law).
+        let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
+        let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
+        let (embed_sigma, embed_anchor) = seed_for_rung(embed_rung);
+        let mut embed = WTensor::new(nh, VOCAB, slab, embed_rung);
+        seed_tensor_fresh(&mut embed, rng, embed_sigma, embed_anchor);
+        let mut blocks = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            blocks.push(DeepLayer::new(nh, slab, mid_rung, rng));
+        }
+        let mut b_out = vec![0u16; VOCAB];
+        for b in b_out.iter_mut() {
+            let mag = (crate::u::LN_1E3
+                + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3))
+                .exp();
+            let v = if rng.next_f32_unit() < 0.5 { -(mag as f32) } else { mag as f32 };
+            *b = crate::matter::f16_code(v);
+        }
+        Self {
+            nh,
+            slab,
+            layers,
+            mixed_rungs,
+            embed,
+            blocks,
+            out_norm_g: vec![crate::matter::f16_code(1.0); nh],
+            w_out: WTensor::new(VOCAB, nh, slab, Rung::R0),
+            b_out,
+        }
+    }
+
+    pub fn param_count(&self) -> u64 {
+        deep_param_count(self.nh, self.layers)
+    }
+}
+
+impl Params {
+    /// Construct a deep model. The legacy tensor fields are zero-sized shells:
+    /// the deep stack owns every parameter (savefile section 26).
+    pub fn new_deep(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        rng: &mut SplitMix64,
+    ) -> Self {
+        let deep = DeepParams::new(nh, slab, layers, rung, mixed_rungs, rng);
+        let dummy = |r: Rung| WTensor::new(0, 0, slab, r);
+        Self {
+            nh,
+            slab,
+            layers,
+            mixed_rungs,
+            deep: Some(deep),
+            w_hv: dummy(rung),
+            w_hh: dummy(rung),
+            w_ina: dummy(rung),
+            w_hha: dummy(rung),
+            w_out: dummy(Rung::R0),
+            b: Vec::new(),
+            b_out: Vec::new(),
+        }
+    }
+
+    /// The parameter count the optimizer/RNG window must cover.
+    pub fn param_count(&self) -> u64 {
+        match &self.deep {
+            Some(d) => d.param_count(),
+            None => param_count(self.nh),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Exec {
     pub h: Vec<f32>,
     pub h_q: Vec<u8>,
+    /// Per-layer recurrent states for the deep stack (empty for legacy).
+    pub h_layers: Vec<Vec<f32>>,
+    /// Per-layer quantized state payloads for the deep stack (empty for legacy
+    /// or fp32 state).
+    pub h_q_layers: Vec<Vec<u8>>,
     pub state: StateMatter,
     pub m_freq: Vec<i32>,
     pub n_tokens: u64,
@@ -158,6 +347,8 @@ impl Exec {
         Self {
             h: vec![0.0; nh],
             h_q: Vec::new(),
+            h_layers: Vec::new(),
+            h_q_layers: Vec::new(),
             state: StateMatter::Fp32,
             m_freq: vec![0; 256],
             n_tokens: 0,

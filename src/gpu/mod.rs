@@ -1,5 +1,8 @@
 pub mod pack;
+pub mod deep_pack;
 pub mod engine;
+pub mod deep_engine;
+pub mod deep_driver;
 pub mod driver;
 
 pub use pack::{build_layout, unpack_param_bytes, Layout, Packed};
@@ -8,8 +11,11 @@ pub mod shaders {
     pub const RNG_WGSL: &str = include_str!("shaders/rng.wgsl");
     pub const CODEC_LIB_WGSL: &str = include_str!("shaders/codec_lib.wgsl");
     pub const ENGINE_WGSL: &str = include_str!("shaders/engine.wgsl");
+    pub const DEEP_WGSL: &str = include_str!("shaders/deep.wgsl");
     pub const ENGINE_MODULE_WGSL: &str =
         concat!(include_str!("shaders/codec_lib.wgsl"), include_str!("shaders/engine.wgsl"));
+    pub const DEEP_MODULE_WGSL: &str =
+        concat!(include_str!("shaders/codec_lib.wgsl"), include_str!("shaders/deep.wgsl"));
 }
 
 use wgpu::util::DeviceExt;

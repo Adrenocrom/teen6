@@ -67,6 +67,8 @@ cargo build --release
 | Term | Meaning |
 |---|---|
 | **hidden** (`n`, `nh`, width) | Size of the recurrent state vector, set by `--hidden` / `-d` (default 512). This is the model width, **not** a layer count. |
+| **layers** | Number of stacked minGRU blocks, set by `--layers` (default 1). `1` is the legacy model; `≥ 2` is the deep pre-RMSNorm residual stack. |
+| **chunk** | Bytes per BPTT chunk / optimizer update for the deep stack, set by `--chunk` (default 1 = online). |
 | **slab** | Quantization group size for weight storage: a run of columns sharing one scale (default 64). It is **not** a layer or a context window. |
 | **matter rung** | How weights are stored: `R0` = fp16, `R1` = int8 with per-slab scales, `R2` = ternary with per-slab scales. Math is still fp32. |
 | **state rung** | How the recurrent hidden state is stored in the savefile: `fp32` uses no quantized `h_q` payload, while `fp16`/`int8` add one with stochastic rounding. The savefile also carries the fp32 state vector, so quantized state rungs add `h_q` bytes rather than replacing that fp32 copy; math is still fp32. |
@@ -161,6 +163,33 @@ At this width, one savefile+sidecar pair is about **1.31 GiB**; with
 The token counts above are example run lengths, not a quality ladder; LARGE
 intentionally uses fewer tokens.
 
+### DEEP — stacked pre-RMSNorm residual minGRU
+
+```sh
+target/release/teen6 train \
+  --source shakespeare.txt \
+  --hidden 256 --slab 64 --layers 4 --chunk 16 --mixed-rungs \
+  --matter-rung R0 --state-rung fp32 \
+  --max-tokens 32768 \
+  --save deep.bin
+```
+
+`--layers N` (N ≥ 2) selects the deep stack from `more_depth.md`:
+
+- byte embedding → N pre-RMSNorm residual minGRU blocks → final RMSNorm → output head;
+- each block is `x = x + minGRU(RMSNorm(x))`, and the block's recurrent state is the minGRU state;
+- `--chunk C` runs BPTT over C bytes and performs **one Adam/SR update per chunk** (`C = 1` is the online limit). Activations for every (byte, layer) are kept for the backward pass, which is the VRAM cost the depth notes warn about;
+- `--mixed-rungs` keeps the embedding, output head and norm parameters in R0/fp16 while the large middle matrices run R1/int8;
+- deep savefiles carry section 26 (`TEENV600`); legacy one-layer savefiles are unchanged and still load.
+
+For hidden width `n` and `L` blocks the exact deep parameter count is:
+
+```
+P(n,L) = 4L n^2 + (2L + 513) n + 256
+```
+
+Deep `eval` and `gen` are host-only walks over the same stack, exactly like the legacy model.
+
 ### Size reference
 
 For hidden width `n`, the exact parameter count is:
@@ -190,9 +219,10 @@ Byte counts are exact for the listed configuration; human-readable units are
 rounded. Other matter/state rungs change the savefile size; the sidecar size
 depends only on `P(n)`.
 
-There are **no layer, head, or context-window presets**: teen6 has one recurrent
-layer, and `--slab` only controls quantization grouping. The hard width ceiling
-is `--hidden 46148` (the u32 RNG draw-stream ceiling), but that is an arithmetic
+There are **no head or context-window presets**: `--slab` only controls
+quantization grouping. The legacy model has one recurrent layer; `--layers N`
+(N ≥ 2) is the deep stack described above. The hard width ceiling is
+`--hidden 46148` (the u32 RNG draw-stream ceiling), but that is an arithmetic
 bound, **not a practical target**. The train pre-gate also refuses widths whose
 Adam or RNG-window buffers exceed the device's `max_buffer_size`, often at a much
 smaller width.
@@ -214,6 +244,9 @@ smaller width.
 |---|---|---|
 | `--hidden N`, `-d N` | `512` | Integer ≥ 1. Train pre-gate: ≤ 46148 and within the device's `max_buffer_size`. |
 | `--slab N` | `64` | `u32` in `1..=256`. Quantization group size, not a layer count. |
+| `--layers N` | `1` | Integer in `1..=64`. Number of stacked pre-RMSNorm residual minGRU blocks. `1` is the legacy single-layer model; `≥ 2` selects the deep stack (more_depth.md). |
+| `--chunk N` | `1` | Integer in `1..=4096`. Bytes per BPTT chunk / optimizer update for the deep stack. `1` is online per-byte learning; `> 1` requires `--layers ≥ 2`. |
+| `--mixed-rungs` | off | Boolean flag (no value). Deep stack only: embedding, output head and norm parameters stay R0/fp16 while the large middle matrices run R1/int8. Requires `--layers ≥ 2`. |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
 
@@ -391,7 +424,8 @@ Common issues:
   savefile and sidecar together; a missing sidecar is an I/O error (exit 2).
 - **Resume mismatch (exit 3):** repeat the saved `--hidden`, `--slab`,
   `--matter-rung`, and `--state-rung`. Sidecar/savefile shape or counter
-  mismatches are also integrity failures.
+  mismatches are also integrity failures. For a deep savefile also repeat
+  `--layers` and `--mixed-rungs`.
 - **Corrupt savefile (exit 3):** bad magic, checksum mismatch, truncation,
   unknown sections, and legacy `THZ0` / `WLAD` / `YNGM` / `VB01` tails are
   refused, not ignored.
@@ -431,6 +465,7 @@ precedence.
 cargo test --test laws --release      # 23 benches: 15 host, 8 GPU
 cargo test --test scale --release
 cargo test --test big_scale --release
+cargo test --test deep_smoke --release  # deep stack: host + GPU smoke/parity/learning
 ```
 
 GPU benches skip cleanly when no adapter is available; host benches always run.
@@ -493,3 +528,31 @@ that verifies them. These nine laws are the implementation contract.
 9. **Adam constants.** The Adam bias-correction constants (`ADAM_B1` /
    `ADAM_B2`, `GAMMA_CAND = 2/3`) live in the kernel uni table and mirror
    `src/config.rs` — never changed in one place alone.
+
+### Deep-stack contract (more_depth.md)
+
+`--layers N` (N ≥ 2) selects a separate, descriptor-driven engine; the legacy
+one-layer path above is unchanged.
+
+- **Architecture.** Byte embedding → N pre-RMSNorm residual minGRU blocks →
+  final RMSNorm → output head. Each block is `x = x + minGRU(RMSNorm(x))`; the
+  block's recurrent state is the minGRU state. Norm scales are trained fp16
+  parameters.
+- **Chunked BPTT.** `--chunk C` forwards C bytes with per-(byte, layer)
+  activations, backpropagates in reverse while carrying the recurrent-state
+  gradient, then performs **one** Adam update and **one** SR writeback. Gradients
+  are averaged over the chunk, so the learning-rate meaning is chunk-size
+  independent. `C = 1` is the online limit.
+- **Mixed rungs.** `--mixed-rungs` stores the embedding, output head and norm
+  parameters in R0/fp16 and the large middle matrices in R1/int8. Without the
+  flag every matrix uses `--matter-rung` (the output head stays R0).
+- **RNG window.** Capacity is `deep_param_count(n,L) + L·n` words; the cursor
+  advances by the actual per-chunk draw total, with the same u32 reseat law as
+  the legacy driver.
+- **Savefile.** Deep models are TEENV600 section 26 (self-describing tensors,
+  per-layer states and quantized state payloads). Legacy sections 20–25 are
+  omitted; legacy savefiles without section 26 load exactly as before.
+- **Library entry point.** `train_stream_gpu(cfg)` keeps its legacy signature
+  and behavior. Deep runs use `train_stream_gpu_ex(cfg, DeepOptions { layers,
+  chunk, mixed_rungs })`; `DeepOptions::default()` is the legacy one-layer
+  online configuration.

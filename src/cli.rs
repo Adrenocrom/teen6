@@ -20,12 +20,12 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
-    "--source", "--max-tokens", "--heldout-frac", "--hidden", "-d", "--slab", "--seed",
-    "--save-every", "--eta-core", "--eta-out-factor", "--matter-rung", "--state-rung", "--save",
-    "--keep-snapshots", "--resume", "--budget",
+    "--source", "--max-tokens", "--heldout-frac", "--hidden", "-d", "--slab", "--layers",
+    "--chunk", "--mixed-rungs", "--seed", "--save-every", "--eta-core", "--eta-out-factor",
+    "--matter-rung", "--state-rung", "--save", "--keep-snapshots", "--resume", "--budget",
 ];
 
 const EVAL_FLAGS: &[&str] = &["--load", "--source", "--heldout-frac"];
@@ -50,6 +50,10 @@ fn value_slot_ok(v: &str) -> bool {
     !v.starts_with('-') || v.parse::<f64>().is_ok()
 }
 
+fn is_bool_flag(verb: &str, tok: &str) -> bool {
+    verb == "train" && tok == "--mixed-rungs"
+}
+
 fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
     let table = verb_flags(verb);
     let mut i = 0usize;
@@ -62,6 +66,10 @@ fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
         if !table.contains(&tok) {
             eprintln!("unknown flag: {tok} (teen6 {verb})");
             return Err(1);
+        }
+        if is_bool_flag(verb, tok) {
+            i += 1;
+            continue;
         }
         match args.get(i + 1) {
             None => {
@@ -230,6 +238,7 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         gen_temp: None,
         gen_seed: None,
     };
+    let mut deep = crate::config::DeepOptions::default();
     if let Some(v) = argv.value("--max-tokens") {
         cfg.max_tokens = pnum::<u64>("--max-tokens", &v, "an unsigned 64-bit integer")?;
         if cfg.max_tokens == 0 {
@@ -264,6 +273,29 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             eprintln!("--slab: must be ≤ 256 (the R1/R2 writeback trit scratch is a fixed array<u32, 256>); got {slab}");
             return Err(1);
         }
+    }
+    if let Some(v) = argv.value("--layers") {
+        let n = pnum::<usize>("--layers", &v, "an unsigned integer")?;
+        if n == 0 || n > 64 {
+            eprintln!("--layers: must be in 1..=64 (a stack of minGRU blocks); got {n}");
+            return Err(1);
+        }
+        deep.layers = n;
+    }
+    if let Some(v) = argv.value("--chunk") {
+        let n = pnum::<usize>("--chunk", &v, "an unsigned integer")?;
+        if n == 0 || n > 4096 {
+            eprintln!("--chunk: must be in 1..=4096 (bytes per BPTT chunk/update); got {n}");
+            return Err(1);
+        }
+        deep.chunk = n;
+    }
+    if argv.args.iter().any(|a| a == "--mixed-rungs") {
+        deep.mixed_rungs = true;
+    }
+    if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
+        eprintln!("--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)");
+        return Err(1);
     }
     if let Some(v) = argv.value("--seed") {
         cfg.seed = pnum::<u64>("--seed", &v, "an unsigned 64-bit integer")?;
@@ -319,7 +351,7 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         eprintln!("--save-every: refused — the snapshot cadence needs a --save PATH base name");
         return Err(1);
     }
-    match crate::gpu::driver::train_stream_gpu(cfg) {
+    match crate::gpu::driver::train_stream_gpu_ex(cfg, deep) {
         Ok(rep) => {
             println!(
                 "tokens={} ce_window={:.6} wall_secs={:.6} tok_per_sec={:.6} {} {}",
@@ -402,7 +434,10 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
     }
     let held = &corpus[stored..];
     let h1 = crate::vbytes::h1_unigram(held);
-    let ticks = crate::eval::heldout_protocol(&params, held, meta.eval_shift, h1);
+    let ticks = match &params.deep {
+        Some(d) => crate::eval::deep_heldout_protocol(d, held, meta.eval_shift, h1),
+        None => crate::eval::heldout_protocol(&params, held, meta.eval_shift, h1),
+    };
     for t in ticks {
         println!("tick {} CE {:.6} (H1 {:+.6})", t.tick, t.ce, t.delta1);
     }
@@ -465,7 +500,13 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
         },
     };
     let seed = meta.gen_seed ^ chain_term;
-    let out = if exec.h.len() == params.nh {
+    let out = if let Some(d) = &params.deep {
+        if exec.h_layers.len() == d.layers {
+            crate::gen::deep_generate_warm(d, exec.h_layers.clone(), &prompt, len, false, temp, seed)
+        } else {
+            crate::gen::deep_generate(d, &prompt, len, false, temp, seed)
+        }
+    } else if exec.h.len() == params.nh {
         crate::gen::generate_warm(&params, exec.h.clone(), &prompt, len, false, temp, seed)
     } else {
         crate::gen::generate(&params, &prompt, len, false, temp, seed)

@@ -44,6 +44,24 @@ pub struct TrainCfg {
     pub gen_seed: Option<u64>,
 }
 
+/// Deep-stack options (more_depth.md), kept OUT of `TrainCfg` so the legacy
+/// configuration struct stays source-compatible for existing callers.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepOptions {
+    /// Number of stacked minGRU blocks. 1 = legacy single-layer model.
+    pub layers: usize,
+    /// Bytes per BPTT chunk / optimizer update (deep only). 1 = online.
+    pub chunk: usize,
+    /// Mixed rungs: embedding/head/norms R0, middle matrices R1 (deep only).
+    pub mixed_rungs: bool,
+}
+
+impl Default for DeepOptions {
+    fn default() -> Self {
+        Self { layers: 1, chunk: 1, mixed_rungs: false }
+    }
+}
+
 #[derive(Clone)]
 pub struct TrainReport {
     pub tokens: u64,
