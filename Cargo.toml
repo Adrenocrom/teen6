@@ -8,12 +8,15 @@ wgpu = "30"
 pollster = "0.4"
 
 [dev-dependencies]
-# integration tests must block on Gpu::try_new themselves (test crates cannot see the lib's deps)
+# Integration test targets are separate crates: they cannot see the lib's normal
+# dependencies, so the `pollster::block_on` the GPU benches use needs its own entry.
 pollster = "0.4"
 
 [profile.release]
-# panic = "unwind" is REQUIRED: tests/big_scale.rs:405 and tests/scale.rs:403 rely on
-# std::panic::catch_unwind for the frontier-ladder/ceiling probes — "abort" would kill the process.
+# panic = "unwind" is REQUIRED: tests/big_scale.rs, tests/scale.rs,
+# tests/loader_hardening.rs and tests/laws.rs rely on std::panic::catch_unwind for
+# the frontier-ladder/ceiling probes and the total-loader matrix — "abort" would
+# kill the process.
 opt-level = 3
 lto = "thin"
 codegen-units = 1

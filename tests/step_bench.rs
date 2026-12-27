@@ -36,7 +36,7 @@ fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
 
 /// The rng word window ONE engine step consumes, using the driver's exact formula
 /// (src/gpu/driver.rs): min(nblocks·16, cap) = cap exactly, clamped, ≥ 1 (the A1
-/// STREAM-WINDOW law pre-SLICE-SPAN).
+/// STREAM-WINDOW law post-SLICE-SPAN — the 1 << 28 dispatch clamp is RETIRED).
 fn rng_window_words(params_count: u64, n: usize) -> u32 {
     let cap = params_count + n as u64;
     let nblocks = cap.div_ceil(16);

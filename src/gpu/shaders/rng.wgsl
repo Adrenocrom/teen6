@@ -82,6 +82,14 @@ fn double_rounds(w: ptr<function, array<u32, 16>>) {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let draw_start: u32 = uni.draw_start;
     let win_end: u32 = draw_start + uni.count; // host asserts draw_start+count < 2^32
+    if (uni.count == 0u) { return; } // no in-window draw (defensive; host sends >= 1)
+    // M.1(b) THE WRAP-SAFE EXIT: the old test multiplied block_index by 16 in u32,
+    // which wraps for blocks >= 2^28 — in the top band of the u32 cycle wrapped
+    // lanes passed the "past the window" test and wrote far-future ChaCha blocks
+    // into rngd. Compare BLOCK INDICES instead: last_block is the last block with
+    // any in-window draw, block_index grows monotonically across chunk-passes, so
+    // `>` is the exact loop exit (the same comparison shape k_rng_folded uses).
+    let last_block: u32 = (draw_start + uni.count - 1u) / 16u;
     // SLICE-SPAN LAW: the dispatcher launches exactly uni.w2 workgroups (S_rng ≤ the
     // device's max_compute_workgroups_per_dimension, NEVER n-bound); each chunk-pass
     // covers w2·16 blocks. first_block is the same base for every pass, so the block
@@ -91,10 +99,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var chunk: u32 = 0u;
     loop {
         let block_index: u32 = draw_start / 16u + chunk * span_blocks + gid.x;
-        let my_first_draw: u32 = block_index * 16u;
-        if (my_first_draw >= win_end) {
-            return; // monotone in chunk: past win_end no pass has work — the loop exit
+        if (block_index > last_block) {
+            return; // monotone in chunk: past the last in-window block — the loop exit
         }
+        let my_first_draw: u32 = block_index * 16u; // < 2^32: block_index <= last_block
 
     var st: array<u32, 16>;
     st[0] = C0;

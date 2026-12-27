@@ -21,6 +21,14 @@ pub struct Gpu {
     staging: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
+/// M.4(b) THE STORAGE-BINDING FLOOR: the engine bind group layout declares 33
+/// storage buffers (bindings 0..31 and 33; binding 32 is the Uni uniform), so a
+/// conformant adapter reporting only the Vulkan per-stage minimum (16) cannot
+/// construct it. The old `.max(16)` floor was a stale constant from a smaller
+/// binding set; request the real requirement and refuse narrower adapters with
+/// the documented one-line exit-2 path instead of a fail-fast validation panic.
+pub const ENGINE_STORAGE_BUFFERS: u32 = 33;
+
 impl Gpu {
     pub async fn try_new() -> Option<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -36,9 +44,21 @@ impl Gpu {
         };
         let info = adapter.get_info();
         let info = format!("{} ({:?})", info.name, info.backend);
-        let mut limits = adapter.limits();
+        let adapter_limits = adapter.limits();
+        // M.4(b) GRACEFUL REFUSAL: an adapter below the engine's 33-storage-buffer
+        // requirement cannot build the bind group layout; return None (the
+        // documented exit-2 line) instead of letting request_device/validation
+        // fail into the fail-fast panic hook.
+        if adapter_limits.max_storage_buffers_per_shader_stage < ENGINE_STORAGE_BUFFERS {
+            eprintln!(
+                "gpu: adapter supports {} storage buffers per shader stage, teen6 needs {ENGINE_STORAGE_BUFFERS}; skipping GPU path",
+                adapter_limits.max_storage_buffers_per_shader_stage
+            );
+            return None;
+        }
+        let mut limits = adapter_limits;
         limits.max_storage_buffers_per_shader_stage =
-            limits.max_storage_buffers_per_shader_stage.max(16);
+            limits.max_storage_buffers_per_shader_stage.max(ENGINE_STORAGE_BUFFERS);
         let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("teen6-gpu"),
@@ -355,6 +375,12 @@ impl RngPipeline {
     }
 
     pub fn dispatch(&self, gpu: &Gpu, key: &[u32; 8], draw_start: u64, count: u32, out_buf: &wgpu::Buffer) {
+        // S-8.3 THE EMPTY-WINDOW NO-OP: count == 0 has no in-window draw, and the
+        // last_block arithmetic below would underflow at draw_start == 0. The WGSL
+        // side already carries the matching guard; keep the host mirror total.
+        if count == 0 {
+            return;
+        }
         crate::gpu::engine::ensure_stream_window(draw_start, u64::from(count));
         let mut kb = [0u32; 16];
         kb[..8].copy_from_slice(key);
@@ -470,7 +496,7 @@ impl EnginePipelines {
                 label: Some("engine.module (codec_lib + engine.wgsl)"),
                 source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::ENGINE_MODULE_WGSL)),
             });
-        let mut entries = Vec::with_capacity(33);
+        let mut entries = Vec::with_capacity(ENGINE_STORAGE_BUFFERS as usize + 1);
         for b in 0..30u32 {
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding: b,
@@ -581,7 +607,14 @@ impl EnginePipelines {
         let blog_ref = match blog {
             Some(b) => b,
             None => {
-                _blog_keep = Some(gpu.words_buffer(&vec![0u32; 4], "g13.blog.dummy"));
+                // n.4 THE DUMMY-LOG LAW: k_cursor_log writes a full 272-word row at
+                // `uni.p16` (up to LOG_ROWS_CAP rows), so a 4-word dummy is a
+                // one-dispatch-away OOB trap for any future caller that passes
+                // None. Size it to the whole log slab; no in-tree caller passes
+                // None today, so this is construction-only.
+                let dummy_words =
+                    crate::gpu::engine::LOG_ROWS_CAP * crate::gpu::engine::LOG_ROW_WORDS;
+                _blog_keep = Some(gpu.words_buffer(&vec![0u32; dummy_words], "g13.blog.dummy"));
                 _blog_keep.as_ref().unwrap()
             }
         };

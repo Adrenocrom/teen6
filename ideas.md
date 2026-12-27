@@ -599,3 +599,74 @@ Lion. Memory-shape ⇒ buffer-slot law changes: F-A6/F-A7.
   replication found.
 - The repo's β2 is 0.999, wd=0.01 does not exist in the GPU path (verified
   in-source above) — corrections to earlier session claims.
+
+---
+
+## 8  Review-2 fix wave (2026-12-27) — landed fixes + follow-up suggestions
+
+Landed in this pass (all bit-exact for lawful inputs; final full-suite tally:
+55 passed / 1 failed — the failure is the pre-existing environmental
+`gpu_scale_rung_r2_n1024` radv/amdgpu context loss, which review.md §7 already
+records as known-red):
+
+- **X.1** restored the four comment-only tombstone targets (`tests/_det_pre.rs`,
+  `_recover.rs`, `_scratch_r2.rs`, `big_probe.rs`) so both scratch guards read
+  real files again. The tree is now under git (n.12 is satisfied externally).
+- **M.1(a)** `driver::resume_stream_start` — the cap-aware resume envelope:
+  a restored cursor in the top `cap` draws of the u32 cycle reseats to 0 with
+  the saved key instead of tripping `ensure_stream_window` (exit 101). Pinned
+  host-side by `host_resume_stream_envelope_law`.
+- **M.1(b)** rng.wgsl's slice-span exit now compares block indices
+  (`block_index > last_block`) instead of the wrapping `block_index * 16u`, so
+  far-future blocks can no longer pass the exit test near 2^32.
+- **M.2** savefile (and, symmetrically, opt_ckpt) refuse `slab64 > u32::MAX`
+  before `Params::new`'s unchecked `cols + slab − 1`; pinned by
+  `loader_huge_slab_refused_before_alloc`.
+- **M.3(a)** train/eval each print one stderr note when the trained span reaches
+  the stored carve ("walk CE is (partly) in-sample"); eval side pinned by
+  `cli_eval_carve_overlap_note`. **M.3(b) is deliberately NOT applied** — see
+  S-8.1.
+- **M.4(a)** `--len > 2^28` is a parse refusal (exit 1), not a
+  `Vec::with_capacity` panic; **M.4(b)** the storage-binding floor is now the
+  engine's real 33, with a graceful exit-2 refusal below it.
+- **m.1** Adam `powi` exponent saturates at `i32::MAX` (bit-exact: f32
+  underflow makes every lawful value identical), pinned by
+  `host_adam_bias_correction_saturates`; **m.2** `--heldout-frac` is
+  gated finite/[0,1) at parse in both train and eval; **m.3** the
+  exhausted-stream resume refusal is `<=`; **m.4** the final report divides
+  `target − t0` by session wall time.
+- **m.5** the four previously unpinned laws now have arms: empty-corpus usage
+  refusal (CLI), `stream_pos >= 2^32` (opt_ckpt), duplicate-section-id and
+  tensor exact-end (savefile). **m.6–m.10 / n.1–n.11** doc, comment and
+  exact-end hygiene landed as review.md describes; n.2's raw-word bounds check
+  was extended to `eval_shift`, the s5 `h_q` length, the s6 f32-vec lengths,
+  the s25 b-span length and `plen` (2^32-aliased values can no longer truncate
+  into lawful shapes on 32-bit targets).
+- **S-8.3** `RngPipeline::dispatch` now no-ops on `count == 0` (the host mirror
+  of the WGSL guard), so the `last_block` arithmetic cannot underflow.
+
+Follow-up suggestions (not implemented here):
+
+- **S-8.1 [P1][decision] M.3(b) hard target clamp.** The honesty notes make the
+  in-sample regime visible but do not change it. The hard law
+  `target = min(max_tokens, cut−1)` would make the carve genuinely held out,
+  but it changes the trained byte stream for every corpus ≤ ~262 kB and needs
+  its own documented law change + pin (no existing pin contradicts it). Decide
+  deliberately; do not land it as a quiet fix.
+- **S-8.2 [P2][S] m.10 Option-typed `--budget`.** The text now documents that
+  an explicit `--budget 0` on resume falls back to the stored B, but there is
+  still no way to turn a resumed schedule off. Parse `--budget` as
+  `Option<u64>` (absent → stored precedence; `Some(0)` → schedule off) and
+  thread it through `TrainCfg`/`budget_eff`; update the four test constructors
+  and `resume_absent_budget_uses_sidecar_budget` to distinguish absent from 0.
+- **S-8.4 [P3][S] eval `--heldout-frac` in the README verbs table.** The flag
+  is accepted (and now range-gated) but the table only lists `--source`.
+- **S-8.5 [P2][M] near-ceiling GPU seam test for M.1(b).** Extends F-38: seat
+  the mirror at `2^32 − 2·cap`, run one step, and compare the consumed draws
+  against host ChaCha8 — the wrap defect was invisible to cursor/determinism
+  pins because cursor arithmetic is self-consistent.
+- **S-8.6 [P3][S] nh==0 loader symmetry.** `savefile::load` refuses
+  `nh > MAX_LAWFUL_NH` but not `nh == 0`, while `opt_ckpt::load` refuses both;
+  a crafted nh=0 savefile therefore loads but can never be resumed. Add the
+  `nh64 == 0` arm (no lawful writer emits it — the CLI refuses `--hidden 0`)
+  and a loader_hardening arm.

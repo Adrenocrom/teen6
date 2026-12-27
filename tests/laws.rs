@@ -616,6 +616,105 @@ fn cli_exit_codes_match_contract() {
         .output()
         .expect("spawn teen6");
     assert_eq!(out.status.code(), Some(3), "corrupt savefile must exit 3");
+    // m.2: --heldout-frac NaN/±inf/out-of-range is a parse refusal (the driver's
+    // clamp cannot catch NaN) — exit 1, one line naming the flag.
+    for bad in ["nan", "inf", "2.0", "-5"] {
+        let out = std::process::Command::new(bin)
+            .args(["train", "--source", "unused.txt", "--heldout-frac", bad])
+            .output()
+            .expect("spawn teen6");
+        assert_eq!(out.status.code(), Some(1), "--heldout-frac {bad} must exit 1");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--heldout-frac"),
+            "the refusal names the flag"
+        );
+    }
+    // M.4(a): a --len at the top of the usize range is a parse refusal, not a
+    // Vec::with_capacity panic (exit 101). Needs a valid savefile because cmd_gen
+    // loads before parsing --len.
+    let mut sm = SplitMix64::new(0);
+    let params = Params::new(8, 64, Rung::R0, &mut sm);
+    let exec = Exec::new(8, 14);
+    let meta = EvalMeta { heldout_start: 0, eval_shift: 14, seed_chain: 0, gen_seed: 0, runlog_digest: 0 };
+    let good_load = dir.join("good.bin");
+    std::fs::write(&good_load, savefile::save(&params, &exec, &meta)).expect("write valid savefile");
+    let out = std::process::Command::new(bin)
+        .args(["gen", "--load"])
+        .arg(&good_load)
+        .args(["--len", "18446744073709551615"])
+        .output()
+        .expect("spawn teen6");
+    assert_eq!(out.status.code(), Some(1), "--len usize::MAX must exit 1, not panic");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--len"), "the refusal names the flag");
+    // m.5(a): the empty-corpus usage refusal (reachable only with an adapter —
+    // train_stream_gpu discovers the device first; skip cleanly without one).
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, b"").expect("write empty corpus");
+    let out = std::process::Command::new(bin)
+        .args(["train", "--source"])
+        .arg(&empty)
+        .output()
+        .expect("spawn teen6");
+    match out.status.code() {
+        Some(2) => eprintln!("cli_exit_codes: no adapter — empty-corpus arm skipped"),
+        Some(1) => assert!(
+            String::from_utf8_lossy(&out.stderr).contains("empty corpus"),
+            "the refusal names the empty corpus"
+        ),
+        other => panic!("empty corpus must exit 1 (or 2 without an adapter), got {other:?}"),
+    }
+}
+
+/// M.3(a) THE EVAL-SIDE CARVE-OVERLAP NOTE: when the artifact's trained span
+/// (s7 n_tokens) reaches its stored carve, eval says the walk is (partly)
+/// in-sample; a carve past the trained span stays silent. Host-only (eval is a
+/// host walk), driven through the real argv path.
+#[test]
+fn cli_eval_carve_overlap_note() {
+    let bin = env!("CARGO_BIN_EXE_teen6");
+    let dir = PathBuf::from("target/teen6-laws");
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let corpus = b"the king said to the queen: to be, or not to be.";
+    let src = dir.join("overlap-corpus.txt");
+    std::fs::write(&src, corpus).expect("write corpus");
+    let mut sm = SplitMix64::new(0);
+    let params = Params::new(8, 64, Rung::R0, &mut sm);
+    let mut exec = Exec::new(8, 14);
+    exec.n_tokens = 10;
+    let meta = EvalMeta { heldout_start: 2, eval_shift: 14, seed_chain: 0, gen_seed: 0, runlog_digest: 0 };
+    let load = dir.join("overlap.bin");
+    std::fs::write(&load, savefile::save(&params, &exec, &meta)).expect("write savefile");
+    let out = std::process::Command::new(bin)
+        .args(["eval", "--load"])
+        .arg(&load)
+        .args(["--source"])
+        .arg(&src)
+        .output()
+        .expect("spawn teen6");
+    assert_eq!(out.status.code(), Some(0), "eval exits 0: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("overlaps the trained span") && err.contains("in-sample"),
+        "the overlap note names the in-sample regime: {err:?}"
+    );
+
+    // the non-overlap arm: n_tokens = 1 < heldout_start = 2 → no overlap note.
+    let mut exec2 = Exec::new(8, 14);
+    exec2.n_tokens = 1;
+    let load2 = dir.join("no-overlap.bin");
+    std::fs::write(&load2, savefile::save(&params, &exec2, &meta)).expect("write savefile");
+    let out2 = std::process::Command::new(bin)
+        .args(["eval", "--load"])
+        .arg(&load2)
+        .args(["--source"])
+        .arg(&src)
+        .output()
+        .expect("spawn teen6");
+    assert_eq!(out2.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&out2.stderr).contains("overlaps the trained span"),
+        "a carve past the trained span prints no overlap note"
+    );
 }
 
 /// WAVE-D D.3(2) — THE `--help` PIN (review §5 "-h/--help path: zero pins"):
@@ -760,6 +859,14 @@ fn host_rng_cursor_exact_at_refill_boundaries() {
         let mut s = ChaCha8::from_u64_seed(0xC0FFEE);
         s.skip_words(skip);
         assert_eq!(s.true_draws(), skip, "skip_words({skip}) lands the cursor exactly there");
+        // n.11 THE PRE-READ CURSOR LAW: on a fresh stream (pos = 64, avail = 0)
+        // skip_words takes the refill arm — whole blocks advance the counter and a
+        // nonzero remainder prefills r words, so pos is exactly 64 when skip is a
+        // whole number of blocks and 4·(skip mod 16) otherwise. Assert it BEFORE
+        // the 40 reads below (the post-read formula alone passes for these skips by
+        // modular coincidence and never pins the pre-read arm).
+        let expect_pos = if skip % 16 == 0 { 64 } else { (4 * (skip % 16)) as usize };
+        assert_eq!(s.buf_pos(), expect_pos, "pre-read cursor arithmetic after skip {skip}");
         let tail: Vec<u32> = (0..40).map(|_| s.next_u32()).collect();
         assert_eq!(
             tail,
@@ -805,6 +912,50 @@ assert_eq!(
     assert_eq!(e2, 65, "the read after the exhaustion advanced the cursor by exactly 1 word");
 }
 
+/// M.1(a) THE RESUME-ENVELOPE LAW: a restored cursor seats directly only when the
+/// whole per-step window still fits below 2^32; the top `cap` draws reseat to 0
+/// (the uninterrupted run's next-flush-head behavior), so `set_rng_mirror` can
+/// never trip the ceiling panic on a lawful-shaped sidecar.
+#[test]
+fn host_resume_stream_envelope_law() {
+    let cap = param_count(512) + 512;
+    let ceiling = 1u64 << 32;
+    assert_eq!(driver::resume_stream_start(0, cap), 0, "cursor 0 seats directly");
+    assert_eq!(
+        driver::resume_stream_start(ceiling - cap - 1, cap),
+        ceiling - cap - 1,
+        "one draw below the envelope band seats directly"
+    );
+    assert_eq!(
+        driver::resume_stream_start(ceiling - cap, cap),
+        0,
+        "the first cursor whose full window reaches 2^32 reseats to 0"
+    );
+    assert_eq!(
+        driver::resume_stream_start(ceiling - 1, cap),
+        0,
+        "the top of the cycle reseats to 0"
+    );
+}
+
+/// m.1 THE ADAM BIAS-CORRECTION SATURATION: past 2^31 steps the old
+/// `step_index as i32` wrapped negative and flipped bc1/bc2's sign. The clamped
+/// exponent is bit-identical at the boundary and keeps both corrections finite
+/// and positive; lawful small steps are unchanged.
+#[test]
+fn host_adam_bias_correction_saturates() {
+    use teen6::gpu::engine::adam_bias_corrections;
+    let (bc1, bc2) = adam_bias_corrections(1u64 << 31);
+    let (bc1_max, bc2_max) = adam_bias_corrections(i32::MAX as u64);
+    assert_eq!(bc1.to_bits(), bc1_max.to_bits(), "2^31 saturates to the i32::MAX exponent");
+    assert_eq!(bc2.to_bits(), bc2_max.to_bits(), "2^31 saturates to the i32::MAX exponent");
+    assert!(bc1.is_finite() && bc1 > 0.0, "bc1 stays finite and positive past 2^31");
+    assert!(bc2.is_finite() && bc2 > 0.0, "bc2 stays finite and positive past 2^31");
+    let (bc1_1, bc2_1) = adam_bias_corrections(1);
+    assert_eq!(bc1_1.to_bits(), (1.0f32 - 0.9f32).to_bits(), "step 1 is the exact 1-b1 shape");
+    assert_eq!(bc2_1.to_bits(), (1.0f32 - 0.999f32).to_bits(), "step 1 is the exact 1-b2 shape");
+}
+
 /// WAVE-D D.3(3) — THE DEAD-SHADER-TARGET GUARD (review §5): the tombstone targets
 /// `tests/_det_pre.rs`, `tests/_recover.rs`, `tests/_scratch_r2.rs`,
 /// `tests/big_probe.rs` must stay comment-only ("zero tests" is their DESIGN);
@@ -838,8 +989,9 @@ fn host_scratch_targets_stay_test_free() {
 /// Asserts the SOURCE's law, exactly as the fn is written (fn reads at
 /// driver.rs:~345–395), with every assertion an exact closed form or bit
 /// identity — never a vague range:
-///   • B == 0 arm: PURE CONSTANT — the identical bits of eta_peak at every t
-///     (the default path is bit-identical to the pre-W6 constant path).
+///   • B == 0 arm: the wrapper's constant arm returns its own eta_peak argument
+///     (a sanity check on the exposed arm, NOT a caller pin — the driver's
+///     budget==0 bypass is pinned by the byte-identity benches).
 ///   • (t_abs ≥ 1 debug law): t_abs == 0 panics in debug builds (the
 ///     debug_assert fires — catch_unwind observes exactly that) and returns the
 ///     warm fraction's exact value 0.0 in release (the impossible-value arm the

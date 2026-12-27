@@ -82,6 +82,50 @@ fn crafted_section(id: u32, len_word: u64, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Rebuild a valid artifact with section `want`'s body replaced by `new_body`
+/// (framing, per-section checksum and outer trailer all recomputed), so the
+/// loader reaches the section-level law under test instead of failing framing.
+fn replace_section_body(bytes: &[u8], want: u32, new_body: &[u8]) -> Vec<u8> {
+    let end = bytes.len() - 4;
+    let mut cur = 8usize;
+    let mut out = Vec::new();
+    out.extend_from_slice(&bytes[..8]);
+    while cur < end {
+        let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
+        let l = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap()) as usize;
+        if id == want {
+            out.extend_from_slice(&crafted_section(id, new_body.len() as u64, new_body));
+        } else {
+            out.extend_from_slice(&bytes[cur..cur + 20 + l]);
+        }
+        cur += 20 + l;
+    }
+    let cs = fnv1a32(&out);
+    out.extend_from_slice(&cs.to_le_bytes());
+    out
+}
+
+/// Duplicate one framed section (its checksum stays valid) before the trailer —
+/// the exactly-once law's hostile shape.
+fn duplicate_section(bytes: &[u8], want: u32) -> Vec<u8> {
+    let end = bytes.len() - 4;
+    let mut cur = 8usize;
+    let mut out = Vec::new();
+    out.extend_from_slice(&bytes[..8]);
+    while cur < end {
+        let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
+        let l = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap()) as usize;
+        out.extend_from_slice(&bytes[cur..cur + 20 + l]);
+        if id == want {
+            out.extend_from_slice(&bytes[cur..cur + 20 + l]);
+        }
+        cur += 20 + l;
+    }
+    let cs = fnv1a32(&out);
+    out.extend_from_slice(&cs.to_le_bytes());
+    out
+}
+
 /// The 32-byte s1 header: nh, slab, matter rung, state — 4 × u64 LE.
 fn s1_body(nh: u64, slab: u64, rung: u64, state: u64) -> Vec<u8> {
     let mut b = Vec::new();
@@ -325,5 +369,70 @@ fn cli_truncated_savefile_exits_3_named_cause() {
     assert!(
         err.contains("savefile:"),
         "the refusal line names the cause in the savefile voice: {err:?}"
+    );
+}
+
+/// M.2 THE SLAB-CEILING LAW: an s1 header naming `slab64 ≈ u64::MAX` used to
+/// overflow `Params::new`'s unchecked `cols + slab − 1` inside the loader (debug
+/// panic / release wrap). It is now a RangeViolation BEFORE any allocation — the
+/// huge-slab arm of the loader_hardening matrix.
+#[test]
+fn loader_huge_slab_refused_before_alloc() {
+    let body = s1_body(8, u64::MAX, 0, 0);
+    let file = crafted(crafted_section(1, body.len() as u64, &body));
+    let e = load_err_watched(catch_unwind(AssertUnwindSafe(|| savefile::load(&file))));
+    assert_eq!(
+        e,
+        SaveError::RangeViolation,
+        "slab64 > u32::MAX is a RangeViolation, never an nslab overflow"
+    );
+}
+
+/// m.5(c) THE EXACTLY-ONCE LAW: a duplicate section id (valid framing, valid
+/// per-section checksum, valid outer trailer) is refused, not first-span-wins.
+#[test]
+fn loader_duplicate_section_id_refused() {
+    let file = duplicate_section(&good_bytes(), 8);
+    let e = load_err_watched(catch_unwind(AssertUnwindSafe(|| savefile::load(&file))));
+    assert_eq!(
+        e,
+        SaveError::RangeViolation,
+        "a duplicate section id is a RangeViolation (exactly-once law)"
+    );
+}
+
+/// m.5(d) THE TENSOR EXACT-END LAW: a checksum-valid tensor body with one
+/// trailing byte past codes+alpha is refused (the save builder emits exactly e2,
+/// so every lawful artifact is unchanged).
+#[test]
+fn loader_tensor_trailing_bytes_refused() {
+    let good = good_bytes();
+    let (s, e) = body_span(&good, 20);
+    let mut body = good[s..e].to_vec();
+    body.push(0xAA);
+    let file = replace_section_body(&good, 20, &body);
+    let err = load_err_watched(catch_unwind(AssertUnwindSafe(|| savefile::load(&file))));
+    assert_eq!(
+        err,
+        SaveError::RangeViolation,
+        "trailing bytes past a tensor section's codes+alpha are a RangeViolation"
+    );
+}
+
+/// n.2 (extended) THE EVAL-SHIFT RANGE LAW: a wire value of 2^32+14 would
+/// truncate to the lawful shift 14 through `as u32`; the raw-word [1,63] check
+/// refuses it before the cast.
+#[test]
+fn loader_eval_shift_wide_refused() {
+    let good = good_bytes();
+    let (s, e) = body_span(&good, 7);
+    let mut body = good[s..e].to_vec();
+    body[24..32].copy_from_slice(&((1u64 << 32) + 14).to_le_bytes());
+    let file = replace_section_body(&good, 7, &body);
+    let err = load_err_watched(catch_unwind(AssertUnwindSafe(|| savefile::load(&file))));
+    assert_eq!(
+        err,
+        SaveError::RangeViolation,
+        "a 2^32-aliased eval_shift is a RangeViolation, never a truncated lawful shift"
     );
 }

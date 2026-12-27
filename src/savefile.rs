@@ -354,6 +354,15 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     if slab64 == 0 {
         return Err(SaveError::RangeViolation);
     }
+    // M.2 THE SLAB CEILING: `Params::new` computes `nslab = (cols + slab − 1) / slab`
+    // with an UNCHECKED add, so a hostile `slab64 ≈ u64::MAX` overflows inside the
+    // loader (debug panic / release wrap → absurd geometry) before any tensor-span
+    // law can see the shape. Every artifact the CLI can write has a u32 slab (the
+    // CLI caps it at 256), so refusing `slab64 > u32::MAX` is bit-exact for every
+    // lawful input and restores the loader's totality over bytes.
+    if slab64 > u32::MAX as u64 {
+        return Err(SaveError::RangeViolation);
+    }
     let nh = nh64 as usize;
     let slab = slab64 as usize;
     let mut sm = SplitMix64::new(0);
@@ -413,11 +422,13 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     // span is computed with checked arithmetic; on ANY non-fit: RangeViolation. (The
     // item's superset formula 8+off+8+2·len_b+2·len_b_out double-counts the b span —
     // on a valid file off == 2·len_b exactly, so the law here is off ≥ 2·len_b AND
-    // bbytes.len() ≥ 8+off+8+2·len_b_out, which is EXACTLY the valid file's length —
-    // byte law untouched, every hostile shape refused.)
-    let off = (rd_u64c(bbytes, 0)? as usize)
-        .checked_mul(2)
-        .ok_or(SaveError::RangeViolation)?;
+    // bbytes.len() == 8+off+8+2·len_b_out, which is EXACTLY the valid file's length —
+    // byte law untouched, every hostile shape (short OR trailing-padded) refused.)
+    let len_b = rd_u64c(bbytes, 0)?;
+    // n.2 (extended): the declared b-span is a raw u64; refuse a 2^32-aliased
+    // length before the `as usize` cast on 32-bit targets.
+    let off = usize::try_from(len_b.checked_mul(2).ok_or(SaveError::RangeViolation)?)
+        .map_err(|_| SaveError::RangeViolation)?;
     if off < 2 * params.b.len() {
         return Err(SaveError::RangeViolation);
     }
@@ -428,7 +439,7 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let need25 = bbase
         .checked_add(2 * params.b_out.len())
         .ok_or(SaveError::RangeViolation)?;
-    if bbytes.len() < need25 {
+    if bbytes.len() != need25 {
         return Err(SaveError::RangeViolation);
     }
     for (i, c) in params.b.iter_mut().enumerate() {
@@ -441,28 +452,52 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let s6 = span_of(bytes, &sections, 6)?;
     let s8 = span_of(bytes, &sections, 8)?;
     let s9 = span_of(bytes, &sections, 9)?;
+    // n.1 THE EXACT-END LAW for the fixed-form metadata sections: s7 is exactly
+    // 5×u64 (sr_seed, n_tokens, heldout_start, eval_shift, seed_chain), s8/s9 one
+    // u64 each. Trailing bytes past those shapes are a RangeViolation — the same
+    // discipline s5/s6/s25 and the tensor sections already enforce.
+    if s7.len() != 40 || s8.len() != 8 || s9.len() != 8 {
+        return Err(SaveError::RangeViolation);
+    }
+    // n.2 THE HELD-OUT-START BOUNDS LAW: on 32-bit targets `u64 as usize` would
+    // fold a huge heldout_start mod 2^32 and silently re-carve eval; refuse it
+    // before the cast (bit-exact: every CLI-written carve is a corpus offset).
+    let heldout_start64 = rd_u64c(s7, 16)?;
+    if heldout_start64 > u32::MAX as u64 {
+        return Err(SaveError::RangeViolation);
+    }
+    // n.2 (extended) THE EVAL-SHIFT RANGE LAW: the field is a u64 on the wire but
+    // lawful only in [1,63]; checking the raw word before the `as u32` cast stops
+    // a 2^32-aliased value (e.g. 2^32+14) from truncating into a lawful shift.
+    let eval_shift64 = rd_u64c(s7, 24)?;
+    if eval_shift64 == 0 || eval_shift64 > 63 {
+        return Err(SaveError::RangeViolation);
+    }
     let meta = EvalMeta {
-        heldout_start: rd_u64c(s7, 16)? as usize,
-        eval_shift: rd_u64c(s7, 24)? as u32,
+        heldout_start: heldout_start64 as usize,
+        eval_shift: eval_shift64 as u32,
         seed_chain: rd_u64c(s7, 32)?,
         gen_seed: rd_u64c(s8, 0)?,
         runlog_digest: rd_u64c(s9, 0)?,
     };
-    if meta.eval_shift == 0 || meta.eval_shift > 63 {
-        return Err(SaveError::RangeViolation);
-    }
+    // (the old post-cast `eval_shift == 0 || > 63` arm is subsumed by the raw-word
+    // check above — it could not see the 2^32-aliased values.)
     let mut exec = Exec::new(nh, meta.eval_shift);
     exec.state = state;
     let s5 = span_of(bytes, &sections, 5)?;
-    let hq_len = rd_u64c(s5, 8)? as usize;
+    let hq_len64 = rd_u64c(s5, 8)?;
     let state_wire_len: usize = match state {
         StateMatter::Fp32 => 0,
         StateMatter::Fp16Sr => 2 * nh,
         StateMatter::Int8Sr => nh + (nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB,
     };
-    if hq_len != state_wire_len {
+    // n.2 (extended) THE H_Q LENGTH LAW: compare the RAW u64 length word to the
+    // state arm's wire length before any `as usize` cast — on 32-bit a
+    // 2^32-aliased length would otherwise truncate into a lawful shape.
+    if hq_len64 != state_wire_len as u64 {
         return Err(SaveError::StatePayload);
     }
+    let hq_len = state_wire_len;
     // F-16 (7) VERIFIED-AND-KEPT: the exact s5 length law runs BEFORE the h walk below
     // (it already did — the loop's indexes hbase + 4·i + 4 ≤ 16 + hq_len + 4·nh ==
     // s5.len() are proven safe by this line; nh's own ceiling was proven above).
@@ -495,27 +530,31 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
             }
         };
         // F-16 (6) THE CHECKED f32-VEC READER: the length word comes through rd_u64c;
-        // the full span 8 + 4·l is computed with checked arithmetic and compared to the
-        // section's remaining bytes BEFORE `Vec::with_capacity(l)` — a hostile length
-        // word can no longer size a multi-terabyte capacity (the old unchecked reader
-        // allocated first and indexed later). Overflow of the span math itself →
-        // RangeViolation; a span past the section → Truncated.
+        // the full span 8 + 4·l is computed in u64 with checked arithmetic and
+        // compared to the section's remaining bytes BEFORE any `as usize` cast or
+        // `Vec::with_capacity(l)` — a hostile length word can no longer size a
+        // multi-terabyte capacity, and on 32-bit a 2^32-aliased length cannot
+        // truncate into a lawful span (n.2 extended). Overflow of the span math
+        // itself → RangeViolation; a span past the section → Truncated.
         let rd_f32_vec = |b: &[u8], o: &mut usize| -> Result<Vec<f32>, SaveError> {
-            let l = rd_u64c(b, *o)? as usize;
-            let span = 8usize
-                .checked_add(l.checked_mul(4).ok_or(SaveError::RangeViolation)?)
+            let l64 = rd_u64c(b, *o)?;
+            let span64 = 8u64
+                .checked_add(l64.checked_mul(4).ok_or(SaveError::RangeViolation)?)
                 .ok_or(SaveError::RangeViolation)?;
-            let vend = (*o).checked_add(span).ok_or(SaveError::RangeViolation)?;
-            if vend > b.len() {
+            let vend64 = (*o as u64)
+                .checked_add(span64)
+                .ok_or(SaveError::RangeViolation)?;
+            if vend64 > b.len() as u64 {
                 return Err(SaveError::Truncated);
             }
+            let l = usize::try_from(l64).map_err(|_| SaveError::RangeViolation)?;
             let mut v = Vec::with_capacity(l);
             for i in 0..l {
                 v.push(f32::from_le_bytes(
                     b[*o + 8 + 4 * i..*o + 8 + 4 * i + 4].try_into().unwrap(),
                 ));
             }
-            *o += span;
+            *o += span64 as usize;
             Ok(v)
         };
         let d_act = rd_f32_vec(s6, &mut o)?;
@@ -554,7 +593,7 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         exec.wb_writes = rd_u64c(s6, o + 8)?;
         exec.wb_changes = rd_u64c(s6, o + 16)?;
         o += 24;
-        let plen = rd_u64c(s6, o)? as usize;
+        let plen = rd_u64c(s6, o)?;
         if plen != 2 {
             return Err(SaveError::RangeViolation);
         }

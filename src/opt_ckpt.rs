@@ -239,11 +239,14 @@ pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
     let slab64 = rd_u64c(h1, 32)?;
     // THE WIDTH/SHAPE LAWS (F-17/F-36): nh above the savefile ceiling can never run
     // (Params::new would die later — refuse FIRST, no allocation); slab 0 breaks the
-    // nslab machinery. Both RangeViolation, exactly like the savefile's arms.
+    // nslab machinery, and a slab above u32::MAX would overflow the same unchecked
+    // `(cols + slab − 1)` arithmetic the savefile's M.2 ceiling closes (the sidecar
+    // mirror — every lawful writer emits a u32 slab). All RangeViolation, exactly
+    // like the savefile's arms.
     if nh64 == 0 || nh64 > crate::savefile::MAX_LAWFUL_NH {
         return Err(OptError::RangeViolation);
     }
-    if slab64 == 0 {
+    if slab64 == 0 || slab64 > u32::MAX as u64 {
         return Err(OptError::RangeViolation);
     }
     let _nh = nh64 as usize;

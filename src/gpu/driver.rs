@@ -349,6 +349,24 @@ pub fn schedule_eta_for_pin(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
     schedule_eta(t_abs, budget, eta_peak)
 }
 
+/// M.1(a) THE RESUME ENVELOPE LAW (the cap-aware slice of the E.2 `>= 2^32`
+/// refusal): a restored cursor is only lawful to seat directly when the WHOLE
+/// per-step window `cap = param_count + n` still fits below the u32 device
+/// ceiling — `set_rng_mirror` immediately dispatches that window through
+/// `ensure_stream_window`, which refuses `draw_start + want >= 2^32`. A cursor in
+/// the top `cap` draws of the cycle therefore RESEATS to 0 with the saved key,
+/// exactly what the uninterrupted run does at its next flush head (the
+/// `true_draws + want·cap >= 2^32` reseat below). Below the band the cursor is
+/// returned unchanged, so every lawful resume is bit-identical.
+#[doc(hidden)]
+pub fn resume_stream_start(stream_pos: u64, cap: u64) -> u64 {
+    if stream_pos + cap >= (1u64 << 32) {
+        0
+    } else {
+        stream_pos
+    }
+}
+
 fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
     debug_assert!(t_abs >= 1, "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)");
     if budget == 0 {
@@ -385,8 +403,12 @@ fn train_run(
 ) -> Result<crate::config::TrainReport, TrainFail> {
     let wall_start = std::time::Instant::now();
 
-    let nh: usize = if cfg.hidden > 0 { cfg.hidden } else { 512 };
-    let slab: usize = if cfg.slab > 0 { cfg.slab as usize } else { 64 };
+    // n.7 THE CONSTRUCTION INVARIANT: the CLI refuses --hidden 0 / --slab 0 (and
+    // over-range values) at parse, and every in-tree caller builds a lawful
+    // TrainCfg, so the old `else { 512 }` / `else { 64 }` fallback arms were dead
+    // law-branches that read as behavior. Bind directly; a 0 here is a caller bug.
+    let nh: usize = cfg.hidden;
+    let slab: usize = cfg.slab as usize;
     let max_tokens: u64 = cfg.max_tokens.max(1);
     let heldout_frac: f64 = cfg.heldout_frac;
     let eta_core: f32 = if cfg.eta_core.is_finite() && cfg.eta_core > 0.0 {
@@ -547,9 +569,13 @@ fn train_run(
         // behavior trained 0 tokens, reported the fake 0.0 CE and rewrote the artifact
         // unchanged; refuse instead with the Load-class integrity exit (3), right
         // beside the coherence refusals above — never warn+NaN.
-        if (corpus.len().saturating_sub(1) as u64) < ckpt.t {
+        // m.3 THE BOUNDARY ARM: `train_len == t0` is the SAME exhausted-stream lie
+        // (target == t0, zero rows, a fake 0.000000 CE and an inflated rate), so the
+        // refusal is `<=`, not `<`; every continuation with remaining stream is
+        // unchanged.
+        if (corpus.len().saturating_sub(1) as u64) <= ckpt.t {
             return Err(TrainFail::Load(
-                "resume: corpus shorter than the checkpoint's token position (train bytes < t0): the saved stream cannot be replayed here"
+                "resume: corpus train span exhausted at the checkpoint's token position (train bytes ≤ t0): the saved stream cannot be replayed here"
                     .to_string(),
             ));
         }
@@ -590,7 +616,14 @@ fn train_run(
         // (key, draw_start) — the ChaCha8 block derivation (key, block index) is
         // position-invariant, so skip_words landing at exactly stream_pos reproduces
         // the same bits (the law host_skip_words_land_exact_draw_position pins).
-        ge.set_rng_mirror(key, stream_pos);
+        //
+        // M.1(a) THE CAP-AWARE ENVELOPE: set_rng_mirror's sync_rng_mirror dispatches
+        // the FULL cap window at the restored cursor, so a cursor within one window
+        // of 2^32 would trip ensure_stream_window's ceiling panic (exit 101) even
+        // though both `>= 2^32` loader guards passed. Reseat to 0 with the saved key
+        // in that band — exactly the uninterrupted run's next-flush-head reseat.
+        let cap = ge.params_count + ge.n as u64;
+        ge.set_rng_mirror(key, resume_stream_start(stream_pos, cap));
     }
 
     let train_len = corpus.len().saturating_sub(1);
@@ -616,6 +649,20 @@ fn train_run(
     };
     if let Some(meta) = saved_meta {
         provenance = meta;
+    }
+
+    // M.3(a) THE CARVE-OVERLAP HONESTY NOTE (bit-exact: stderr only, once per run):
+    // the target law and the carve law are independent, so a run whose trained span
+    // reaches the carve has consumed the very bytes eval will later report as
+    // held-out. Say so exactly once — the artifact bytes, exit code and every pin
+    // are unchanged (their cuts sit far past the trained spans). The EFFECTIVE
+    // carve is the provenance value (the stored s7 on resume, the fresh cut
+    // otherwise), because that is what the artifact will record and eval will walk.
+    if target >= provenance.heldout_start as u64 {
+        eprintln!(
+            "train: note the held-out carve (heldout_start={}) overlaps the trained span (target={target}); walk CE is (partly) in-sample",
+            provenance.heldout_start
+        );
     }
 
     let mut online_sum = 0.0f64;
@@ -892,7 +939,11 @@ fn train_run(
 
     let mean = (online_sum / online_n.max(1) as f64) as f32;
     let wall_secs = wall_start.elapsed().as_secs_f64();
-    let tok_per_sec = if wall_secs > 0.0 { target as f64 / wall_secs } else { 0.0 };
+    // m.4 THE SESSION-RATE LAW: on a resume `target` is the ABSOLUTE token count,
+    // so dividing it by this session's wall time reports the prior session's work
+    // as this session's throughput (the progress line already solved this with its
+    // t0-seed law). Fresh runs have t0 = 0 and keep their exact value.
+    let tok_per_sec = if wall_secs > 0.0 { (target - t0) as f64 / wall_secs } else { 0.0 };
 
     Ok(crate::config::TrainReport {
         tokens: target,

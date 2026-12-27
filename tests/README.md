@@ -13,3 +13,8 @@ Integration tests live FLAT in `tests/` (one file per bench, `cargo test --test 
 - `laws.rs` is the laws bench (the repo's contract, see README "Laws bench").
 - `scale.rs` / `big_scale.rs` pin the same laws at n=1024 and the VRAM frontier
   respectively (they rely on `catch_unwind` — see `panic = "unwind"` in Cargo.toml).
+- `shakespeare.txt` (repo root) is the public-domain Shakespeare corpus the benches
+  read (it opens with *Coriolanus*). The upstream source/edition is not recorded
+  in-tree; the text itself is public domain (Shakespeare, d. 1616), but a Project
+  Gutenberg edition carries its own license/trademark terms — record the exact
+  source URL/edition here before redistributing it.

@@ -181,6 +181,25 @@ fn host_opt_ckpt_wire_laws() {
     assert_eq!(ids, vec![1u32, 2, 3, 4], "sections in save order: header, m, v, stream");
 }
 
+/// m.5(b) THE STREAM-CURSOR CEILING LAW: a sidecar claiming a draw cursor at or
+/// past 2^32 is refused (the u32 device stream cannot address it), while the
+/// largest lawful cursor still loads — the loader arm the driver's resume mirror
+/// duplicates as defense-in-depth.
+#[test]
+fn host_opt_ckpt_stream_pos_ceiling_refused() {
+    let m = vec![0.5f32; 8];
+    let v = vec![0.25f32; 8];
+    let key = [7u32; 8];
+    let bad = opt_ckpt::save(9, 0, 32, 64, &m, &v, key, 1u64 << 32);
+    match opt_ckpt::load(&bad) {
+        Err(OptError::RangeViolation) => {}
+        Err(e) => panic!("stream_pos == 2^32 must be RangeViolation, got {e:?}"),
+        Ok(_) => panic!("stream_pos == 2^32 must be refused, not loaded"),
+    }
+    let ok = opt_ckpt::save(9, 0, 32, 64, &m, &v, key, (1u64 << 32) - 1);
+    assert!(opt_ckpt::load(&ok).is_ok(), "the largest lawful u32 cursor still loads");
+}
+
 /// THE HOSTILE-BYTES REFUSAL MATRIX — the loader is TOTAL over &[u8] (W3 discipline:
 /// checked reads, no panic on hostile input), mirroring tests/laws.rs's savefile pins.
 #[test]

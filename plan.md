@@ -13,7 +13,9 @@ arch-specific work stays parked in ideas.md §4a.
   change, no WGSL numerical change. F-1 (§4 below) is the one kernel edit and is
   provably byte-preserving (split, not reorder).
 - TEENV600 wire format: no section, framing, checksum or id change. Adam persistence
-  goes to a NEW sidecar file (`.opt`, TEENVOPT1), never into the savefile.
+  goes to a NEW sidecar file (`.opt`, TEENVOPT1) [superseded at implementation:
+  magic = b"TEENVOPT" (8 bytes, no digit), 196 + 8·pc bytes total], never into
+  the savefile.
 - Deferred-route step chain: exactly 1 encoder + 1 submit + 1 write per step, 33
   dispatches, zero per-step readback (ideas.md F-2 fact). Readback consolidation
   touches only save/sync paths, never the step path.
@@ -25,8 +27,10 @@ arch-specific work stays parked in ideas.md §4a.
   without an adapter) and the laws bench is 15 benches, not 14 —
   tests/laws.rs holds 15 #[test] fns (8 host / 7 GPU); wave D (2026-12-27) added 5
   more host pins (F-A1 schedule boundaries, `-h/--help`, RNG-cursor refill
-  boundaries, tombstone-target guard, vbytes exact lattice) ⇒ 20 total (13 host /
-  7 GPU)]. Progress-line stderr
+  boundaries, tombstone-target guard, vbytes exact lattice) ⇒ 20 total (12 host /
+  8 GPU); the review-2 wave added two more host pins (resume envelope,
+  carve-overlap note, Adam-bias saturation) ⇒ 23 total (15 host / 8 GPU), 56 benches across the 7
+  live targets plus 4 comment-only tombstones]. Progress-line stderr
   format is a law; the final stdout report line may
   grow ADDITIVE fields only (F-35).
 - Repo style: Rust, cargo, no in-tree unit tests (laws bench only), extensive
@@ -249,10 +253,10 @@ on the pristine pre-edit tree in isolation before any wave touched a file.**
 |---|---|---|---|
 | W1 | F-42/F-43/F-44/F-25/F-27/F-28 | Cargo.toml, rust-toolchain.toml (kept), lib.rs, mod.rs, engine.rs, codec_lib.wgsl, tests/README.md | done |
 | W2 | F-5/F-31(+F-7)/F-34/F-32/F-30/F-33/F-23 | mod.rs (indexed dispatch), driver.rs (rate EMA, per-flush snapshot, −online_last), cli.rs (help, validations, carve note), README | done |
-| W3 | F-16/F-17/F-36/F-18/F-19/F-15/F-11/F-13/F-20/F-21/F-22 | savefile.rs (checked total loader, MAX_LAWFUL_NH, model_len+reserve_exact, borrowed spans), driver.rs (write_atomic, prune keep-K, device_pregate, TrainFail::Usage), config.rs, cli.rs, tests/loader_hardening.rs (7 tests) | done |
+| W3 | F-16/F-17/F-36/F-18/F-19/F-15/F-11/F-13/F-20/F-21/F-22 | savefile.rs (checked total loader, MAX_LAWFUL_NH, model_len+reserve_exact, borrowed spans), driver.rs (write_atomic, prune keep-K, device_pregate, TrainFail::Usage), config.rs, cli.rs, tests/loader_hardening.rs (12 tests) | done |
 | W4 | F-8/F-9/F-4/F-10 | mod.rs (`read_ranges`: batched multi-range, 64 MiB chunked persistent staging, ≤1 poll-drain per pass; read_words deleted), engine.rs (sync_host_scratch 5→1, read_adam 2.2 GiB→64 MiB passes, read_packed_words 1 call) | done |
 | W5 | F-1 + F-40 | engine.wgsl (k7c_counts @workgroup_size(64), 4n+258 lanes + k7c_prefix single lane; ENTRY_POINTS 41; deferred chain 34 dispatches), mod.rs, engine.rs, tests/step_bench.rs | done — bit-exactness proven by the K7c/cursor/roundtrip/determinism/scale pins |
-| W6 | S-1/S-2/F-A1/F-A2 | src/opt_ckpt.rs (TEENVOPT, ckpt_len = 196+8·pc, total checked loader), config.rs (resume/budget), driver.rs (resume arm + set_rng_mirror + schedule_eta + `.opt` sidecar writes + `.opt`-aware prune), cli.rs (—resume/—budget), tests/opt_resume.rs (7 tests), README | done — resume byte-identity proven (savefile AND sidecar byte-equal vs uninterrupted) |
+| W6 | S-1/S-2/F-A1/F-A2 | src/opt_ckpt.rs (TEENVOPT, ckpt_len = 196+8·pc, total checked loader), config.rs (resume/budget), driver.rs (resume arm + set_rng_mirror + schedule_eta + `.opt` sidecar writes + `.opt`-aware prune), cli.rs (—resume/—budget), tests/opt_resume.rs (8 tests), README | done — resume byte-identity proven (savefile AND sidecar byte-equal vs uninterrupted) |
 | W7 | F-36/F-37/F-39 pins + docs | README (comment/law-line fixes, sidecar section, exit-code table), loader hardening CLI pin (exit 3, named cause) | done |
 
 W6 deviations (all coherent with the ideas.md §6/§7 text): exec.n_tokens is now

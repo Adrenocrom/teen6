@@ -13,15 +13,16 @@
 // the W5 F-1 k7c split below).
 // **G-T13 (+3, batched-stream additive): k_zero, k_rng_folded,
 // k_cursor_log = 40** — pinned by EnginePipelines::ENTRY_POINTS (the additive
-// kernels only ever dispatch on the batched/deferred route; the primitive
-// engine_step_gpu pass is UNCHANGED: same kernels, same order, same readbacks).
+// kernels only ever dispatch on the batched/deferred route; the deferred
+// route's per-step pass is UNCHANGED: same kernels, same order, same readbacks).
 // **W5 (F-1 split, 2026-12-27): k7c_counts + k7c_prefix replace k7c_draw_prefix
 // = 41** — still pinned by EnginePipelines::ENTRY_POINTS (+1 @compute entry
 // point; the counts phase is one lane per pref slot, the prefix phase stays
 // single-lane, byte-identical arithmetic).
-// NOTE: no k_activate — WGSL cannot write a uniform binding; the batched route's
-// per-row Uni variation rides wgpu DYNAMIC UNIFORM OFFSETS on binding 32 (see the
-// binding block's NOTE + engine.rs's engine_step_batch).
+// NOTE: no k_activate — WGSL cannot write a uniform binding; the deferred route's
+// per-row Uni variation is a per-step host `queue.write_buffer(&b_uni, 0, ...)` of
+// the whole 64-word Uni row (engine.rs engine_step_deferred), with binding 32
+// declared `has_dynamic_offset: false` at every bind-group-layout site.
 //
 // NO PER-DISPATCH UNIFORMS: one bind group is bound for the whole step pass, so every
 // per-family/per-group role is a DEDICATED ENTRY POINT (k1_decode_hv.., k8_wb_hv..,
@@ -249,14 +250,12 @@ struct Uni {
 // G-T13 ADDITIVE binding (33): binding 33 = the rung-row log slab (272·B words;
 // k_cursor_log copies the whole 272-word rb into row uni.p16 per batched step).
 // NOTE on the U-row table (design option list, resolved): there is NO shader-side
-// k_activate — WGSL cannot write a UNIFORM binding, so per-token Uni variation
-// rides WGPU DYNAMIC UNIFORM OFFSETS on binding 32 (one dispatch = one 256 B Uni
-// row at offset row·256; every kernel reads `uni` UNCHANGED — zero WGSL rename,
-// zero layout change). The dynamic-offset bind group + per-row dispatch live in
-// EnginePipelines (mod.rs); the host pre-writes the B × 64-word table into
-// b_uni ONCE per batch. The `utable`/k_activate pairing is retired by this
-// documented equivalent (a wgpu CORE feature; same-pass sequencing precedent
-// already holds for the 41-kernel pass).
+// k_activate — WGSL cannot write a UNIFORM binding, so per-token Uni variation is
+// a per-step host write: engine_step_deferred writes the current step's whole
+// 64-word Uni row at offset 0 (`queue.write_buffer(&b_uni, 0, ...)`), and every
+// kernel reads `uni` UNCHANGED (zero WGSL rename, zero layout change). Binding 32
+// is `has_dynamic_offset: false` at all 8 bind-group-layout sites (mod.rs); the
+// `utable`/k_activate pairing is retired by this documented equivalent.
 @group(0) @binding(33) var<storage, read_write> blog:   array<u32>;
 
 // ---------------------------------------------------------------------------
@@ -477,7 +476,7 @@ fn sr_word(w: f32, draw: u32) -> u32 {
 }
 
 /// rngd draw at window index idx (the window covers every consumed index; exit-class
-/// elements never address the window at the skipped slot — see K7c/K8 index math).
+/// elements read the slot but never consume it — see K7c/K8 index math).
 fn draw_or_zero(idx: u32) -> u32 {
     return rngd[idx];
 }
@@ -776,8 +775,7 @@ fn k5_d_mfreq(@builtin(global_invocation_id) gid: vec3<u32>) {
 // dispatch (a constant VOCAB=256 lane shape, src/gpu/engine.rs): at n = 512 the
 // core rows 256..511 kept their STALE per-token gradients and k7_adam_core (full
 // CORE_LEN lanes) consumed them — silent mis-training at the n=512 config-#1
-// geometry (all B1/C1 pins ran at n ≤ 32 so nothing caught it; the pin is
-// gpu/engine.rs repair_f1_core_grad_row_coverage_n305_two_steps). The kernel body
+// geometry (all B1/C1 pins ran at n ≤ 32 so nothing caught it). The kernel body
 // is UNCHANGED shape (the C1 single-row-per-lane idiom; the F1 driver dispatches
 // max(n, VOCAB) lanes — see engine.rs step 3).
 // ---------------------------------------------------------------------------
@@ -846,10 +844,8 @@ fn k6_gc_gg_go(@builtin(global_invocation_id) gid: vec3<u32>) {
 // computed (1.0f32−0.999f32) bits — engine.rs uni_words). The shader's own 0.1 /
 // 0.001 literals are NOT used here: their nearest-f32 parses are OFF BY 3 ulp
 // (0.1: 1036831949) and 111 ulp (0.001: 981668463) from the CPU's computed shapes
-// (the exact reviewed defect). The F1
-// repair pin (gpu/engine.rs repair_f1_core_grad_row_coverage_n305_two_steps)
-// additionally asserts the host-injected Uni.p4/p5 bits EQUAL the CPU-law computed
-// shapes — the kernels consume uni.p4/uni.p5, never a parsed literal.
+// (the exact reviewed defect). The kernels consume uni.p4/uni.p5, never a parsed
+// literal.
 // Two DEDICATED dispatches (one bind group):
 //   k7_adam_out : i < n_out (readout group), lr = eta_out (eta_core·eta_out_factor),
 //                 w updates F_out/F_bout, g = grads[i];
@@ -1687,7 +1683,7 @@ fn repair_f2_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ADDITIVE section (the frozen G-T13 design; engine.wgsl header rb-layout law
 // extends to rb[271] — see the k_cursor_log header). Nothing above this point
 // changed: the (now 38) legacy entry points, their rb writes and the K7c/K8/K9/tail
-// law order are UNTOUCHED (the primitive engine_step_gpu keeps its exact
+// law order are UNTOUCHED (the deferred route keeps its exact
 // submission/readback semantics; every new kernel is additive).
 //
 // rb layout law extension (ADDITIVE slot, never read by legacy kernels):
@@ -1832,9 +1828,9 @@ fn uni_word_at(k: u32) -> u32 {
 
 // ---------------------------------------------------------------------------
 // k_zero (1 lane, ADDITIVE — G-T13): the step's per-step slot zeroing, folded
-// into the pass (replaces the primitive path's two host queue.write_buffer
-// zeroing calls — engine_step_gpu KEEPS its host zeros, the batched/deferred
-// driver dispatches this instead). Zeroes:
+// into the pass (replaces the two host queue.write_buffer zeroing calls the
+// deferred route would otherwise need — the batched/deferred driver dispatches
+// this instead). Zeroes:
 //   · chg[0..12] (the 7 changed-BYTE counters + 4 F4 actual-consumed totals), and
 //   · rb[256..271] — the readback law slots (the legacy law EXACTLY: the
 //     primitive's host zero writes (RB_WORDS − 256) words = slots 256..270).

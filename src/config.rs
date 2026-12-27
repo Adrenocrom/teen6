@@ -49,8 +49,10 @@ pub struct TrainCfg {
     /// (TrainFail::Load → exit 3) — and `--max-tokens` means ADDITIONAL tokens.
     pub resume: Option<String>,
     /// W6 BUDGET (F-A2): total token budget B for the F-A1 LR schedule; 0 = schedule
-    /// OFF (bit-identical constant-eta behavior). On resume with --budget absent,
-    /// the stored sidecar budget is used.
+    /// OFF on a fresh run (bit-identical constant-eta behavior). On resume with
+    /// --budget absent — or explicitly 0, which is indistinguishable from absent —
+    /// the stored sidecar budget is used (m.10: the Option-typed fix is cataloged
+    /// in ideas.md).
     pub budget: u64,
     pub prompt_b: Option<String>,
     pub prompt_text: Option<String>,

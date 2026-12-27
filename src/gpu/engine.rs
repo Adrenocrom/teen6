@@ -26,6 +26,17 @@ pub fn ensure_stream_window(draw_start: u64, want: u64) {
     }
 }
 
+/// m.1 THE BIAS-CORRECTION SATURATION: `powi` takes an i32 exponent, and a lawful
+/// run's step index is unbounded (resume restores t; only the DRAW stream reseats
+/// at 2^32). Past 2^31 the bare `as i32` cast wrapped negative and flipped
+/// bc1/bc2's sign. Saturating is bit-exact: 0.9^k / 0.999^k underflow to 0.0 in
+/// f32 long before i32::MAX, so every lawful value is unchanged.
+#[doc(hidden)]
+pub fn adam_bias_corrections(step_index: u64) -> (f32, f32) {
+    let bc_step = step_index.min(i32::MAX as u64) as i32;
+    (1.0 - ADAM_B1.powi(bc_step), 1.0 - ADAM_B2.powi(bc_step))
+}
+
 pub struct GpuEngine {
     pub gpu: Gpu,
     pub pipes: EnginePipelines,
@@ -356,9 +367,14 @@ impl GpuEngine {
         // every conformant backend — the CORE-V minimum; no adapter may exceed it). The
         // kernels loop over p1·64 lanes (k7_adam_out/core) / p3·16 blocks (k_rng_folded)
         // per chunk-pass, so n is UNBOUNDED by the dispatch count. S ≤ M+M is lawfully
-        // unreachable (M ≥ 65 535; the span fits u32 for any n ≤ 2^29, itself far past
-        // the max_buffer_size law). At the reviewed scales (n ≤ 1024) the spans equal the
-        // old full-width counts — BIT-IDENTICAL lane→scalar mappings.
+        // unreachable (M ≥ 65 535). The u32 fit is NOT an `n ≤ 2^29` claim (n = 2^29
+        // would make CORE_LEN ≈ 2^59): it rests on the WIDTH GATES (CLI, pre-gate and
+        // loader all refuse n > MAX_LAWFUL_NH = 46148) plus the per-pass span bound
+        // p1 ≤ M, i.e. span_lanes = p1·64 ≤ 4,194,240. At the frontier
+        // n_core = CORE_LEN(46148) = 4,282,949,732, so the loop's first
+        // out-of-range u32 index stays below n_core + span_lanes = 4,287,143,972 <
+        // 2^32 (a 7,823,324-word margin). At the reviewed scales (n ≤ 1024) the
+        // spans equal the old full-width counts — BIT-IDENTICAL lane→scalar mappings.
         let m = self.gpu.device.limits().max_compute_workgroups_per_dimension as u64;
         let n_len = crate::config::CORE_LEN(self.n) as u64;
         let s_adam: u32 = m.min(n_len.div_ceil(64)).max(1) as u32;
@@ -622,12 +638,16 @@ impl GpuEngine {
             _ if self.state_valid => 1,
             _ => 0,
         };
+        // m.1 THE BIAS-CORRECTION SATURATION (see adam_bias_corrections): the exponent
+        // is clamped before the i32 cast, so a lawful run past 2^31 steps cannot
+        // flip bc1/bc2's sign.
+        let (bc1, bc2) = adam_bias_corrections(step_index);
         let uni = self.uni_words(
             softcap,
             eta_core,
             eta_out_factor,
-            1.0 - ADAM_B1.powi(step_index as i32),
-            1.0 - ADAM_B2.powi(step_index as i32),
+            bc1,
+            bc2,
             x_t,
             x_t1,
             k0_load,

@@ -5,7 +5,8 @@
 > **SUPERSEDED by src/gpu/** — this was the build-phase plan for the GPU-only carve-out. R1/R2 ARE shipped
 > (README `--matter-rung R0|R1|R2`, round-trip pins in tests), 41 entry points exist
 > (src/gpu/mod.rs ENTRY_POINTS[41], 41 @compute kernels), the k7c counts/prefix split landed in the
-> shader, and the tree is comment-as-law with 6 live test targets. Read plan.md §11 (execution
+> shader, and the tree is comment-as-law with 7 live test targets (+ 4 comment-only
+> tombstone targets). Read plan.md §11 (execution
 > ledger) and review.md instead. Retained below verbatim as history.
 
 Written 2026-12-26 from a full read of every `*.md` / `*.txt` in the repo plus a source survey

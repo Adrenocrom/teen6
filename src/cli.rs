@@ -242,7 +242,16 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         }
     }
     if let Some(v) = argv.value("--heldout-frac") {
-        cfg.heldout_frac = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
+        let f = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
+        // m.2 THE FINITE/RANGE GATE: the driver's `clamp(0.0, 0.999999)` does NOT
+        // catch NaN (it survives clamp), and ±inf/out-of-range values silently
+        // remap to a near-whole-corpus carve — exit 0 with a lie. Refuse at parse
+        // like --eta-core/--gen-temp; every in-range value is bit-identical.
+        if !(f.is_finite() && f >= 0.0 && f < 1.0) {
+            eprintln!("--heldout-frac: must be a finite float in [0,1) — got '{v}'");
+            return Err(1);
+        }
+        cfg.heldout_frac = f;
     }
     if let Some(v) = argv.value("--hidden") {
         let n = pnum::<usize>("--hidden", &v, "an unsigned integer")?;
@@ -316,7 +325,7 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     // --max-tokens there is no "must be ≥ 1" refusal here; the flag is simply absent
     // (cfg.budget stays the 0 default) when the caller wants no schedule.
     if let Some(v) = argv.value("--budget") {
-        cfg.budget = pnum::<u64>("--budget", &v, "an unsigned 64-bit integer (0 = the LR schedule is off)")?;
+        cfg.budget = pnum::<u64>("--budget", &v, "an unsigned 64-bit integer (0 = off on fresh runs; on --resume 0 falls back to the stored budget)")?;
     }
     // W6 RESUME: --resume PATH names the savefile to continue from; the sidecar is
     // PATH + ".opt" and is loaded automatically by the driver (a missing sidecar is a
@@ -375,7 +384,7 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
         }
     };
     let bytes = read_flag_file("--load", &path)?;
-    let (params, _exec, meta) = load_savefile(&bytes)?;
+    let (params, exec, meta) = load_savefile(&bytes)?;
     let src = match argv.value("--source") {
         Some(s) => s,
         None => {
@@ -385,7 +394,16 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
     };
     let corpus = read_flag_file("--source", &src)?;
     let passed_frac = match argv.value("--heldout-frac") {
-        Some(v) => pnum::<f64>("--heldout-frac", &v, "a float (f64)")?,
+        Some(v) => {
+            let f = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
+            // m.2 mirror: the same finite/[0,1) gate as train — a NaN here would
+            // silently suppress the F-30 disagreement note below.
+            if !(f.is_finite() && f >= 0.0 && f < 1.0) {
+                eprintln!("--heldout-frac: must be a finite float in [0,1) — got '{v}'");
+                return Err(1);
+            }
+            f
+        }
         None => 0.1,
     };
     let stored = meta.heldout_start.min(corpus.len());
@@ -399,6 +417,18 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
                 "eval: note --heldout-frac {passed_frac} differs from the stored carve ({implied:.6}) — the stored carve is used"
             );
         }
+    }
+    // M.3(a) THE EVAL-SIDE CARVE-OVERLAP NOTE (bit-exact: stderr only, once per
+    // walk): the artifact records how many tokens were trained (s7 n_tokens) and
+    // where its carve starts; when the trained span reaches the carve, the walk
+    // below is (partly) IN-SAMPLE and must not be read as held-out CE. The
+    // condition mirrors the train-time note's target >= heldout_start law.
+    let trained_end = exec.n_tokens.min(corpus.len() as u64);
+    if (stored as u64) < trained_end {
+        eprintln!(
+            "eval: note the stored carve (heldout_start={stored}) overlaps the trained span (n_tokens={}); walk CE is (partly) in-sample",
+            exec.n_tokens
+        );
     }
     if stored == corpus.len() {
         eprintln!("eval: the stored carve (heldout_start={stored}) leaves nothing held out of {src} ({n} bytes)", n = corpus.len());
@@ -435,6 +465,15 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
             let n = pnum::<usize>("--len", &v, "an unsigned integer")?;
             if n == 0 {
                 eprintln!("--len: must be ≥ 1");
+                return Err(1);
+            }
+            // M.4(a) THE CAPACITY CEILING: gen pre-allocates `Vec::with_capacity(n)`
+            // (and the per-byte walk is O(n·n) host work), so a CLI-lawful usize at
+            // the top of the range panics with "capacity overflow" (exit 101) or
+            // aborts on a multi-terabyte allocation. 2^28 bytes is already far past
+            // any real generation; every smaller lawful value is bit-identical.
+            if n > (1usize << 28) {
+                eprintln!("--len: must be ≤ 268435456 (2^28); got {n}");
                 return Err(1);
             }
             n
