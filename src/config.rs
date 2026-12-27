@@ -35,24 +35,8 @@ pub struct TrainCfg {
     pub state_rung: StateRung,
     pub save: Option<String>,
     pub save_every: Option<u64>,
-    /// F-15 KEEP-LAST-K: how many `{base}.snap{tokens}` snapshot artifacts the driver
-    /// keeps after each successful snapshot write — when the existing snap files
-    /// EXCEED this count, the OLDEST (by numeric suffix; unparseable ties count as
-    /// oldest) are deleted. `1` keeps only the newest snapshot; the final `--save`
-    /// artifact is NEVER pruned (it has no `.snap` suffix). Default 2 (the previous
-    /// behavior kept every snapshot forever — a real multi-day run would otherwise
-    /// litter the disk with hundreds of GB of stale checkpoints).
     pub keep_snapshots: usize,
-    /// W6 RESUME: path of the savefile to resume; the sidecar is PATH + ".opt"
-    /// (loaded automatically). On resume the ON-FILE (nh, slab, rung, state, exec,
-    /// adam) REPLACE the CLI construction flags — mismatches are integrity failures
-    /// (TrainFail::Load → exit 3) — and `--max-tokens` means ADDITIONAL tokens.
     pub resume: Option<String>,
-    /// W6 BUDGET (F-A2): total token budget B for the F-A1 LR schedule; 0 = schedule
-    /// OFF on a fresh run (bit-identical constant-eta behavior). On resume with
-    /// --budget absent — or explicitly 0, which is indistinguishable from absent —
-    /// the stored sidecar budget is used (m.10: the Option-typed fix is cataloged
-    /// in ideas.md).
     pub budget: u64,
     pub prompt_b: Option<String>,
     pub prompt_text: Option<String>,
@@ -68,10 +52,6 @@ pub struct TrainReport {
     pub tok_per_sec: f64,
     pub h1: Option<f64>,
     pub h2: Option<f64>,
-    // PROGRESS-LINE law (A, additive): the run's final progress fraction (100.0 when the
-    // driver completed its budget) and terminal ETA in seconds (0.0 at completion — the
-    // same units progress_line renders; NaN would mean "never finishes", impossible at
-    // the end gate).
     pub pct: f64,
     pub eta_secs: f64,
 }

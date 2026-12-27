@@ -169,10 +169,6 @@ pub fn run() -> i32 {
         eprintln!("{USAGE}");
         return 1;
     }
-    // F-8 help path: `-h`/`--help` anywhere after the program name (before or after the
-    // verb) prints the usage on STDOUT and exits 0 — help is not a usage error, so it
-    // must not ride the stderr+exit-1 path. `teen6` with no args keeps usage-on-stderr
-    // + exit 1.
     if argv_raw.args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return 0;
@@ -243,10 +239,6 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     }
     if let Some(v) = argv.value("--heldout-frac") {
         let f = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
-        // m.2 THE FINITE/RANGE GATE: the driver's `clamp(0.0, 0.999999)` does NOT
-        // catch NaN (it survives clamp), and ±inf/out-of-range values silently
-        // remap to a near-whole-corpus carve — exit 0 with a lie. Refuse at parse
-        // like --eta-core/--gen-temp; every in-range value is bit-identical.
         if !(f.is_finite() && f >= 0.0 && f < 1.0) {
             eprintln!("--heldout-frac: must be a finite float in [0,1) — got '{v}'");
             return Err(1);
@@ -309,9 +301,6 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if let Some(v) = argv.value("--save") {
         cfg.save = Some(v);
     }
-    // W6 KEEP-LAST-K: at least one snapshot must survive a prune (K = 0 would delete
-    // EVERY snapshot including the one just written — a usage-level refusal). The
-    // prune itself runs after each successful snapshot write (src/gpu/driver.rs).
     if let Some(v) = argv.value("--keep-snapshots") {
         let k = pnum::<usize>("--keep-snapshots", &v, "an unsigned integer")?;
         if k < 1 {
@@ -320,18 +309,9 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         }
         cfg.keep_snapshots = k;
     }
-    // W6 F-A2 BUDGET: the total token budget B for the LR schedule. 0 is LAWFUL (= the
-    // schedule is off: constant eta, bit-identical to the pre-W6 path) — so unlike
-    // --max-tokens there is no "must be ≥ 1" refusal here; the flag is simply absent
-    // (cfg.budget stays the 0 default) when the caller wants no schedule.
     if let Some(v) = argv.value("--budget") {
         cfg.budget = pnum::<u64>("--budget", &v, "an unsigned 64-bit integer (0 = off on fresh runs; on --resume 0 falls back to the stored budget)")?;
     }
-    // W6 RESUME: --resume PATH names the savefile to continue from; the sidecar is
-    // PATH + ".opt" and is loaded automatically by the driver (a missing sidecar is a
-    // natural I/O error there → exit 2). --resume MAY coexist with --save (the
-    // continued run writes its OWN artifacts at /save); the shape laws (nh/slab/rung/
-    // state must match the file, checked in driver.rs) surface as exit 3.
     if let Some(v) = argv.value("--resume") {
         cfg.resume = Some(v);
     }
@@ -364,10 +344,6 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             eprintln!("gpu train stream: I/O error: {e} (exit 2)");
             Err(2)
         }
-        // F-20 PRE-GATE: a width the device cannot lawfully hold is a USAGE refusal
-        // (impossible configuration), not a runtime I/O — the caller asked for
-        // something impossible before a single token was trained (README exit-code
-        // table: usage-level refusals exit 1 with one stderr line naming the problem).
         Err(TrainFail::Usage(msg)) => {
             eprintln!("{msg}");
             Err(1)
@@ -396,8 +372,6 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
     let passed_frac = match argv.value("--heldout-frac") {
         Some(v) => {
             let f = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
-            // m.2 mirror: the same finite/[0,1) gate as train — a NaN here would
-            // silently suppress the F-30 disagreement note below.
             if !(f.is_finite() && f >= 0.0 && f < 1.0) {
                 eprintln!("--heldout-frac: must be a finite float in [0,1) — got '{v}'");
                 return Err(1);
@@ -407,9 +381,6 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
         None => 0.1,
     };
     let stored = meta.heldout_start.min(corpus.len());
-    // F-30 eval-honesty: --heldout-frac has NO effect on behavior (the stored carve is
-    // law); when the passed value disagrees with the carve the stored bytes imply, say
-    // so exactly once and continue (silent overrides are what the old dead flag was).
     if corpus.len() > 0 {
         let implied = (corpus.len() - stored) as f64 / corpus.len() as f64;
         if (passed_frac - implied).abs() > 1e-6 {
@@ -418,11 +389,6 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
             );
         }
     }
-    // M.3(a) THE EVAL-SIDE CARVE-OVERLAP NOTE (bit-exact: stderr only, once per
-    // walk): the artifact records how many tokens were trained (s7 n_tokens) and
-    // where its carve starts; when the trained span reaches the carve, the walk
-    // below is (partly) IN-SAMPLE and must not be read as held-out CE. The
-    // condition mirrors the train-time note's target >= heldout_start law.
     let trained_end = exec.n_tokens.min(corpus.len() as u64);
     if (stored as u64) < trained_end {
         eprintln!(
@@ -467,11 +433,6 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
                 eprintln!("--len: must be ≥ 1");
                 return Err(1);
             }
-            // M.4(a) THE CAPACITY CEILING: gen pre-allocates `Vec::with_capacity(n)`
-            // (and the per-byte walk is O(n·n) host work), so a CLI-lawful usize at
-            // the top of the range panics with "capacity overflow" (exit 101) or
-            // aborts on a multi-terabyte allocation. 2^28 bytes is already far past
-            // any real generation; every smaller lawful value is bit-identical.
             if n > (1usize << 28) {
                 eprintln!("--len: must be ≤ 268435456 (2^28); got {n}");
                 return Err(1);
@@ -482,11 +443,6 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
     };
     let temp: Option<f32> = match argv.value("--gen-temp") {
         Some(v) => {
-            // Gen-temp law (F-32): gen.rs divides 1/t — and 1/subnormal == +Inf, which
-            // would poison the sampling softmax — so the value must be finite and > 0.
-            // Validate on the parsed f64 (rejecting 0, negatives, NaN, ±inf) BEFORE the
-            // cast, then re-check the f32 result: a f64 ≤ ~3.4e38 that rounds up past
-            // f32::MAX at cast time would arrive as +Inf.
             let t64 = pnum::<f64>("--gen-temp", &v, "a float (f64)")?;
             if !(t64 > 0.0 && t64.is_finite()) {
                 eprintln!("--gen-temp: must be finite and > 0 — got '{v}' (temperature sampling divides 1/t)");
