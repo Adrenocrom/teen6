@@ -593,7 +593,9 @@ fn train_run(
             Some((ckpt.key, ckpt.stream_pos)),
         )
     } else {
-        // ---- the fresh arm: byte-identical to the pre-W6 construction, unchanged ----
+        // ---- the fresh arm: R0 is byte-identical to the pre-W6 construction;
+        // R1/R2 use seed_fresh, which also ignites the recurrent core (their e4m3
+        // slab scales underflow for zero/Adam-sized fresh weights). ----
         device_pregate(nh, slab, gpu.device.limits().max_buffer_size)?;
         let mut sm = SplitMix64::new(seed);
         let mut params_new = Params::new(nh, slab, matter_rung, &mut sm);

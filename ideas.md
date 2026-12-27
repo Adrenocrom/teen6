@@ -920,6 +920,12 @@ not a claim made by the paper.
 
 1. **Correctness gates:** N-1/N-2 (R1 and int8-state learning), N-4 telemetry;
    keep R0/fp32 as the scaling control.
+   **Status 2026-12-27:** implemented. Fresh R1/R2 runs use `Params::seed_fresh`
+   (R0 remains byte-identical); int8 state floors only positive underflowed slab
+   scales to e4m3 0x01; R1 `wb_changes` sums per-scalar byte markers and R2 uses an
+   O(1) packed-byte tracker, both exact past the old 1024-column snapshot cliff.
+   Targeted host/GPU pins pass, including R1/R2 learning above unigram, int8
+   CPU/GPU parity, n=1088 R1 changed-byte accounting, and the n=1024 R1 scale law.
 2. **Measure:** timestamp scopes + post-W5 `step_bench`, peak VRAM/host RSS,
    draws/token, reseat count and the 2048–4096 kill boundary. Record step-only,
    replay and save costs separately.

@@ -146,8 +146,10 @@
 //     == actual by construction; R2 = the D-twn zero-draw law); K8b consumes stream
 //     words at the row's prefix slot (the F4 rb[270] "value-blind band" is RETIRED —
 //     it handed the fp16 families law-wrong words at R1); changed counts are CODE
-//     bytes only (alpha changes aren't counted); the R1/R2 scratch arrays are sized
-//     for cols = 512 (the old fixed 256-scalar arrays overflowed at config #1); the
+//     bytes only (alpha changes aren't counted); the R1 changed-byte count is the
+//     per-scalar set_code_i8_trit marker sum and R2 uses an O(1) packed-byte
+//     tracker (both exact at every lawful width — the retired 256-entry snapshots
+//     truncated at cols=1025); the
 //     tail keeps rb[264] = the law total (no fold — the split-sum identity
 //     rb[264] == rb[270] + Σ rb[266..269] now holds by arithmetic).
 //   · F3/F5/F6 are host-side/docs (see BUILD_NOTES "Repair wave"). F4 (the K7c/K8b law)
@@ -1302,12 +1304,10 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         // + Bernoulli(frac) (CONSUMES the row's law draws at base + scalar idx, u.rs
         // law), clamped ±127. The CPU computes q = w/af in f64; at the pinned
         // tolerances the f32 quotient is the documented boundary (residual ii).
-        // R-T2 BYTE-LAW/cfg-512 note: the changed-CODE count is the changed-BYTE law
-        // over the row's CODE bytes (device diff here; host mirror retired with
-        // teen6-full — see the store_code_f16_byte header) — snapshotted WORD-granular
-        // (a cols=512 row is 512 B = 128 words ≤ the 256-word scratch; the old
-        // per-scalar chg_mask: array<u32,256> indexed by ABSOLUTE j went out of
-        // bounds at cols > 256).
+        // R-T2 BYTE-LAW: the changed-CODE count is the changed-BYTE law over the
+        // row's CODE bytes (device diff here; host mirror retired with teen6-full —
+        // see the store_code_f16_byte header). Each R1 scalar owns exactly one byte
+        // and is written once, so the per-scalar markers are summed directly below.
         let nslab = nslab_of(fi);
         let base = uni_row_slot(fi, r); // LAW-ORDER prefix slot (K7c, fresh-alpha law)
         var d: u32 = 0u; // row-local draw index (value-blind over CONSUMING scalars)
@@ -1318,13 +1318,7 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             for (var j = lo; j < hi; j++) {
                 mx = max(mx, abs(family_w(fi, r, j)));
             }
-            var a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
-        // Positive-underflow floor (state_matter.rs twin): a nonzero slab whose
-        // mx/127 rounds below e4m3's 2⁻⁹ subnormal would otherwise store alpha=0
-        // and erase the recurrent state. True zero slabs stay alpha=0/draw-free.
-        if (a_enc == 0u && mx > 0.0) {
-            a_enc = 1u;
-        }
+            let a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
             // (alpha-byte changes are NOT part of the changed-CODE count: the
             // changed-BYTE law diffs the row's CODE stream only (the retired
             // teen6-full host mirror's law — see the store_code_f16_byte header) —
@@ -1377,13 +1371,11 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         // scratch is per-SLAB (slab ≤ 256 scalars — the fixed array<u32, 256> indexed
         // by ABSOLUTE j went OUT-OF-BOUNDS at cols = 512, config #1) and is CONSUMED
         // inside the slab loop (the next slab overwrites it); (iii) the changed-CODE
-        // byte diff snapshots the row's code bytes pre-rewrite, rewrites the codes
-        // per-slab (set_code_i8_trit is a byte RMW that preserves the byte's other
-        // trits — the CPU's set_trit law), then diffs the whole row post-rewrite
-        // (the changed-BYTE law, whole-row — CODE bytes only,
-        // so alpha-byte changes are NOT part of the count here either; the
-        // teen6-full host mirror that carried this law is retired — see the
-        // store_code_f16_byte header).
+        // byte count uses an O(1) packed-byte tracker: ascending-j writes make all
+        // updates to one byte contiguous, so capture its pre-image on entry and
+        // compare once on exit (exact at every lawful width; alpha-byte changes are
+        // NOT part of the count — the teen6-full host mirror that carried this law
+        // is retired, see the store_code_f16_byte header).
         let nslab = nslab_of(fi);
         let rung_r2 = fam_rung(fi); // == 2u here
         let cols_row = col_count(fi);
@@ -1489,7 +1481,7 @@ fn wb_row_r1r2(fi: u32, r: u32) {
 // ---------------------------------------------------------------------------
 // (the retired R-T2-superceded helpers — changed_marker / byte_sum_mask /
 // r2_changed_bytes — are removed. The changed-BYTE law now lives in
-// wb_row_r1r2's whole-row word-snapshot diff, R1 and R2 alike.)
+// wb_row_r1r2: R1 sums per-scalar byte markers; R2 tracks packed-byte pre-images.)
 //<!-- ANCHOR:K9 -->
 // ---------------------------------------------------------------------------
 // K9 state (runs when state_rung != 0): h_q words per rung from h_buf (post-K4
@@ -1544,8 +1536,9 @@ fn k9_state_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // K9b int8 SR state writeback (single lane): per-slab alpha = e4m3(max|slab|/127)
-// (the alpha buffer's state region AND the h_q stream tail — pack law both), codes
-// = floor+Bernoulli (state tail draws), err2/norm2 reduces, consumed count rb[265].
+// with a positive-underflow floor to 0x01 (state_matter.rs twin), so a tiny nonzero
+// state slab is not erased; true zero slabs stay alpha=0/draw-free. Codes are
+// floor+Bernoulli (state tail draws), err2/norm2 reduces, consumed count rb[265].
 @compute @workgroup_size(1)
 fn k9_state_i8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x != 0u { return; }
@@ -1602,10 +1595,11 @@ fn k9_state_i8(@builtin(global_invocation_id) gid: vec3<u32>) {
                 dv = af * f32(c);
             }
             // C1 defect fix (the int8 pin caught it): the CPU's state_writeback
-            // accumulates err2/norm2 for EVERY scalar (dv = 0 when af == 0 — an
-            // underflowed e4m3 slab alpha zeroes the whole slab on BOTH sides and
-            // rel MUST read 1.0, not 0). The old in-branch-only accounting reported
-            // rel = 0.0 exactly there.
+            // accumulates err2/norm2 for EVERY scalar (dv = 0 when af == 0 — a
+            // true zero slab stays alpha=0 on BOTH sides and rel MUST read 1.0,
+            // not 0). The old in-branch-only accounting reported rel = 0.0 exactly
+            // there. Nonzero underflowed slabs are floored to alpha=0x01 above, so
+            // they take the normal draw/quantize path instead of being erased.
             err2 = err2 + (v - dv) * (v - dv);
             norm2 = norm2 + v * v;
             let cw = hqw[k / 4u];

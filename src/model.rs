@@ -74,11 +74,11 @@ impl Params {
     /// never ignite. R1 also needs a wider input σ because its scale is
     /// e4m3(max|w|/127), whose positive floor is max|w| > 127·2⁻¹⁰ ≈ 0.124.
     ///
-    /// One anchor per slab is forced to ±σ. That makes every R1 slab clear the
-    /// e4m3 floor for every lawful `--slab` (including slab=1), while the remaining
-    /// values keep the uniform distribution. `w_out` and `b` stay zero: once the
-    /// seeded core produces a nonzero state, the readout gradient is nonzero and
-    /// learns normally.
+    /// One anchor per recurrent slab is forced to ±σ. That makes every recurrent R1
+    /// slab clear the e4m3 floor for every lawful `--slab` (including slab=1), while
+    /// the remaining values keep the uniform distribution. `w_out` and `b` stay zero:
+    /// once the seeded core produces a nonzero state, the readout gradient is nonzero
+    /// and learns normally.
     pub fn seed_fresh(&mut self, rng: &mut SplitMix64) {
         let (sigma, seed_core) = match self.w_hv.rung {
             Rung::R0 => (0.05, false),

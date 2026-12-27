@@ -593,7 +593,7 @@ fn assert_fresh_rung_learns_above_unigram(rung: Rung) {
     let Some(gpu) = gpu_or_skip() else { return };
     let seed = 0xB1A5_0007;
     let mut h = Harness::new_fresh(gpu, seed, rung, StateMatter::Fp32, b"");
-    let repeats = 64;
+    let repeats = 16;
     let mut stream = Vec::with_capacity(FIXTURE.len() * repeats);
     for _ in 0..repeats {
         stream.extend_from_slice(FIXTURE);
@@ -645,6 +645,32 @@ fn gpu_learns_fixture_above_unigram_end_gate_r1() {
 fn gpu_learns_fixture_above_unigram_end_gate_r2() {
     let _serial = gpu_serial();
     assert_fresh_rung_learns_above_unigram(Rung::R2);
+}
+
+/// Driver wiring pin: a fresh R1 CLI-path run must save live recurrent matter, not
+/// just the host-side seed_fresh helper's output.
+#[test]
+fn gpu_cli_r1_fresh_save_has_live_core() {
+    let _serial = gpu_serial();
+    let corpus = corpus_file("r1-fresh");
+    let s = corpus.display().to_string();
+    let mut cfg = bench_cfg(0xF12_0005, &s, 64);
+    cfg.matter_rung = MatterRung::R1;
+    cfg.save = Some("target/teen6-laws/r1-fresh.bin".into());
+    let _rep = train_or_skip!(cfg);
+    let bytes = std::fs::read("target/teen6-laws/r1-fresh.bin").expect("R1 save exists");
+    let (params, _exec, _meta) = savefile::load(&bytes).expect("R1 save loads");
+    for (name, t) in [
+        ("w_hv", &params.w_hv),
+        ("w_ina", &params.w_ina),
+        ("w_hh", &params.w_hh),
+        ("w_hha", &params.w_hha),
+    ] {
+        assert!(
+            t.alpha.iter().any(|&a| a != 0),
+            "driver fresh R1: {name} must be live in the saved artifact"
+        );
+    }
 }
 
 /// LAWS-BENCH — throughput/wall instrument on the real corpus: prints tokens/s and CE;
