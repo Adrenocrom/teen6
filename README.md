@@ -1,112 +1,448 @@
-# teen6-min
+# teen6 — a tiny GPU-trained byte-level online language model
 
-GPU-only, per-token byte-stream language model trained online by quantization-while-learning:
-256 raw bytes (no tokenizer), minGRU-style gated spine, FP16/int8/ternary weight matter ("rungs")
-written back every step through unbiased stochastic rounding, fp32 math/logits/Adam throughout,
-TEENV600 savefile. A GPU adapter is required for `train`; `eval`/`gen` are host walks over the
-savefile. The code documents its behavior as law-comments (doc comments stating the
-measured contract); the laws below are the contract, and `tests/laws.rs` is the laws
-bench that verifies them (see "Laws bench").
+teen6 trains a language model **online, one byte at a time, on a GPU**. It has a
+256-byte vocabulary (every possible byte, **no tokenizer**), one minGRU-style
+recurrent layer, fp32 math and Adam, and R0/R1/R2 weight storage (fp16, int8, or
+ternary). Weights are stored in their quantized "matter" form and written back
+every step with unbiased stochastic rounding; there is no fp32 master copy.
 
-## Build
+Only **`train` needs a GPU adapter**. **`eval` and `gen` are host-only** walks over
+a saved model, so you can inspect and sample a checkpoint on a machine without a
+GPU.
+
+| Verb | GPU needed? | What it does |
+|---|---|---|
+| `train` | yes | Trains online from a raw byte file; optionally writes checkpoints. |
+| `eval` | no | Scores the held-out tail recorded in a savefile. |
+| `gen` | no | Generates continuation bytes from a savefile. |
+
+## Quickstart
 
 ```sh
-cargo build --release   # wgpu 30 + pollster, normal dependencies, nothing feature-gated
+cargo build --release
+
+# Train on the bundled Shakespeare corpus (any non-empty byte file works).
+target/release/teen6 train --source shakespeare.txt --save run.bin
+
+# Evaluate the held-out tail recorded in run.bin.
+target/release/teen6 eval --load run.bin --source shakespeare.txt
+
+# Generate 64 continuation bytes after a text prompt.
+target/release/teen6 gen --load run.bin --prompt-text "ROMEO:" --len 64
 ```
 
-## Verbs
+`--save run.bin` writes **two files**:
 
-| Verb | Required | Flags (default) |
+- `run.bin` — the TEENV600 savefile (weights, recurrent state, and metadata).
+- `run.bin.opt` — the TEENVOPT sidecar (Adam moments, RNG stream cursor, and
+  schedule state). Keep the pair together; `--resume` needs both.
+
+`gen` prints **only the generated continuation bytes**, as lowercase hex (the
+prompt is not echoed). Decode the hex back to raw bytes with `xxd`:
+
+```sh
+target/release/teen6 gen --load run.bin --prompt-text "ROMEO:" --len 64 | xxd -r -p
+```
+
+The decoded bytes are raw output; they will look like text only when they are
+valid UTF-8.
+
+## Requirements and build
+
+- A Rust toolchain (the repo pins stable via `rust-toolchain.toml`) and Cargo.
+- For `train`: a GPU adapter/device supported by wgpu. For `eval` and `gen`:
+  no GPU is required.
+- Dependencies are ordinary, non-feature-gated crates (`wgpu` 30 and `pollster`).
+
+```sh
+cargo build --release
+# binary: target/release/teen6
+```
+
+`-h` / `--help` (before or after the verb) prints the full usage line and exits 0.
+
+## Concepts glossary
+
+| Term | Meaning |
+|---|---|
+| **hidden** (`n`, `nh`, width) | Size of the recurrent state vector, set by `--hidden` / `-d` (default 512). This is the model width, **not** a layer count. |
+| **slab** | Quantization group size for weight storage: a run of columns sharing one scale (default 64). It is **not** a layer or a context window. |
+| **matter rung** | How weights are stored: `R0` = fp16, `R1` = int8 with per-slab scales, `R2` = ternary with per-slab scales. Math is still fp32. |
+| **state rung** | How the recurrent hidden state is stored in the savefile: `fp32`, `fp16`, or `int8`. Math is still fp32. |
+| **CE** | Cross-entropy in nats per predicted byte (natural log). Lower is better. |
+| **savefile vs sidecar** | The TEENV600 savefile (`run.bin`) holds weights/state/metadata. The TEENVOPT sidecar (`run.bin.opt`) holds Adam moments, the RNG cursor, and schedule state. Resume needs both; eval/gen need only the savefile. |
+| **online training** | One pass over adjacent byte pairs in file order, updating after each token. No shuffling, no epochs, no tokenizer. |
+
+## Data preparation
+
+Any **non-empty raw byte file** is a valid corpus. teen6 reads the bytes exactly as
+they are and trains on adjacent pairs `(byte[t], byte[t+1])` in file order.
+
+- `--max-tokens` is the number of **training steps (byte pairs)**, not a context
+  length. There is no context-window preset; the recurrent state carries
+  information forward.
+- `--heldout-frac` (default `0.1`) records a **held-out tail** at the end of the
+  corpus. The carve start is stored in the savefile, and `eval` walks that tail.
+- Training does **not** automatically stop at the carve. If `--max-tokens` reaches
+  it, those "held-out" bytes are trained on, and both `train` and `eval` print an
+  in-sample note.
+
+**Concrete example:** for a 100,000-byte corpus, the default 10% carve starts at
+byte **90,000**. The default `--max-tokens 262144` would train straight through
+the tail. For a genuinely held-out eval, keep the step count below 90,000:
+
+```sh
+target/release/teen6 train --source corpus.bin --max-tokens 80000 --save run.bin
+target/release/teen6 eval --load run.bin --source corpus.bin
+```
+
+Eval normally uses the **same source file** that was used for training. The
+savefile's stored carve wins; `--heldout-frac` on `eval` only controls a
+mismatch note.
+
+## Model and training configuration examples
+
+These are **starting points, not quality guarantees or hardware-independent
+recommendations**. Throughput and memory use depend heavily on your GPU, driver,
+and corpus. The default `--hidden 512` is also a reasonable baseline.
+
+### SMALL — quick experiments
+
+```sh
+target/release/teen6 train \
+  --source shakespeare.txt \
+  --hidden 256 --slab 64 \
+  --matter-rung R0 --state-rung fp32 \
+  --max-tokens 32768 \
+  --save small.bin
+```
+
+### BIG — wider model
+
+```sh
+target/release/teen6 train \
+  --source shakespeare.txt \
+  --hidden 1024 --slab 64 \
+  --matter-rung R0 --state-rung fp32 \
+  --max-tokens 65536 \
+  --save big.bin
+```
+
+### LARGE — capacity/frontier example
+
+```sh
+target/release/teen6 train \
+  --source shakespeare.txt \
+  --hidden 8192 --slab 64 \
+  --matter-rung R0 --state-rung fp32 \
+  --max-tokens 4096 \
+  --save large.bin \
+  --save-every 1024 --keep-snapshots 1
+```
+
+**Warning:** the LARGE example is a capacity/frontier demonstration. It can be
+extremely slow and may exceed GPU memory or driver limits. Reduce `--hidden`
+(for example to 2048 or 4096) if it is refused or does not run on your device.
+
+### Size reference
+
+For hidden width `n`, the exact parameter count is:
+
+```
+P(n) = 2n^2 + 769n + 256
+```
+
+For the R0/fp32, slab-64 configuration used above:
+
+```
+savefile bytes = 129n^2/32 + 1583n + 3212
+sidecar bytes  = 196 + 8*P(n)
+```
+
+| Example | hidden `n` | Parameters `P(n)` | TEENV600 savefile | `.opt` sidecar |
+|---|---:|---:|---:|---:|
+| SMALL | 256 | 328,192 | 672,652 B (~0.64 MiB) | 2,625,732 B (~2.50 MiB) |
+| default | 512 | 918,272 | 1,870,476 B (~1.78 MiB) | 7,346,372 B (~7.01 MiB) |
+| BIG | 1024 | 2,884,864 | 5,851,276 B (~5.58 MiB) | 23,079,108 B (~22.0 MiB) |
+| LARGE | 8192 | 140,517,632 | 283,503,756 B (~270 MiB) | 1,124,141,252 B (~1.05 GiB) |
+
+Byte counts are exact for the listed configuration; human-readable units are
+rounded. Other matter/state rungs change the savefile size; the sidecar size
+depends only on `P(n)`.
+
+There are **no layer, head, or context-window presets**: teen6 has one recurrent
+layer, and `--slab` only controls quantization grouping. The hard width ceiling
+is `--hidden 46148` (the u32 RNG draw-stream ceiling), but that is an arithmetic
+bound, **not a practical target**. The train pre-gate also refuses widths whose
+Adam or RNG-window buffers exceed the device's `max_buffer_size`, often at a much
+smaller width.
+
+## Train flag reference
+
+### Data and run length
+
+| Flag | Default | Constraints and meaning |
 |---|---|---|
-| `train` | `--source` | `--max-tokens` (262144), `--hidden`/`-d` (512), `--slab` (64), `--eta-core` (1e-4), `--eta-out-factor` (100.0), `--heldout-frac` (0.1), `--seed` (0x5EED6), `--matter-rung R0\|R1\|R2` (R0), `--state-rung fp32\|fp16\|int8` (fp32), `--save` PATH, `--save-every` N (needs `--save`), `--resume` PATH, `--budget` N (0 = LR schedule off on fresh runs [default]) |
-| `eval` | `--load` | `--source` (held-out stream override) |
-| `gen` | `--load` | `--prompt-b` HEX \| `--prompt-text` STR, `--len` (64), `--gen-temp` (absent = greedy), `--gen-seed` (falls back to `--seed`) |
+| `--source PATH` | required | Non-empty raw byte file to train on. |
+| `--max-tokens N` | `262144` | Integer ≥ 1. Training steps (adjacent byte pairs). On `--resume`, means **additional** tokens. |
+| `--heldout-frac F` | `0.1` | Finite float in `[0,1)`. Fraction of the tail recorded as the held-out carve. |
+| `--seed S` | `388822` | Decimal `u64` (the default is `0x5EED6`). |
 
-Machine-wide range limits (independent of the device): `--hidden ≤ 46148`
-(`MAX_LAWFUL_NH`, the u32 draw-stream ceiling) and `--slab ≤ 256` (the R1/R2
-writeback trit scratch is a fixed `array<u32,256>`); both are refused at parse
-with exit 1. `--len ≤ 2^28` and `--heldout-frac ∈ [0,1)` are likewise parse-time
-refusals.
+### Model shape and storage
 
-`--matter-rung R1` trains with int8 matter (R2 = ternary); the rung is chosen at construction and
-fixed. Savefiles round-trip all three matter rungs and all three state arms.
-eval walks only the held-out carve recorded in the savefile (heldout_start): the tail of the --source bytes from that offset onward.
-The carve is genuinely held out only when the trained span stayed below it
-(`target < heldout_start`); when the trained span reaches the carve, `train` and
-`eval` each print one stderr note that the walk CE is (partly) in-sample.
-`-h`/`--help` (before or after the verb) prints the usage on stdout and exits 0.
-`--save-every N` takes a snapshot at every flush boundary that is an exact multiple of N
-(per flush, not per 128-token progress tick; not lcm(N,128)); snapshot and final artifacts
-are written atomically (tmp → fsync → rename).
-`--keep-snapshots K` (default 2) keeps only the newest K `*.snap*` artifacts after each
-snapshot write (oldest numeric suffix pruned; the final `--save` artifact is never pruned;
-`*.opt` sidecar siblings are swept alongside their rank and are never counted as snapshots).
+| Flag | Default | Constraints and meaning |
+|---|---|---|
+| `--hidden N`, `-d N` | `512` | Integer ≥ 1. Train pre-gate: ≤ 46148 and within the device's `max_buffer_size`. |
+| `--slab N` | `64` | `u32` in `1..=256`. Quantization group size, not a layer count. |
+| `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
+| `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
 
-`--resume PATH` continues a run from a savefile + its sidecar (`PATH + ".opt"`, loaded
-automatically). The on-file (nh, slab, rung, state, exec, Adam moments) REPLACE the
-construction flags — a `--hidden`/`--slab`/`--matter-rung`/`--state-rung` that disagrees with
-the file is refused with exit 3 (`--resume` may coexist with `--save` for a new artifact
-path). On resume `--max-tokens` means ADDITIONAL tokens beyond what is already trained;
-the sidecar budget below is absolute either way. `--budget N` (0 = off, default) is
-the total token budget B of the LR schedule; with it absent on a resume, the sidecar's
-stored B applies. On a resume an explicit `--budget 0` is indistinguishable from an
-absent flag and therefore also falls back to the stored B (there is currently no way
-to turn a resumed schedule off — see ideas.md).
+### Optimization
 
-## Adam sidecar (.opt)
+| Flag | Default | Constraints and meaning |
+|---|---|---|
+| `--eta-core F` | `1e-4` | Finite float > 0. Base/core learning rate. |
+| `--eta-out-factor F` | `100` | Finite float > 0 and ≤ 100. Output LR = `eta-core * factor` (default `1e-2`). |
+| `--budget N` | `0` | `u64` total token budget `B` for the F-A1 schedule. `0` disables the schedule on fresh runs; resume precedence is described below. |
 
-The Adam moments m/v + the step-stream cursor + the (t, B) schedule pair restore from an
-opt-in sidecar (`PATH + ".opt"`, TEENVOPT framing mirroring the savefile's 20-byte sections
-with a different magic); it is written beside every `--save`/snapshot artifact atomically
-(tmp → fsync → rename). TEENV600 itself still stores no optimizer state — law 3 is
-unchanged, the sidecar is what makes resume byte-exact. Sidecar shape/integrity failures
-exit 3 (the loader is total over bytes, W3 discipline). The F-A1 schedule (host-only, a
-pure per-step multiplier on η): linear warmup 0→η over max(1024, ⌈1%·B⌉) tokens → stable
-at η → (only when B ≥ 8 M) linear decay η→0.1·η over the final ⌈0.20·B⌉ tokens, then hold.
+### Checkpoints
 
-## Exit codes
+| Flag | Default | Constraints and meaning |
+|---|---|---|
+| `--save PATH` | none | Writes `PATH` and `PATH.opt`. Without it, no artifact is written. |
+| `--save-every N` | none | Integer ≥ 1; requires `--save`. Snapshot cadence at internal flush boundaries. |
+| `--keep-snapshots K` | `2` | Integer ≥ 1. Keeps the newest K snapshot pairs; the final `--save` pair is never pruned. |
+| `--resume PATH` | none | Resumes from `PATH` plus `PATH.opt`; shape flags must match the saved model. |
 
-`0` ok · `1` usage / unknown flag / malformed value / impossible configuration for this
-device (the pre-gate refuses a `--hidden` width whose Adam m/v buffers exceed the device's
-`max_buffer_size` before any allocation) ·
-`2` no GPU adapter or runtime I/O · `3` savefile/sidecar integrity.
+### What train prints
 
-## Laws
+Progress is a `\r`-updated stderr line at 128-token ticks:
 
-1. ChaCha8 consumes exactly `param_count(nh)` draws per step; window generation is bit-equal to
-   sequential draws; `ensure_stream_window` fails fast at the u32-draw ceiling with the remedies in
-   the panic message.
-2. SR writeback: `w_q = ⌊w/δ⌋·δ + δ·Bernoulli({w/δ})`, E[ΔW_q] = ΔW — per step, every rung. R1
-   int8 slabs recompute their e4m3 scales fresh per writeback; R2 is ternary + unbiased SR. RTNE
-   f16 by bit manipulation, never WGSL `round`.
-3. fp32 math, logits, CE, Adam moments; no fp32 master weight copy — matter is the storage; moments
-   never persisted, m = v = 0 after load (first-window boost is the documented behavior).
-4. WGSL numerics: parity-tanh (series < 0.35, exp-form ≥ 0.35), stable sigmoid, RTNE codecs.
-5. Softcap tanh(logits/30)·30 is training-only; generation always runs off (its gradient is folded
-   inside the kernels — do not simplify).
-6. Generation: prompt bootstrap with learning off, UTF-8 continuation mask (0xC2–DF→1, 0xE0–EF→2,
-   0xF0–F4→3 pending; non-continuation logits −∞), greedy default, temperature sampling on the
-   separate `--gen-seed` chain.
-7. Savefile `TEENV600`, per-section framing `[u32 id][u64 len][payload]` + checksums. THZ0 / WLAD /
-   YNGM / VB01 tails are refused with exit 3, not ignored. Resume = load + continue (seed, tick,
-   SR counters from the file); the TEENVOPT sidecar restores Adam m/v + the stream cursor
-   (law 3's "m = v = 0" is the no-sidecar fallback, still the documented behavior when the
-   sidecar is absent). The sidecar loader is TOTAL over bytes: a malformed sidecar never
-   panics — exit 3 with one line.
-8. No adapter: exit 2, one clear line, before any partial state exists.
-9. Adam bias-correction constants (`ADAM_B1`/`ADAM_B2`, `GAMMA_CAND = 2/3`) live in the kernel
-   uni table and mirror `src/config.rs` — never changed in one place alone.
+```text
+[train] t/target tok  pct% ce X ema Y rate tok/s eta H:MM:SS
+```
 
-## Laws bench
+The final stdout report is one line:
 
-`cargo test --test laws --release` runs 23 benches against the laws above (GPU benches skip on
-machines without an adapter; host benches always run: 15 host / 8 GPU after wave D
-added the F-A1 schedule, `--help`, RNG-cursor, tombstone-guard and vbytes exact-lattice
-host pins, and the review-2 wave added the resume-envelope, carve-overlap and
-Adam-bias-saturation host pins).
-The full suite is 56 benches across 7 live targets plus 4 comment-only tombstone targets.
-Fixture: `shakespeare.txt` when present,
-else a deterministic synthetic corpus. The bench pins the *measured* semantics of law 1: the
-rng window is ≥ `param_count + hidden` words and consumption is value-class aware (exactly-zero
-scalars draw nothing — at cold init the first step consumes 24832 of 26912 scalars at hidden=32),
-with the device cursor (`rb[271]`) advancing in exact lockstep by the per-row totals.
+```text
+tokens=... ce_window=... wall_secs=... tok_per_sec=... h1=... h2=...
+```
+
+`ce_window` is the mean online training CE, and `h1`/`h2` are the unigram/bigram
+entropies of the held-out carve (nats). `tokens` is the absolute token position
+(including earlier sessions on a resume). On a resumed run, `tok_per_sec` covers
+this session's tokens and wall time.
+
+## Checkpoints, snapshots, and resume
+
+**Artifact pair.** Every `--save` writes `PATH` (TEENV600) and `PATH.opt`
+(TEENVOPT). Writes are atomic: write `PATH.tmp`, `fsync`, rename over the
+destination, then best-effort sync the parent directory. A failed final save or
+sidecar write is fatal; a failed snapshot write is reported and the run
+continues.
+
+**Snapshots.** With `--save-every N`, a snapshot is written at each internal
+flush boundary whose absolute token count is an exact multiple of `N`, named:
+
+```text
+PATH.snapN      PATH.snapN.opt
+```
+
+Because snapshots ride flush boundaries, this is **not an exact every-N-tokens
+guarantee**. After each successful snapshot, `--keep-snapshots K` prunes the
+oldest snapshot pairs; `.opt` siblings are swept with their snapshot and are not
+counted as separate snapshots. The final `PATH` / `PATH.opt` pair is never
+pruned.
+
+**Resume.** `--resume PATH` loads `PATH` and `PATH.opt` automatically. The saved
+shape replaces the construction flags, and any `--hidden`, `--slab`,
+`--matter-rung`, or `--state-rung` you pass must match the file (exit 3 on
+mismatch). For a non-default model, repeat the original shape flags. Resume also
+checks sidecar/savefile coherence and assumes the **same source stream**; the
+corpus must extend past the checkpoint's token position. The stored carve and
+provenance are carried forward, so a new `--heldout-frac` does not re-carve a
+resumed run.
+
+On resume, `--max-tokens` means **additional** tokens beyond the checkpoint.
+`--save` may name a new artifact path:
+
+```sh
+target/release/teen6 train \
+  --source shakespeare.txt \
+  --resume big.bin \
+  --hidden 1024 --slab 64 \
+  --matter-rung R0 --state-rung fp32 \
+  --max-tokens 16384 \
+  --save big-continued.bin
+```
+
+**Budget precedence on resume:** an explicit `--budget N` with `N > 0` wins.
+An absent `--budget`, or an explicit `--budget 0`, falls back to the budget `B`
+stored in the sidecar. Consequently, a resumed schedule currently **cannot be
+disabled** with `--budget 0`.
+
+## Evaluation
+
+```sh
+target/release/teen6 eval --load run.bin --source shakespeare.txt
+```
+
+Both `--load` and `--source` are required. Eval is host-only.
+
+- The savefile's **stored carve wins**: eval walks the tail of `--source` from
+  the recorded `heldout_start`. `--heldout-frac` only controls a note when it
+  disagrees with the fraction implied by the stored carve and this source.
+- If the stored carve overlaps the trained span, eval prints a note that the
+  walk CE is (partly) **in-sample**.
+- If the stored carve leaves no bytes in this source (for example,
+  `heldout_start == source length`), eval fails with exit 2.
+
+Output lines look like:
+
+```text
+tick N CE X (H1 Y)
+```
+
+`N` is the evaluation window index, `CE` is mean cross-entropy in nats over the
+scored portion of that window, and the parenthesized `H1` is **CE minus the
+held-slice unigram entropy** — a delta, not raw entropy. Negative values mean
+the model beats the unigram baseline on that slice.
+
+## Generation
+
+```sh
+target/release/teen6 gen --load run.bin --prompt-text "ROMEO:" --len 128
+target/release/teen6 gen --load run.bin --prompt-b 6162 --len 64 --gen-temp 0.8 --gen-seed 7
+```
+
+- `--load` is required. Generation is host-only and starts from the hidden state
+  stored in the savefile (zeros if no matching state is present), then processes
+  the prompt with learning off.
+- `--prompt-text STR` uses the string's bytes. `--prompt-b HEXBYTES` supplies raw
+  bytes as an even-length hex string (for example `6162` = `ab`) and **takes
+  precedence** over `--prompt-text`. With neither, the prompt is the single byte
+  `0x61` (`'a'`).
+- `--len N` defaults to `64`; allowed range is `1..=2^28`. It counts generated
+  bytes only, excluding the prompt.
+- Decoding is **greedy by default**. `--gen-temp F` (finite, > 0) enables
+  temperature sampling.
+- `--gen-seed U64` falls back to `--seed`, then to `388822`; the effective
+  sampling seed is the savefile's `gen_seed` XOR that value.
+- Output is continuation-only lowercase hex. A UTF-8 continuation mask is
+  applied while sampling: lead bytes `C2–DF`, `E0–EF`, and `F0–F4` require 1, 2,
+  or 3 continuation bytes, and non-continuation logits are masked to `-inf`
+  meanwhile.
+
+## Exit codes and troubleshooting
+
+| Code | Meaning |
+|---:|---|
+| `0` | Success. |
+| `1` | Usage error, unknown/malformed flag, or a configuration the device refuses (including the width pre-gate). |
+| `2` | No GPU adapter, or runtime I/O error. |
+| `3` | Savefile/sidecar integrity failure. |
+
+Common issues:
+
+- **"no usable adapter/device" (exit 2):** `train` needs a working wgpu adapter.
+  Check your GPU drivers/backend. `eval` and `gen` do not need one.
+- **Missing source:** `train` and `eval` require `--source`; a read failure is
+  exit 2.
+- **Missing sidecar:** `--resume` reads `PATH.opt` automatically. Keep the
+  savefile and sidecar together; a missing sidecar is an I/O error (exit 2).
+- **Resume mismatch (exit 3):** repeat the saved `--hidden`, `--slab`,
+  `--matter-rung`, and `--state-rung`. Sidecar/savefile shape or counter
+  mismatches are also integrity failures.
+- **Corrupt savefile (exit 3):** bad magic, checksum mismatch, truncation,
+  unknown sections, and legacy `THZ0` / `WLAD` / `YNGM` / `VB01` tails are
+  refused, not ignored.
+- **Impossible width (exit 1):** `--hidden` above 46148, or a width whose Adam
+  m/v or RNG-window buffers exceed `max_buffer_size`, is refused before
+  allocation. Lower `--hidden`.
+- **In-sample note:** this is a warning, not an error. Reduce `--max-tokens`
+  below the carve start if you need a genuinely held-out eval.
+- **Device loss:** some driver failures are fail-fast panics (often exit 101)
+  rather than clean exit codes. On the development radv/amdgpu stack, the R2
+  scale test `gpu_scale_rung_r2_n1024` is a known environmental context-loss
+  failure; R2 is not as well validated as R0/R1.
+
+## Learning-rate schedule (F-A1)
+
+`--budget B` enables a host-only schedule that multiplies the learning rate.
+Let `eta` be `--eta-core` and let `t` be the absolute 1-indexed token position.
+The output learning rate is always `eta_out_factor * eta(t)`.
+
+- **`B = 0`:** schedule off; `eta(t) = eta` (constant) on fresh runs.
+- **`B > 0`:** warmup over `W = max(1024, ceil(0.01*B))` tokens, linearly from 0
+  to `eta`, then stable at `eta`.
+- **Only when `B >= 8,000,000`:** over the final `D = ceil(0.20*B)` tokens, decay
+  linearly from `eta` to `0.1*eta`, then hold `0.1*eta`:
+
+  ```text
+  eta(t) = eta * (1 - 0.9 * min((t - (B - D)) / D, 1))   for t > B - D
+  ```
+
+The schedule is a pure function of absolute `(t, B)`, so it continues at the
+same absolute positions across resumes. See the resume section for budget
+precedence.
+
+## Tests
+
+```sh
+cargo test --test laws --release      # 23 benches: 15 host, 8 GPU
+cargo test --test scale --release
+cargo test --test big_scale --release
+```
+
+GPU benches skip cleanly when no adapter is available; host benches always run.
+The full suite is 56 benches across 7 live targets, plus 4 comment-only
+tombstone targets. Tests use `shakespeare.txt` when present, otherwise a
+deterministic synthetic corpus.
+
+The laws bench also pins the measured RNG accounting: the window capacity is
+`param_count + hidden` words, while actual draws are value-class aware (at cold
+init, the first step at hidden=32 consumes 24,832 of 26,912 scalars).
+
+As noted above, `gpu_scale_rung_r2_n1024` is a known environmental radv/amdgpu
+context-loss failure on the development machine, not a portable quality signal
+for R2.
+
+## Implementation contract (advanced)
+
+The source documents its behavior as law-comments; `tests/laws.rs` is the bench
+that verifies them. These nine laws are the implementation contract.
+
+1. **RNG stream.** The per-step RNG window has capacity `param_count(nh) + nh`
+   words. Actual consumption is value-class aware — exactly-zero scalars draw
+   nothing — so consumed draws are not the same as window capacity; the device
+   cursor advances by the per-row actual totals. Window generation is bit-equal
+   to sequential ChaCha8 draws, and `ensure_stream_window` fails fast at the
+   u32-draw ceiling with the remedies in the panic message.
+2. **SR writeback.** `w_q = floor(w/δ)·δ + δ·Bernoulli({w/δ})`,
+   `E[ΔW_q] = ΔW` — per step, every rung. R1 int8 slabs recompute their e4m3
+   scales fresh per writeback; R2 is ternary plus unbiased SR. RTNE f16 is done
+   by bit manipulation, never WGSL `round`.
+3. **Precision and optimizer state.** fp32 math, logits, CE, and Adam moments;
+   no fp32 master weight copy — matter is the storage. **TEENV600 itself stores
+   no optimizer state; the TEENVOPT `.opt` sidecar does**, so `--resume` restores
+   Adam m/v and the stream cursor. A load without a sidecar starts `m = v = 0`
+   (the documented first-window boost).
+4. **WGSL numerics.** Parity-tanh (series < 0.35, exp-form ≥ 0.35), stable
+   sigmoid, RTNE codecs.
+5. **Softcap.** `tanh(logits/30)·30` is training-only; generation always runs
+   with it off. Its gradient is folded inside the kernels — do not simplify.
+6. **Generation.** Prompt bootstrap with learning off, UTF-8 continuation mask
+   (`0xC2–DF`→1, `0xE0–EF`→2, `0xF0–F4`→3 pending; non-continuation logits
+   −∞), greedy default, temperature sampling on the separate `--gen-seed`
+   chain.
+7. **Savefile integrity.** `TEENV600` uses per-section framing
+   `[u32 id][u64 len][u32 0][u32 fnv1a32]` plus payload. `THZ0` / `WLAD` /
+   `YNGM` / `VB01` tails are refused with exit 3, not ignored. Resume = load +
+   continue (seed, tick, SR counters from the file); the TEENVOPT sidecar
+   restores Adam m/v plus the stream cursor (law 3's `m = v = 0` is the
+   no-sidecar fallback). The sidecar loader is **total over bytes**: a malformed
+   sidecar never panics — exit 3 with one line.
+8. **No adapter.** Exit 2, one clear line, before any partial state exists.
+9. **Adam constants.** The Adam bias-correction constants (`ADAM_B1` /
+   `ADAM_B2`, `GAMMA_CAND = 2/3`) live in the kernel uni table and mirror
+   `src/config.rs` — never changed in one place alone.
