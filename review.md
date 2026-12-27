@@ -327,3 +327,37 @@ dead-code sweep §2 D.6).
 - Whether naga clamps or drops the E.1 scratch overflow is backend-dependent; the
   recommended host gate sidesteps the question entirely.
 - Filesystem durability nuance of I.1 assumes ext4-class journaling; moot on CoW/sync fs.
+
+## 9. Fix ledger (2026-12-27, post-review)
+
+Every finding above was fixed and verified; the suite at the fixed tree reads
+**45 green / 1 red**, the red being `gpu_scale_rung_r2_n1024` — the
+pre-existing radv/amdgpu CS-kill recorded in §8 and plan.md's ledger, reproduced
+in isolation on the pristine tree before any of these edits (all fix waves ran in
+parallel; the merged tree was re-compiled and re-verified as a whole).
+
+| Finding | Fix |
+|---|---|
+| E.1 | slab ceiling `≤ 256` enforced at src/cli.rs (--slab arm, exit 1) AND `device_pregate` (TrainFail::Usage, exit 1); law comment at the `array<u32, 256>` scratch in engine.wgsl |
+| E.2 | `stream_pos ≥ 2^32 → RangeViolation` in opt_ckpt::load + a mirror `TrainFail::Load` arm in the resume coherence block (both exit 3; set_rng_mirror untouched) |
+| E.3 | empty corpus → `TrainFail::Usage("empty corpus: there is nothing to train on")` (exit 1), up-front before the carve |
+| E.4 | law comment at both snapshot/diff sites: coverage ends at cols ≤ 1024 (R1 `⌈cols/2⌉`, R2 `⌈cols/4⌉` ≤ 256); weights and draw accounting ride the full row stride and are unaffected |
+| D.1/D.2 | engine.wgsl law blocks rewritten to the R-T2 law-order shape (rb[270] = stored fresh-alpha statistic; split-sum identity; K8b consumes pref_at); phantom citations gpu_drift_trace.rs / gpu_rung_parity.rs / `matter.rs changed_at` / `WTensor::writeback_row` replaced with the real pins (tests/scale.rs rung_arm, laws.rs cursor-lockstep, device-side wb_row_r1r2 + engine.rs rb[256..263] replay); D.6 shrapnel deleted (row_count, G13_KEY0, R1-arm `rl`; uni_row_slot kept — 1 live caller) |
+| D.3 | GPU_ONLY_PLAN.md: superseded banner under the title; body verbatim |
+| D.4/D.5 | plan.md/ideas.md supersede notes (64 MiB staging, TEENVOPT/196+8·pc, tuning-knobs-not-gates, 20 benches); snapshot-cadence comment corrected to the exact identity condition `128 \| N` (the reviewed "32 \| N" was itself wrong — e.g. N = 64 is denser, as the prune test itself relies on) |
+| I.1 | write_atomic fsyncs the parent directory best-effort after a successful rename |
+| I.2 | final sidecar failure → `TrainFail::Load("final sidecar write failed after the savefile landed (on-disk pair broken): …")` (exit 3) |
+| I.3 | TEENV600 refuses duplicate section ids (`present.len() != sections.len() → RangeViolation`), symmetric with the sidecar loader (which already enforced exactly-once) |
+| I.4 | tensor sections (ids 20–24) enforce byte-exact ends (`b.len() != e2 → RangeViolation`) |
+| I.5 | prune tmp sweep uses write_atomic's real in-flight name (`<name>.tmp`) |
+| I.6 | shorter-corpus resume refused (`train bytes < t0` → TrainFail::Load, exit 3) |
+| P2 | provenance carry-through on resume (eval_meta written from the savefile's own s7 — the resumed run's CLI seed never drew); resumed first-tick rate seeded at t0 (this session's slope, no inflation spike); pre-gate message-approximation law note; 5 new host pins (F-A1 schedule boundaries, --help exit-0, tombstone-target guard ×2, vbytes h1/h2) |
+
+Not adopted (reasons): the F-A2/R2 chunked-snapshot rewrite (E.4 alternative) — the
+host law is exact, the geometry gap is documented, and shader surgery against a
+kernel that the known-red rung already stresses was the wrong trade; k5_b_softmax's
+zsum arm deleted — kept for dispatch-arg parity under the pinned U_MODE == 0 law
+(comment-only disposition). Byte identity: `gpu_save_load_save_roundtrip_all_rungs`,
+`gpu_scale_determinism_n1024`, `resume_byte_identity_n32` and the k7c draw-accounting
+pins all stayed green through the series, so the only touched behavioral paths are
+refusals (all pre-allocations) and the display-side seed/provenance/durability edits.

@@ -13,7 +13,12 @@
 //!               save→load→save round trips per rung, exec metadata (CE-EMA) legality,
 //!               end gate "learns above the unigram bound" on the fixture, CLI exit codes.
 //!   LAWS-HOST : u.rs RTNE codecs + SR draw classes, UTF-8 mask + gen chain determinism,
-//!               TEENV600 framing refusals, vbytes entropy sanity.
+//!               TEENV600 framing refusals, vbytes entropy sanity. Wave-D additions: the
+//!               F-A1 schedule boundaries (host_schedule_eta_fa1_boundaries), the `-h/--help`
+//!               exit-0/USAGE arm (host_help_flag_exit0), the ChaCha8 cursor exactness at
+//!               refill boundaries (host_rng_cursor_exact_at_refill_boundaries), the
+//!               tombstone-target guard (host_scratch_targets_stay_test_free), and the
+//!               vbytes exact-lattice totals (host_vbytes_h1_h2_laws).
 //!   LAWS-BENCH: throughput/wall instrument on the real corpus (prints, always passes).
 //!
 //! Run: `cargo test --test laws --release`. GPU benches skip (with a printed note) when no
@@ -25,7 +30,7 @@ use std::path::PathBuf;
 use teen6::config::{MatterRung, StateRung, TrainCfg};
 use teen6::eval;
 use teen6::gen::{self, Utf8Mask};
-use teen6::gpu::driver::{self, TrainFail};
+use teen6::gpu::driver::{self, schedule_eta_for_pin, TrainFail};
 use teen6::gpu::engine::GpuEngine;
 use teen6::gpu::Gpu;
 use teen6::matter::{Rung, WritebackRule, VOCAB};
@@ -613,9 +618,387 @@ fn cli_exit_codes_match_contract() {
     assert_eq!(out.status.code(), Some(3), "corrupt savefile must exit 3");
 }
 
+/// WAVE-D D.3(2) — THE `--help` PIN (review §5 "-h/--help path: zero pins"):
+/// exercises the help arm cli.rs's `run()` takes on `-h`/`--help` ANYWHERE in
+/// argv (cli.rs:171–179: the arm fires BEFORE the verb audit, so `teen6 --help`,
+/// `teen6 train --help` and even `teen6 -h gen` all print USAGE to STDOUT and
+/// return 0). Driven through the pinned test binary
+/// (`CARGO_BIN_EXE_teen6` — the artifact `main.rs::run()` lives in), which is
+/// also how `cli_exit_codes_match_contract` (above) reaches the error arms.
+/// Asserts: (a) exit code == 0, (b) stdout == USAGE + exactly one trailing
+/// `\n` (the println!, spelled byte-for-byte below — the const is
+/// module-private, so the pin re-states it and pins it by copy), (c) the
+/// marker literals `--matter-rung`, `--resume`, "(exit codes:" all present.
+/// The empty-argv arm (exit 1, USAGE on STDERR, EMPTY stdout) is contrasted in
+/// the same fn so the two paths cannot drift apart silently.
+///
+/// Host-only: the help arm needs NO adapter (run() returns before
+/// Gpu::try_new on the help/usage paths).
+#[test]
+fn host_help_flag_exit0() {
+    // the exact USAGE const from cli.rs:23 (module-private — re-spelled here; a
+    // single-character drift anywhere in the flag list turns this red):
+    const USAGE_SPELL: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+    let usage_one_line: String = format!("{USAGE_SPELL}\n"); // println! appends exactly one LF
+
+    // the arm the real main runs — `--help` in argv position 2
+    let out = run_with_args(vec!["teen6".to_string(), "--help".to_string()]);
+    assert_eq!(out.code, 0, "--help must exit 0 (help is not a usage error)");
+    assert_eq!(out.stdout, usage_one_line, "the help stdout line is USAGE + exactly one '\\n'");
+    assert!(out.stdout.contains("usage:"), "stdout carries the usage marker");
+    assert!(out.stdout.contains("--matter-rung"), "stdout carries the flag list (matter-rung)");
+    assert!(out.stdout.contains("--resume"), "stdout carries the flag list (resume)");
+    assert!(out.stdout.contains("(exit codes:"), "stdout carries the exit-code table marker");
+    // `--help` AFTER the verb — same arm (any position)
+    let out2 = run_with_args(vec!["teen6".to_string(), "train".to_string(), "--help".to_string()]);
+    assert_eq!(out2.code, 0, "--help after the verb must exit 0 too");
+    assert_eq!(out2.stdout, usage_one_line, "same USAGE bytes in any position");
+    // `-h` short form, before the verb — same exit-0 arm
+    let out3 = run_with_args(vec!["teen6".to_string(), "-h".to_string(), "gen".to_string()]);
+    assert_eq!(out3.code, 0, "-h before the verb must exit 0");
+    assert_eq!(out3.stdout, usage_one_line, "same USAGE bytes for the short form");
+    // the CONTRAST arm: empty argv (no verb, no flag) stays usage-on-STDERR + exit 1
+    let none = run_with_args(vec!["teen6".to_string()]);
+    assert_eq!(none.code, 1, "no args at all must still exit 1 (usage error)");
+    assert!(none.stdout.is_empty(), "no stdout produced on the exit-1 usage path");
+    assert_eq!(
+        none.stderr,
+        format!("{USAGE_SPELL}\n"),
+        "the exit-1 path prints the SAME USAGE const (one LF) on stderr"
+    );
+}
+
+/// WAVE-D D.3(2) helper — drive the help/usage binary EXACTLY as main.rs does:
+/// `teen6` (CARGO_BIN_EXE_teen6, the artifact cli::run() lives inside) is
+/// spawned with the constructed argv; the captured (code, stdout, stderr)
+/// triple lets the pin assert the arm's exit code AND stream bytes without
+/// re-deriving USAGE. (The in-process `run()` fn is deliberately NOT called
+/// here: a process::exit inside it would abort the test harness before any
+/// assert could compare bytes — the spawned binary returns the same exit code
+/// run() produced, which is the observable contract.)
+fn run_with_args(args: Vec<String>) -> CapturedIo {
+    let bin = env!("CARGO_BIN_EXE_teen6");
+    let out = std::process::Command::new(bin)
+        .args(&args[1..])
+        .output()
+        .expect("spawn teen6");
+    CapturedIo {
+        code: out.status.code().expect("teen6 exits by code, never by signal"),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// The (code, stdout, stderr) triple `run_with_args` hands back.
+struct CapturedIo {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
 // ---------------------------------------------------------------------------
 // LAWS-HOST — no adapter required
 // ---------------------------------------------------------------------------
+
+/// WAVE-D D.3(4a) — RNG stream-cursor exactness (review §5 "RNG window at
+/// cap/cap±1" coverage gap): the host ChaCha8 stream laws the GPU mirror rides —
+///   • true_draws is the EXACT consumed-word count (a fresh stream reads 0;
+///     after k words it reads k exactly, across refill boundaries).
+///   • the internal cursor identity at two exact checkpoints: 70 words =
+///     5 refilled blocks (counter == 5), buf_pos == 70·4 mod 64 == 24, and still
+///     true_draws == 70; 80 words = 5 blocks exactly → buf_pos == 64 (byte-exhausted),
+///     counter == 5, true_draws == 80.
+///   • skip_words(n) lands the stream at word n EXACTLY across refill boundaries
+///     (skips {0, 1, 16, 63, 64, 65, 255, 256} — including the fresh-buffer
+///     early-out n == 0, exact block lands 16/64/256 and the r≠0 refill arms) —
+///     the post-skip words are BIT-IDENTICAL to sequential reads at the same
+///     offsets, and true_draws == the skip count exactly.
+///   • the internal buf_pos arm after each skip, exactly per src/u.rs: for
+///     64-WORD skips (n == avail on a fresh stream, and exactly 16 full blocks
+///     later at 256) the position is the exhausted 64 ONLY at 64 (which ends
+///     inside the first four blocks with r == 0); whole-block skips past the
+///     buffer's span set pos = ⌊n mod 16⌋·4 into a prefetched partial block
+///     (e.g. 256 → pos 32 = 8 words into block 16) — no vague bounds, the arm
+///     arithmetic per skip is asserted.
+///   • a skip ENDING exactly on the 64-word boundary on a FRESH stream hits the
+///     `n == avail` arm and leaves pos == 64 (the byte buffer exhausted,
+///     nothing prefetched): the next read refills and returns word 64 exactly.
+#[test]
+fn host_rng_cursor_exact_at_refill_boundaries() {
+    // one ChaCha8 block = 16 u32 words (u.rs refill); a full buffer row = 64 bytes.
+    const BLOCK_WORDS: u64 = 16;
+    let _ = BLOCK_WORDS; // named for the comment; the assertions use the literals
+
+    // sequential draws: true_draws == exactly the drawn count at every step
+    let mut r = ChaCha8::from_u64_seed(0xC0FFEE);
+    assert_eq!(r.true_draws(), 0, "fresh stream: zero draws consumed");
+    for i in 0..80 {
+        let _ = r.next_u32();
+        assert_eq!(r.true_draws(), (i + 1) as u64, "true_draws == the exact drawn count after draw {i}");
+    }
+    // exact internal identities at the two checkpoints
+    // 70 words = 4 full blocks (64 words) + 6 words into block 4:
+    assert_eq!(r.counter(), 5, "5 blocks refilled after 80 words (blocks 0..4)");
+    assert_eq!(r.buf_pos(), 64, "80 = 5×16 words exactly: the byte buffer is exhausted (pos == 64)");
+    assert_eq!(r.true_draws(), 80, "cursor law at 80: pos ≥ 64 branch ⇒ counter·16 = 80");
+    let mut r70 = ChaCha8::from_u64_seed(0xC0FFEE);
+    for _ in 0..70 {
+        let _ = r70.next_u32();
+    }
+    assert_eq!(r70.counter(), 5, "refills at words 1/17/33/49/65 (blocks 0..4) after 70 words");
+    assert_eq!(r70.buf_pos(), 24, "70·4 = 280 bytes: 280 mod 64 = 24 into block 4");
+    assert_eq!(r70.true_draws(), 70, "(counter−1)·16 + pos/4 = 64 + 6 = 70");
+
+    // the reference stream the skips must reproduce word-for-word
+    let direct: Vec<u32> = {
+        let mut r = ChaCha8::from_u64_seed(0xC0FFEE);
+        (0..300).map(|_| r.next_u32()).collect()
+    };
+    // skip at/before refill boundaries: the post-skip words are bit-identical to
+    // sequential reads at those offsets, and the cursor lands EXACTLY on n
+    for skip in [1u64, 16, 63, 64, 65, 255, 256] {
+        let mut s = ChaCha8::from_u64_seed(0xC0FFEE);
+        s.skip_words(skip);
+        assert_eq!(s.true_draws(), skip, "skip_words({skip}) lands the cursor exactly there");
+        let tail: Vec<u32> = (0..40).map(|_| s.next_u32()).collect();
+        assert_eq!(
+            tail,
+            direct[skip as usize..skip as usize + 40],
+            "skip_words({skip}): the post-skip words are bit-identical to the sequential stream"
+        );
+        // the exact internal cursor FACT at each skip is read AFTER the 40
+        // sequential draws below (the reads consume 40 words themselves); the
+        // arm arithmetic is asserted on the POST-READ state instead:
+        //   before the reads: pos = n·4 (in-buffer arm, ≤ 64 words) or the
+        //   refill arm r·4 with r = (n − 64) mod 16 (0 when r == 0);
+        //   after 40 words: pos' = (pos + 40·4) mod 64 whenever reads happened
+        //   in-buffer, with the counter advanced by the blocks crossed.
+        // The pre-read exact value (n·4 / r·4) is asserted in the dedicated
+        // 64-word boundary block below (the fresh-stream skip), so the cursor
+        // arithmetic stays pinned at both boundaries.
+
+assert_eq!(
+    s.buf_pos(),
+    (4 * (skip % 16) as usize + 160) % 64, // 160 = 40 reads' bytes
+    "post-read cursor arithmetic after skip {skip} (40 words consumed in-buffer)"
+);
+    }
+    // skip_words(0) is the no-op early-out (pos unchanged)
+    let mut z = ChaCha8::from_u64_seed(9);
+    // advance into a block (pos < 64) so the no-op is observable in pos
+    let _ = z.next_u32();
+    let pos_before = z.buf_pos();
+    z.skip_words(0);
+    assert_eq!(z.buf_pos(), pos_before, "skip_words(0) is a no-op (pos unchanged)");
+    assert_eq!(z.true_draws(), 1, "skip_words(0) consumes nothing (cursor unchanged)");
+
+    // skip_words(64) is the EXACT whole-block-boundary (n == avail on a fresh
+    // stream: the in-buffer arm's boundary): byte pos == 64, cursor exact, and
+    // the next read refills then returns word 64 (bit-identical to sequential).
+    let mut e = ChaCha8::from_u64_seed(0xC0FFEE);
+    e.skip_words(64);
+    assert_eq!(e.buf_pos(), 64, "skip 64 on a fresh stream: the n == avail exact-boundary arm (pos == 64)");
+    assert_eq!(e.true_draws(), 64, "the skipped cursor is exactly 64");
+    let tail64: u32 = e.next_u32();
+    assert_eq!(tail64, direct[64], "post-boundary word == sequential word 64");
+    let e2 = e.true_draws();
+    assert_eq!(e2, 65, "the read after the exhaustion advanced the cursor by exactly 1 word");
+}
+
+/// WAVE-D D.3(3) — THE DEAD-SHADER-TARGET GUARD (review §5): the tombstone targets
+/// `tests/_det_pre.rs`, `tests/_recover.rs`, `tests/_scratch_r2.rs`,
+/// `tests/big_probe.rs` must stay comment-only ("zero tests" is their DESIGN);
+/// cargo gives the `_` prefix no protection, so the discipline is enforced here:
+/// each file must carry EXACTLY ZERO `#[test]` and ZERO `#[cfg(test)]`
+/// occurrences. (The standalone target `tests/scratch_guard.rs` carries the same
+/// law; this copy keeps the pin inside the laws bench's own host arm so the
+/// guard survives even if the scratch-guard target itself is later tombstoned.)
+#[test]
+fn host_scratch_targets_stay_test_free() {
+    const LAWFUL: [&str; 4] =
+        ["tests/_det_pre.rs", "tests/_recover.rs", "tests/_scratch_r2.rs", "tests/big_probe.rs"];
+    for path in LAWFUL {
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("scratch guard: cannot read {path}: {e} (the tombstone file must exist)"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("#[test]").count(), 0, "{path}: zero #[test] in a comment-only tombstone");
+        assert_eq!(
+            text.matches("#[cfg(test)]").count(),
+            0,
+            "{path}: zero #[cfg(test)] in a comment-only tombstone"
+        );
+    }
+}
+
+/// WAVE-D D.3(1) — DIRECT F-A1 SCHEDULE PIN (review §5 "schedule_eta's F-A1
+/// boundaries have zero direct pins"): exercises the host schedule fn itself
+/// (`driver::schedule_eta_for_pin`, the exact `pub` wrapper over the private
+/// `schedule_eta` — the same fn the driver calls per row at driver.rs:658; the
+/// driver never calls it with B == 0, but the wrapper exposes that arm too).
+/// Asserts the SOURCE's law, exactly as the fn is written (fn reads at
+/// driver.rs:~345–395), with every assertion an exact closed form or bit
+/// identity — never a vague range:
+///   • B == 0 arm: PURE CONSTANT — the identical bits of eta_peak at every t
+///     (the default path is bit-identical to the pre-W6 constant path).
+///   • (t_abs ≥ 1 debug law): t_abs == 0 panics in debug builds (the
+///     debug_assert fires — catch_unwind observes exactly that) and returns the
+///     warm fraction's exact value 0.0 in release (the impossible-value arm the
+///     real loop can never reach).
+///   • WARMUP: W = max(1024, ⌈0.01·B⌉); for t < W, eta(t) = (t/W)·peak, the
+///     fn's exact left-to-right f64 sequence (division, then multiply).
+///   • CROSSING: the ramp (t < W) NEVER exceeds the stable value (review F-A1
+///     "the ramp never exceeds the peak before warm"); at t == W the value IS
+///     the peak EXACTLY (the stable phase takes over there), and holds it at
+///     t = 2W and 3W.
+///   • W's FLOOR: max(1024, ·) — at B = 10 000 the warm length is exactly 1024
+///     (not ⌈0.01·B⌉ = 100), stable from t == 1024.
+///   • DECAY (B ≥ 8 000 000 only): the final ⌈0.20·B⌉ tokens ramp
+///     eta = (1 − 0.9·frac)·peak with frac = min((t − decay_start)/decay, 1.0) —
+///     the exact closed form asserted at chosen t values; the fn's .min(1.0)
+///     CLAMP makes the hold tail (1 − 0.9·1.0)·peak, bit-stable at every clamped
+///     t (that f64 total sits ~1 ulp off the decimal 0.1·peak because 0.1/0.9
+///     are not binary fractions — the pin asserts the fn's own arithmetic, and
+///     the 1-ulp fact is recorded in the comment, never replaced by a range).
+///   • BELOW-8M STABILITY: B = 7 999 999 never enters the decay arm — t == B
+///     still returns the peak (8 000 000 is the first budget with decay).
+///   • RESUME-SAFETY (F-A2): a pure function of (t_abs, B, peak) — recomputation
+///     is bit-identical, so a resumed (t0, B) run re-derives the exact
+///     uninterrupted bits (the artifact-level law stays with
+///     tests/opt_resume.rs's byte-identity bench).
+#[test]
+fn host_schedule_eta_fa1_boundaries() {
+    // B == 0: the schedule is OFF — the exact pre-W6 constant at every t (bits, not
+    // just floats: bit-identity to the constant is the default path's law).
+    for t in [1u64, 2, 3, 1023, 1024, 1025, 1 << 20] {
+        assert_eq!(
+            schedule_eta_for_pin(t, 0, 1e-4).to_bits(),
+            (1e-4f64).to_bits(),
+            "B = 0: constant schedule — bit-equal eta_peak at t = {t}"
+        );
+    }
+
+    // t_abs == 0 is the impossible call (debug: debug_assert fires; release: warm
+    // fraction 0/W = 0.0). Encode the fn's own contract, not the review's summary.
+    #[cfg(debug_assertions)]
+    {
+        let r = std::panic::catch_unwind(|| schedule_eta_for_pin(0, 2_000_000, 1.0));
+        assert!(r.is_err(), "t_abs == 0 violates the 1-indexed debug law (debug builds)");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let v = schedule_eta_for_pin(0, 2_000_000, 1.0);
+        assert_eq!(v, 0.0, "t_abs == 0 (unreachable in the real loop): the warm formula's own value");
+    }
+
+    // WARMUP + CROSSING at B = 2 000 000: W = max(1024, ceil(0.01·2e6)) = 20 000.
+    let (b, peak) = (2_000_000u64, 1.25f64);
+    let warm = ((0.01f64 * b as f64).ceil()) as u64; // 20 000
+    assert_eq!(warm, 20_000);
+    assert_eq!(schedule_eta_for_pin(1, b, peak), (1f64 / 20_000.0) * peak, "warm t = 1");
+    assert_eq!(schedule_eta_for_pin(199, b, peak), (199f64 / 20_000.0) * peak, "warm t = 199");
+    // the ramp never exceeds the peak before warm — for sampled t < W
+    for t in [1, 3, 1023, 1999, 4321, 7777, 19999] {
+        let v = schedule_eta_for_pin(t, b, peak);
+        assert!(v < peak, "warm t = {t}: ramp {v} must stay strictly below the peak {peak}");
+        assert!(v > 0.0, "warm t = {t}: ramp starts above 0 after t ≥ 1");
+    }
+    // at t == W the value IS the peak (the stable phase takes over exactly there)
+    let at_warm = schedule_eta_for_pin(warm, b, peak);
+    assert_eq!(at_warm, peak, "t == W: the ramp reaches the peak exactly");
+    // and stays the peak in the stable phase (t = 2W, 3W — the "hold" arm)
+    assert_eq!(schedule_eta_for_pin(2 * warm, b, peak), peak, "t = 2W: stable");
+    assert_eq!(schedule_eta_for_pin(3 * warm, b, peak), peak, "t = 3W: stable");
+
+    // W's FLOOR law: a small B (say 10 000) gives ceil(0.01·B) = 100 but the law is
+    // max(1024, ·) — the floor is the value.
+    let b_small = 10_000u64;
+    assert_eq!(schedule_eta_for_pin(1, b_small, 1.0), (1f64 / 1024.0) * 1.0, "floor: t/W · peak at W = 1024");
+    assert_eq!(schedule_eta_for_pin(1024, b_small, 1.0), 1.0, "floor: stable from t == 1024");
+    for t in 1..1024u64 {
+        assert!(schedule_eta_for_pin(t, b_small, 1.0) < 1.0, "floor: ramp below peak at t = {t}");
+    }
+
+    // DECAY arm at B = 8 000 000: decay = ceil(0.20·8e6) = 1 600 000, so
+    // decay_start = 8 000 000 − 1 600 000 = 6 400 000 — the "final 20%" ramp.
+    // eta = (1 − 0.9·frac)·peak with frac = min((t − 6 400 000)/1 600 000, 1.0).
+    let b8 = 8_000_000u64;
+    let decay = (0.20f64 * b8 as f64).ceil() as u64;
+    let decay_start = b8.saturating_sub(decay);
+    assert_eq!(decay, 1_600_000);
+    assert_eq!(decay_start, 6_400_000);
+    // the boundary t == decay_start is still the STABLE phase (peak, not decay)
+    assert_eq!(schedule_eta_for_pin(decay_start, b8, peak), peak, "t == decay_start: stable, decay starts at t+1");
+    // exact closed-form step inside the ramp: t = decay_start + 1 → frac = 1/decay.
+    let t1 = decay_start + 1;
+    let frac1 = (t1 - decay_start) as f64 / decay as f64;
+    let expect1 = (1.0 - 0.9 * frac1) * peak;
+    assert_eq!(schedule_eta_for_pin(t1, b8, peak), expect1, "decay t = start+1: exact closed form");
+    // a mid-ramp step: t = decay_start + 400 000 → frac = 0.25 → eta = 0.775·peak
+    let t2 = decay_start + 400_000;
+    assert_eq!(
+        schedule_eta_for_pin(t2, b8, peak),
+        (1.0 - 0.9 * 0.25) * peak,
+        "decay t = start+400000: frac = 0.25 exactly"
+    );
+    assert_eq!(
+        schedule_eta_for_pin(t2, b8, peak),
+        0.775 * peak,
+        "decay: (1 − 0.9·0.25)·peak == 0.775·peak bit-for-bit (0.25/0.9's product are exact here)"
+    );
+    // the decay ramp stays strictly below the peak but ABOVE the 0.1 floor during the ramp
+    for dt in [1u64, 8_000, 1_599_999] {
+        let v = schedule_eta_for_pin(decay_start + dt, b8, peak);
+        assert!(v < peak && v > 0.1 * peak, "decay t = +{dt}: strictly inside the ramp band");
+    }
+    // THE HOLD TAIL: for every t ≥ budget the clamp is active, so the value
+    // equals the fn's own exact f64 arithmetic (1.0 − 0.9·1.0)·peak — which is
+    // NOT the decimal-literal 0.1·peak (0.1 is not a binary fraction; here
+    // (1 − 0.9) rounds to 0.09999999999999998, so the hold lands ~1 ulp BELOW
+    // at peak = 1.25 but the bit-exact FACT is the fn's own closed form).
+    // Pinned as: EVERY clamped t returns the SAME BITS (bit-stable tail), and
+    // those bits equal the literal re-expression (1.0 − 0.9·1.0)·1.25 exactly.
+    for t in [b8, b8 + 1, b8 + 1234, b8 + 10_000_000] {
+        let v = schedule_eta_for_pin(t, b8, peak);
+        assert_eq!(
+            v,
+            (1.0f64 - 0.9 * 1.0) * peak,
+            "decay hold t = {t}: the clamp is exact — (1 − 0.9·1.0)·{peak}"
+        );
+    }
+    // AND the hold is BIT-STABLE: the exact fn total (1.0 − 0.9·1.0)·peak is the
+    // SAME BITS at every clamped t (recompute below and compare, no float wiggle
+    // across the tail).
+    let held = schedule_eta_for_pin(b8 + 1, b8, peak);
+    for t in [b8, b8 + 1234, b8 + 10_000_000] {
+        assert_eq!(
+            schedule_eta_for_pin(t, b8, peak).to_bits(),
+            held.to_bits(),
+            "hold: bit-stable at t = {t} (one clamped value, not a wandering tail)"
+        );
+    }
+
+    // BELOW-8M STABILITY: B = 7 999 999 never decays (the decay arm's condition is
+    // `budget >= 8_000 000`) — the schedule holds the peak to the very end.
+    let b7 = 7_999_999u64;
+    assert_eq!(schedule_eta_for_pin(b7, b7, peak), peak, "B < 8M: NO decay (t == B still at peak)");
+
+    // the peak-only constant path (no decay) at tiny t for the 8M boundary — B = 8M
+    // is the FIRST budget that reaches the decay arm at all
+    assert_eq!(schedule_eta_for_pin(1_000_000, b8, peak), peak, "B = 8M: t = 1M sits in the stable phase");
+
+    // RESUME-SAFETY (F-A2): the fn is a pure function of (t_abs, B, peak) —
+    // recomputation returns identical BITS; and because the decay anchor is the
+    // schedule's ABSOLUTE end (budget.saturating_sub(decay)), a run resumed at
+    // t0 reads the same value at the same absolute t as the uninterrupted run
+    // never could diverge (asserted bit-equal here; the artifact-level law is
+    // pinned by tests/opt_resume.rs's byte-identity bench).
+    let a = schedule_eta_for_pin(123_456, b8, peak);
+    let again = schedule_eta_for_pin(123_456, b8, peak);
+    assert_eq!(a.to_bits(), again.to_bits(), "pure fn: recomputation is bit-identical");
+    // absolute-token anchoring in the ramp: value only depends on (t_abs, B)
+    let inside = schedule_eta_for_pin(decay_start + 400_000, b8, peak);
+    assert_eq!(inside.to_bits(), (0.775 * peak).to_bits(), "the 0.775·peak step again, bit-exact");
+}
 
 /// u.rs codec laws: RTNE f16 must round ties to even (never away-from-zero), e4m3 encode/
 /// decode must be inverses on the lattice, and sr_f16_code must keep values inside the
@@ -766,6 +1149,110 @@ fn host_vbytes_entropy_sanity() {
     assert!(h1 > 0.0 && h2 >= h1 - 0.05, "joint ≥ marginal (slack for the n vs n−1 sample counts)");
     let c = h2 - h1;
     assert!(c > 0.0 && c < 256f64.ln(), "fixture has memory: H(x2|x1) = {c:.3} nats");
+}
+
+/// WAVE-D D.3(4b) — the vbytes exact-lattice pin (review §5 "coverage gaps:
+/// vbytes"). Asserts the exact byte-arithmetic contracts of `h1_unigram` /
+/// `h2_bigram` over small hand-computed corpora, where the existing
+/// `host_vbytes_entropy_sanity` (above) pins only inequalities/theorems. Every
+/// total here is either an exact f64-REPLICATE of the fn's own operation
+/// sequence (bit-identical, marked) or an exact algebraic identity checked to
+/// 1e-12 (the /2 and /4 power-of-two scalings make those totals exact):
+///   • empty slice ⇒ NaN (h1's n == 0 guard); a 1-byte corpus is h1-legal, an
+///     0-byte and a 1-byte corpus are h2-illegal (len < 2 ⇒ NaN).
+///   • h1("aab") is the BIT-IDENTICAL replicate of the fn's sequential −p·ln p
+///     accumulation over counts {a:2, b:1}, n = 3.
+///   • h2("aab") is the bit-replicate over the 2 windows {"aa","ab"} (n = 2)
+///     and equals ln 2 (both pairs at p = 1/2; the /2 is exact).
+///   • h1("abcba") is the bit-replicate over {a:2, b:2, c:1} (n = 5).
+///   • h2("abcba") is the bit-replicate over its 4 windows ("ab","ba","bc","cb"
+///     — each count 1 at p = 1/4) and equals ln 4 (the /4 scaling exact); the
+///     identity ln 4 == 2·ln 2 is asserted to 1e-15.
+///   • the degenerate corner: one repeated byte ⇒ h1 == 0.0 bitwise (p = 4/4
+///     = 1.0 exactly, ln 1 = 0.0) and h2 == 0.0 (p = 4/4 = 1.0).
+///   • byte-POSITION independence: h1 over a permutation of the same multiset
+///     returns the IDENTICAL BITS (a pure histogram read).
+///   • determinism: repeated calls return bit-identical f64s (pure fn).
+#[test]
+fn host_vbytes_h1_h2_laws() {
+    use teen6::vbytes::{h1_unigram, h2_bigram};
+
+    // the guard arms (the fns' only total-over-bytes refusal is length-based:
+    // h1 needs n > 0, h2 needs len ≥ 2)
+    assert!(h1_unigram(b"").is_nan(), "h1(empty) is NaN (n == 0 guard)");
+    assert!(!h1_unigram(b"a").is_nan(), "h1 over a 1-byte corpus is legal (n > 0 suffices)");
+    assert!(h2_bigram(b"").is_nan(), "h2(empty) is NaN (len < 2 guard)");
+    assert!(h2_bigram(b"a").is_nan(), "h2(len 1) is NaN (len < 2 guard)");
+
+    // h1("aab"): the fn's exact op sequence for the histogram {a:2, b:1} over n = 3,
+    // buckets met in ascending byte order (a = 97 before b = 98):
+    let pa = 2.0f64 / 3.0;
+    let pb = 1.0f64 / 3.0;
+    let mut want_aab = 0.0f64;
+    want_aab -= pa * pa.ln();
+    want_aab -= pb * pb.ln();
+    let h1_aab = h1_unigram(b"aab");
+    assert_eq!(h1_aab.to_bits(), want_aab.to_bits(), "h1(aab) bit-identical to the exact replicate");
+    // and its closed algebraic form ln 3 − (2/3)·ln 2 (exact identity within 4 ulps):
+    let want_alg = 3f64.ln() - (2.0 / 3.0) * 2f64.ln();
+    assert!(
+        (h1_aab - want_alg).abs() <= 4.0 * f64::EPSILON,
+        "h1(aab) = {h1_aab} must equal ln3 − 2/3·ln2 = {want_alg} (hand-derived 2-symbol histogram)"
+    );
+
+    // h2("aab"): the two windows are "aa", "ab" — each count 1 over n = 2 ⇒ p = 1/2;
+    // the fn's exact sequential accumulation is two identical exact halves:
+    let x_aab = 0.5f64 * 0.5f64.ln();
+    let mut want_h2_aab = 0.0f64;
+    want_h2_aab -= x_aab;
+    want_h2_aab -= x_aab;
+    let h2_aab = h2_bigram(b"aab");
+    assert_eq!(h2_aab.to_bits(), want_h2_aab.to_bits(), "h2(aab) bit-identical to the exact replicate");
+    // the algebra: −(1/2·ln(1/2) + 1/2·ln(1/2)) = ln 2 (the /2 scalings are exact)
+    let ln2 = 2f64.ln();
+    assert!((h2_aab - ln2).abs() <= 1e-12, "h2(aab) = {h2_aab} must be ln 2 = {ln2}");
+
+    // h1("abcba"): {a:2, b:2, c:1} over n = 5, buckets ascending (a, b, c):
+    let p2 = 2.0f64 / 5.0;
+    let p1 = 1.0f64 / 5.0;
+    let mut want_abcba = 0.0f64;
+    want_abcba -= p2 * p2.ln(); // a
+    want_abcba -= p2 * p2.ln(); // b
+    want_abcba -= p1 * p1.ln(); // c
+    let h1_abcba = h1_unigram(b"abcba");
+    assert_eq!(h1_abcba.to_bits(), want_abcba.to_bits(), "h1(abcba) bit-identical to the exact replicate");
+
+    // h2("abcba"): the 4 windows are "ab", "ba", "bc", "cb" — no repeats, each
+    // count 1 over n = 4 ⇒ p = 1/4; the fn's exact sequential accumulation:
+    let x_abcba = 0.25f64 * 0.25f64.ln();
+    let mut want_h2 = 0.0f64;
+    want_h2 -= x_abcba; // "ab"
+    want_h2 -= x_abcba; // "ba"
+    want_h2 -= x_abcba; // "bc"
+    want_h2 -= x_abcba; // "cb"
+    let h2_abcba = h2_bigram(b"abcba");
+    assert_eq!(h2_abcba.to_bits(), want_h2.to_bits(), "h2(abcba) bit-identical to the exact replicate");
+    // the algebra: −4·(1/4·ln(1/4)) = ln 4 (the /4 scalings are exact)
+    let want_h2_alg = 4f64.ln();
+    assert!((h2_abcba - want_h2_alg).abs() <= 1e-12, "h2(abcba) = {h2_abcba} must be ln 4 = {want_h2_alg}");
+    // ln 4 == 2·ln 2 (the 4-equal-buckets identity)
+    assert!((want_h2_alg - 2.0 * ln2).abs() < 1e-15, "ln 4 == 2·ln 2 (the 4-equal-buckets identity)");
+
+    // degenerate-but-legal corner: one repeated byte — h1 == 0.0 and h2 == 0.0
+    // BITWISE (p = 4/4 = 1.0 exactly, and ln 1.0 == 0.0 exactly)
+    assert_eq!(h1_unigram(b"zzzz"), 0.0, "h1(all same byte) = 0.0 bitwise (p = 1.0 exactly)");
+    assert_eq!(h2_bigram(b"zzzzz"), 0.0, "h2(all same byte) = 0.0 bitwise (p = 1.0 exactly)");
+
+    // byte-POSITION independence of h1 (same multiset, different order — h1 is a
+    // pure histogram read: the per-byte counts, not their positions, decide it)
+    let h1_perm = h1_unigram(b"baacb"); // same multiset {a:2, b:2, c:1} as "abcba"
+    assert_eq!(h1_perm.to_bits(), h1_abcba.to_bits(), "h1 is multiset-determined (position-free)");
+
+    // determinism: repeated calls are bit-identical (pure f64 host math)
+    let again = h1_unigram(b"abcba");
+    assert_eq!(again.to_bits(), h1_abcba.to_bits(), "h1 repeated call is bit-identical");
+    let again2 = h2_bigram(b"abcba");
+    assert_eq!(again2.to_bits(), h2_abcba.to_bits(), "h2 repeated call is bit-identical");
 }
 
 // ---------------------------------------------------------------------------

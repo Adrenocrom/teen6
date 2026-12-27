@@ -439,7 +439,9 @@ new checkpoint file must NOT import.
 
 **S-2 [P2][M] Sidecar `<stem>.opt` + `train --resume` — size math.**
 Sidecar framing = same 20 B section pattern (u32 id, u64 len, u32 0, u32
-fnv1a32(body)) + `t` u64 + `m`,`v` bodies (`8+4·pc` each) + trailer ⇒ **8·pc+104 B**:
+fnv1a32(body)) + `t` u64 + `m`,`v` bodies (`8+4·pc` each) + trailer ⇒ **8·pc+104 B** [superseded
+at implementation: magic = b"TEENVOPT" (8 bytes, no digit), 196 + 8·pc bytes total — closed form
+pinned in tests/opt_resume.rs]:
 
 | | n=4096 (pc 36,704,512) | n=16384 (pc 549,470,464) |
 |---|---|---|
@@ -478,7 +480,7 @@ Options table (O1 = recommendation):
 Implementation order:
 1. `src/gpu/mod.rs`: `read_words_chunked` (≤256 MiB chunks through the
    persistent staging), delete `read_words` — = F-8/F-9/F-10 (Wave R).
-2. new `src/opt_ckpt.rs` (or savefile.rs): magic `TEENVOPT1`, shared 20 B
+2. new `src/opt_ckpt.rs` (or savefile.rs): magic `TEENVOPT1` [superseded at implementation: magic = b"TEENVOPT" (8 bytes, no digit), 196 + 8·pc bytes total — closed form pinned in tests/opt_resume.rs], shared 20 B
    framing + FNV-1a32 trailer; sections `t` u64, `m`, `v`, `stream_pos` u64
    (LE f32 = bit-exact); **checked reads**, exit-3 discipline (no `rd_u64`
    panic path).

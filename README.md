@@ -88,8 +88,10 @@ device (the pre-gate refuses a `--hidden` width whose Adam m/v buffers exceed th
 
 ## Laws bench
 
-`cargo test --test laws --release` runs 14 benches against the laws above (GPU benches skip on
-machines without an adapter; host benches always run). Fixture: `shakespeare.txt` when present,
+`cargo test --test laws --release` runs 20 benches against the laws above (GPU benches skip on
+machines without an adapter; host benches always run: 13 host / 7 GPU after wave D
+added the F-A1 schedule, `--help`, RNG-cursor, tombstone-guard and vbytes exact-lattice
+host pins). Fixture: `shakespeare.txt` when present,
 else a deterministic synthetic corpus. The bench pins the *measured* semantics of law 1: the
 rng window is ≥ `param_count + hidden` words and consumption is value-class aware (exactly-zero
 scalars draw nothing — at cold init the first step consumes 24832 of 26912 scalars at hidden=32),

@@ -6,6 +6,10 @@ Integration tests live FLAT in `tests/` (one file per bench, `cargo test --test 
   tombstone benches: they are kept EMPTY after their probe completes and must always stay
   empty (cargo names them but they compile to nothing).
 - `big_probe.rs` is a tombstone too.
+- The tombstone discipline ("zero tests, comment-only by design") is ENFORCED, not
+  merely agreed: `tests/scratch_guard.rs` (and the in-bench copy
+  `tests/laws.rs::host_scratch_targets_stay_test_free`) reads those four files and
+  fails if either `#[test]` or `#[cfg(test)]` appears in any of them.
 - `laws.rs` is the laws bench (the repo's contract, see README "Laws bench").
 - `scale.rs` / `big_scale.rs` pin the same laws at n=1024 and the VRAM frontier
   respectively (they rely on `catch_unwind` — see `panic = "unwind"` in Cargo.toml).

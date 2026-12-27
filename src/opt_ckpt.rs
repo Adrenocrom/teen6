@@ -305,6 +305,10 @@ pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
         );
     }
     let stream_pos = rd_u64c(s4, 40)?;
+    // E.2/I.2 mirror-image: stream draws are indexed in u32 words — a checkpoint claiming a draw cursor ≥ 2^32 breaks the RNG-mirror reseating and must be refused (a lawful writer can never emit this — the cycle law keeps true_draws < 2^32).
+    if stream_pos >= 1u64 << 32 {
+        return Err(OptError::RangeViolation);
+    }
 
     Ok(OptCkpt { t, budget, nh: _nh, slab: _slab, m, v, key, stream_pos })
 }

@@ -20,7 +20,14 @@ arch-specific work stays parked in ideas.md §4a.
 - Exit codes: 0 ok / 1 usage / 2 no-adapter + runtime I/O / 3 integrity. New failure
   paths must land in this table (sidecar I/O → 2, sidecar integrity → 3).
 - Pinned test surfaces: tests/laws.rs (14 benches), tests/scale.rs, tests/big_scale.rs
-  (env-gated). Progress-line stderr format is a law; the final stdout report line may
+  (env-gated). [superseded at implementation: big_scale is tuning-knobbed
+  (TEEN6_BIG_N/TEEN6_BIG_TOKENS tune, they do not gate; GPU benches self-skip
+  without an adapter) and the laws bench is 15 benches, not 14 —
+  tests/laws.rs holds 15 #[test] fns (8 host / 7 GPU); wave D (2026-12-27) added 5
+  more host pins (F-A1 schedule boundaries, `-h/--help`, RNG-cursor refill
+  boundaries, tombstone-target guard, vbytes exact lattice) ⇒ 20 total (13 host /
+  7 GPU)]. Progress-line stderr
+  format is a law; the final stdout report line may
   grow ADDITIVE fields only (F-35).
 - Repo style: Rust, cargo, no in-tree unit tests (laws bench only), extensive
   code comments as the law documentation.
@@ -120,7 +127,9 @@ Checksum; huge `nh` → RangeViolation; roundtrip unchanged for valid files
 - One readback path: `read_ranges(&[(buf, src_word_off, words, out)])` — appends all
   copy requests into the persistent staging through ONE encoder + ONE submit + ONE
   `poll(Wait)` (F-4 batch), chunked so `staging_size ≤ 256 MiB` (F-8 cap: the 13 GiB
-  engine + 15.5 GiB staging today OOMs at first n=16384 save); `map_async` once per
+  engine + 15.5 GiB staging today OOMs at first n=16384 save) [superseded at
+  implementation: 64 MiB chunked staging — src/gpu/mod.rs READBACK_CHUNK_WORDS =
+  16_777_216 words; ledger §11]; `map_async` once per
   range batch, then split the mapped view. Re-implement `read_staging_words` on top
   of it; DELETE `read_words` (F-9: one policy, −40 LOC). F-10: staging never grows
   past the cap (chunk instead), reuses persistent buffer otherwise.
@@ -160,11 +169,14 @@ the wave report.
 
 ## 7. Wave 6 — Adam persistence & resume [S-1, S-2, F-A1, F-A2]
 
-New `src/opt_ckpt.rs` (sidecar `TEENVOPT1`):
+New `src/opt_ckpt.rs` (sidecar `TEENVOPT1`): [superseded at implementation: magic =
+  b"TEENVOPT" (8 bytes, no digit), 196 + 8·pc bytes total — closed form pinned in tests/opt_resume.rs]
 - Same 20 B section framing (u32 id, u64 len, u32 0, u32 fnv1a32(body)) + 8 B magic
   + u32 trailer; sections: 1 = header {t u64, B u64, nh u64, slab u64}; 2 = m body
   (`8 + 4·pc`); 3 = v body; 4 = stream {ChaCha8 key 32 B, stream_pos u64}.
-  Size = 8·pc + 176 B exactly. **Checked reads only, exit-3 discipline — the new
+  Size = 8·pc + 176 B exactly. [superseded at implementation: size = 196 + 8·pc bytes
+  exactly (the 176 vs 196 delta is the section framing/magic arithmetic, settled by the
+  closed form pinned in tests/opt_resume.rs).] **Checked reads only, exit-3 discipline — the new
   file must not import the rd_u64 panic path** (ideas.md S-1).
 - `OptError` mirrors `SaveError` variants; CLI renders exit 3 for integrity, exit 2
   for sidecar I/O.

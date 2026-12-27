@@ -140,7 +140,7 @@
 //   · F2: the changed-code count is changed CODE BYTES (the whole-row word-snapshot
 //     diff in wb_row_f16's byte-pair counting + the R1/R2 whole-row word diff) and
 //     repair_f2_tail copies chg[0..7] → rb[256..263].
-//   · R-T2 law-order repair (gpu_drift_trace round 2026-12-20): K7c is the LAW-ORDER
+//   · R-T2 law-order repair (2026-12-20): K7c is the LAW-ORDER
 //     prefix at EVERY rung (R1's count = the fresh-alpha value-blind law — prediction
 //     == actual by construction; R2 = the D-twn zero-draw law); K8b consumes stream
 //     words at the row's prefix slot (the F4 rb[270] "value-blind band" is RETIRED —
@@ -149,10 +149,12 @@
 //     for cols = 512 (the old fixed 256-scalar arrays overflowed at config #1); the
 //     tail keeps rb[264] = the law total (no fold — the split-sum identity
 //     rb[264] == rb[270] + Σ rb[266..269] now holds by arithmetic).
-//   · F3/F5/F6 are host-side/docs (see BUILD_NOTES "Repair wave"). F4 (the K7c/K8b law):
-//     the R1/R2 matrix families' consumption is the K8 kernels' ACTUAL count ONLY —
-//     K7c zeroes their pref counts at rung ≠ 0 and the K8b kernels read a dedicated
-//     VALUE-BLIND band at rb[270] (see the K7c/K8b headers).
+//   · F3/F5/F6 are host-side/docs (see BUILD_NOTES "Repair wave"). F4 (the K7c/K8b law)
+//     is SUPERSEDED by the R-T2 law-order shape above: the per-family consumption is
+//     the K7c LAW-ORDER PREFIX at every rung (K7c's counts carry the fresh-alpha law —
+//     NO pref count is zeroed by rung; only R2's counts are 0, by the D-twn law) and
+//     K8b reads NO band — every row consumes its words at pref_at(fi, r); rb[270] is
+//     the stored fresh-alpha statistic P (see the K7c/K8b headers).
 //   · F8: the K7 EMA new-weights are the HOST-INJECTED exact shapes (uni.p4/uni.p5 —
 //     the K7 header documents the 3/111-ulp parse deltas; the shader NEVER parses
 //     0.1/0.001 for them).
@@ -290,12 +292,8 @@ fn col_count(fi: u32) -> u32 {
     return VOCAB;
 }
 
-fn row_count(fi: u32) -> u32 {
-    if fi <= 1u { return uni.n; }
-    if fi == 2u || fi == 3u { return uni.n; }
-    if fi == 4u { return VOCAB; }
-    return 1u;
-}
+// (the retired row_count(fi) helper was deleted — D.6: zero call sites; the row
+// counts live in the kernel dispatch shapes / the wb_row loops on device.)
 
 fn nslab_of(fi: u32) -> u32 {
     if fi == 0u || fi == 1u { return uni.nslab_w; }
@@ -397,8 +395,11 @@ fn store_code_f16(fi: u32, r: u32, j: u32, code: u32) -> u32 {
     return select(0u, 1u, old != code);
 }
 
-/// F2 BYTE LAW (review major): the changed-code count is changed BYTES — matter.rs
-/// writeback_row's changed_at compares the row's code BYTE stream old vs new. An f16
+/// F2 BYTE LAW (review major): the changed-code count is changed BYTES — the device
+/// wb_row_f16 byte-diff arms and the host replay in src/gpu/engine.rs (the
+/// rb[256..263] stats replayed via k_cursor_log's rb copy) carry the law together:
+/// the host mirror lived only in the retired teen6-full tree (matter.rs's
+/// changed_at/WTensor::writeback_row do not exist in this tree). An f16
 /// code change flips 1 or 2 of its LE byte pair; this returns the byte count (0/1/2).
 fn store_code_f16_byte(fi: u32, r: u32, j: u32, code: u32) -> u32 {
     let rung = fam_rung(fi);
@@ -692,6 +693,10 @@ fn k5_a_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(1)
 fn k5_b_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x != 0u { return; }
+    // DEAD-ARM NOTE (D.6, comment-only): the uni.mode != 0 zsum arm below is unreachable
+    // under the pinned U_MODE == 0 law (engine.rs writes 0 at the single u_mode bind
+    // site — one b_uni uniform, no dynamic offsets, shared by every dispatch); kept for
+    // dispatch-arg parity (the kernel is its own fallback if the mode pin ever moves).
     if uni.mode == 0u {
         var mx: f32 = z_log[0];
         for (var k: u32 = 1u; k < VOCAB; k++) {
@@ -972,12 +977,19 @@ fn k7c_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
     // is the EXACT inverse of pref_row — LAW ORDER = engine.rs step 5 EXACTLY: for r
     // in 0..n { hv[r], ina[r], hh[r], hha[r] } (row-INTERLEAVED core families), then
     // w_out rows r-ascending, then b, then b_out.
-    // F4 (review major, repaired): the four R1/R2 matrix families are NOT
-    // predicted here — their consumption is the K8 kernel's ACTUAL count, and the
-    // K8b kernels ADD that into rb[264] through the tail. Folding BOTH a prediction
-    // and the actual would DOUBLE-COUNT the matrix families' draws (the exact defect
-    // this repair closed: rb[264] = P + A with P == A at zero-grad steps). Their
-    // pref counts are zeroed at rung != 0 (the 4n pref slots keep the layout).
+    // R-T2 LAW-ORDER LAW (current; the pre-R-T2 "F4 repaired" paragraph was STALE —
+    // its "pref counts are zeroed at rung != 0" claim died with the F4 band, and
+    // "the four matrix families are NOT predicted here" was the F4-era state): EVERY
+    // family IS predicted here, at the family's OWN rung. The counts carry the
+    // FRESH-ALPHA law: each count is stored with the fresh statistic in the same
+    // step — pref_count recomputes the row's post-Adam statistic (R0: the fp16
+    // exit-class law over the FRESH values; R1: fresh e4m3(max|w|/127), the
+    // value-blind law K8b re-runs verbatim, so prediction == actual by
+    // construction). Only R2's counts are 0: pref_count ≡ 0 under the D-twn
+    // zero-draw law (the §4.2 batch law; the K8b actuals chg[8..12] are written 0,
+    // so rb[266..269] land ≡ 0 — pinned). No double-count: the prefix's count IS
+    // the row's law consumption at every rung; the pre-R-T2 tail fold (rb[264] +=
+    // Σ actuals) is RETIRED with the F4 band.
     // The R0/bias families stay exactly prefix-driven: their fp16 exit-class law is
     // value-stable over the FRESH Adam value on both sides (G-T4 classes).
     // rb[270] = the post-prefix fp16-law total (P) — RETAINED as the F4 split-sum
@@ -991,7 +1003,7 @@ fn k7c_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
     if slot < 4u * uni.n {
         let fi = slot % 4u;
         let r = slot / 4u;
-        // R-T2 LAW-ORDER REPAIR (2026-12-20, gpu_drift_trace round): every family is
+        // R-T2 LAW-ORDER REPAIR (2026-12-20): every family is
         // PREFIX-driven in LAW order — at R1 the count is the FRESH-alpha
         // value-blind law (pref_count recomputes e4m3(max|w|/127) from the row's
         // post-Adam values EXACTLY as wb_row_r1r2 does, so predicted == actual by
@@ -1042,9 +1054,13 @@ fn k7c_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
     pref[4u * n + VOCAB + 1u] = total;
     total = total + cbo;
     rb[264] = total; // the fp16-law window total (the CPU's exact row-law draw total)
-    // F4 (repaired): rb[270] = the post-prefix fp16-law total (P) — the K8b R1/R2
-    // window's VALUE-BLIND band BASE (the four core-family bands live at
-    // [P·cap, (P+family_cap)·cap), value-blind capacity = max possible R1 rows).
+    // R-T2 SPLIT-RECORD LAW (current): rb[270] = the post-prefix fp16-law total (P) —
+    // the STORED fresh-alpha statistic (the per-family actuals land at rb[266..269]
+    // via repair_f2_tail, so rb[264] == rb[270] + Σ rb[266..269] holds EXACTLY at
+    // every rung by arithmetic). The F4 "value-blind band" reading (rb[270] as a
+    // window band base) is RETIRED: K8b does NOT consume rb[270] at all — its
+    // band choice for every row is pref_at(fi, r) (the law-order K7c prefix slot,
+    // literally `return pref_at(fi, r)`).
     rb[270] = total;
 }
 
@@ -1103,15 +1119,20 @@ fn pref_count(fi: u32, r: u32) -> u32 {
 // changed-code counters per family into chg[fi] (7 u32).
 //
 // F2 BYTE LAW (review major, 2026-12-20): the CPU's engine.rs step-5 wb total mixes
-// TWO counting laws per family — WTensor::writeback_row (the 5 matrix families)
-// counts changed CODE BYTES (matter.rs changed_at), writeback_vec_f16 (b/b_out)
-// counts changed CODES (u16 equality). The GPU wb_row_f16 mirrors both exactly:
-// BYTES via store_code_f16_byte for fi < 5, bare CODE equality for the biases.
+// TWO counting laws per family — the 5 matrix families count changed CODE BYTES,
+// writeback_vec_f16 (b/b_out) counts changed CODES (u16 equality). (Phantom-citation
+// note, D.2: the WTensor::writeback_row / matter.rs changed_at host mirror lived
+// only in the retired teen6-full tree; the law lives device-side + the
+// rb[256..263] stats replayed in src/gpu/engine.rs via k_cursor_log's rb copy.)
+// The GPU wb_row_f16 mirrors both exactly: BYTES via store_code_f16_byte for fi < 5,
+// bare CODE equality for the biases.
 // int8 (R1): 1 code byte per scalar. R2 trits: ONE byte holds 4 2-bit trits — the
-// r2_changed_bytes post-diff counts changed bytes. The device counters land in
-// chg[0..7] and the tail kernel copies them into the readback slots rb[256..263]
-// (repair_f2_tail), which the driver reads at every step end (wb_changes /
-// stuck-frac / savefile [6]).
+// r2_changed_bytes post-diff counts changed bytes (D.2: the retired teen6-full
+// scratch helper this names lives on only in the retired tree; no host fn of that
+// name exists here — the post-diff is wb_row_r1r2's word diff). The device
+// counters land in chg[0..7] and the tail kernel copies them into the readback
+// slots rb[256..263] (repair_f2_tail), which the driver reads at every step end
+// (wb_changes / stuck-frac / savefile [6]).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
 fn k8_wb_hv(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1162,10 +1183,11 @@ fn k8_wb_bout(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// R0/bias families' per-row SR writeback (fp16 codes; one law draw per
 /// non-exit scalar, j-ascending) + the changed-code atomic. THE CPU TOTAL LAW
-/// (engine.rs step 5) is: matrix rows through WTensor::writeback_row count changed
-/// CODE BYTES (matter.rs's changed_at), the bias vectors through writeback_vec_f16
-/// count changed CODES (per u16) — the GPU mirrors exactly both (F2: bytes for the
-/// matrix rows; bare code equality for b/b_out).
+/// (engine.rs step 5) is: matrix rows count changed CODE BYTES, the bias vectors
+/// through writeback_vec_f16 count changed CODES (per u16) — the GPU mirrors
+/// exactly both (F2: bytes for the matrix rows; bare code equality for b/b_out;
+/// the writeback-row host mirror lived in the retired teen6-full tree — today the
+/// law is carried device-side + the rb[256..263] replay in src/gpu/engine.rs).
 fn wb_row_f16(fi: u32, r: u32) {
     let cols = col_count(fi);
     let base = pref_at(fi, r); // law draw start of this row
@@ -1198,41 +1220,29 @@ fn wb_row_f16(fi: u32, r: u32) {
 // families are fp16 (R0 law) at every weight rung — K8's dedicated bias kernels
 // cover them (k8_wb_b / k8_wb_bout).
 //
-// F4 DRAW LAW (review major, 2026-12-20): R1's draw consumption is tracked as the
-// kernel's ACTUAL consumed count (the K9 state-tail pattern — engine.rs skip_words's
-// rb[265] is the precedent). The K7c pref values consumed PRE-K8 alpha, so a
-// zero-slab transition between the prefix and the K8 pass made predicted ≠ consumed
-// on device (the CPU law: a zero-alpha slab consumes ZERO draws, matter.rs's
-// `continue`). Fix: R1 rows consume their law words DIRECTLY from a dedicated
-// VALUE-BLIND window band (slot base = rb[270] [the post-prefix fp16-law total P] +
-// the CUMULATIVE value-blind capacity of the preceding core families — never the
-// K7c pref), and the window is over-generated to the safe cap param_count + n.
-// Band-fit arithmetic (R1): P ≤ 256n + n + 256 (out/b/b_out fp16-law draws only —
-// K7c ZEROES the core pref counts at rung != 0, see the K7c doc) and the max band
-// address = P + 2·256n + 2·n² − 1 ≤ 768n + 2n² + 255 < 1280n + 2n² + 2n + 256 =
-// param_count + n (R0/R2 never read the bands: no R1 branch runs / no draw read).
-// F4 DRAW LAW (review major, 2026-12-20) — RETIRED to the R-T2 LAW-ORDER repair
-// (gpu_drift_trace round, 2026-12-20): the per-family consumption is now K7c's
-// LAW-ORDER PREFIX — pref_count recomputes each R1 slab's alpha from the FRESH
-// post-Adam values (e4m3(max|w|/127), the exact statistic the K8b pass stores), so
-// predicted == actual BY CONSTRUCTION, and K8b consumes the row's law words at
-// pref_at(fi, r) — the SAME slot shape every R0/bias row uses (the F4 rb[270]
-// value-blind band is retired: it handed the fp16 families law-wrong stream words,
-// since the CPU's step-5 order consumes the core matrices FIRST). Zero-slab
-// transitions are prediction-consumed identically on both sides (a fresh all-zero
-// slab consumes 0 — the A.3 pin-2 law). The per-family ACTUAL totals still land in
+// CURRENT DRAW LAW (the R-T2 law-order repair, 2026-12-20 — the "F4 value-blind
+// band" it names is RETIRED, kept here only to say how the desync was closed):
+// the per-family consumption is K7c's LAW-ORDER PREFIX — pref_count recomputes
+// each R1 slab's alpha from the FRESH post-Adam values (e4m3(max|w|/127), the
+// exact statistic the K8b pass stores), so predicted == actual BY CONSTRUCTION,
+// and K8b consumes the row's law words at pref_at(fi, r) — the SAME slot shape
+// every R0/bias row uses (the F4 rb[270] value-blind band consumed the words at
+// rb[270] + cumulative capacity; it handed the fp16 families law-wrong stream
+// words, since the CPU's step-5 order consumes the core matrices FIRST — no
+// window band is read today: the host over-generated window is consumed purely
+// by the pref_at-indexed law words). Zero-slab transitions are
+// prediction-consumed identically on both sides (a fresh all-zero slab consumes
+// 0 — the A.3 pin-2 law). The per-family ACTUAL totals still land in
 // chg[8+fi] (forensics + the non-vacuity pin): at R1 they MUST equal the K7c
-// predictions (asserted by the R-T2 run-parity pin), at R2 they are 0 (D-twn).
-// The K9 state band base rb[264] IS the law total at every rung (the tail's
-// rb[264] += fold is RETIRED — it would double-count now; rb[270] = the fp16-law
-// split record P with the F4 split-sum identity rb[264] == rb[270] + Σ
-// rb[266..269] preserved by arithmetic). K_DISPATCH LAW: the K8b kernels dispatch
-// BEFORE repair_f2_tail and BEFORE the K9 state kernels in ONE pass (rb[264] is
-// already the law total when K9 reads it; the host skip_words(rb[264] + rb[265])
-// consumes the whole band). R2 consumes ZERO draws (D-twn). Pins:
-// repair_f4_r1_zero_slab_transition_draw_law (the 0→alive draw-law transition —
-// still exercised at the law-order shape) + the R-T2 run-parity pin
-// (tests/gpu_drift_trace.rs / gpu_rung_parity.rs).
+// predictions (asserted by the split-sum/actuals pins in tests/scale.rs
+// rung_arm), at R2 they are 0 (D-twn). The K9 state band base rb[264] IS the law
+// total at every rung (the tail's rb[264] += fold is RETIRED — it would
+// double-count now); the host skip_words(rb[264] + rb[265]) consumes the whole
+// band. R2 consumes ZERO draws (D-twn). Pins: the zero→alive R1 draw-law
+// transition (the σ=8/σ=0.05 two-regime arms + the exact step-1 totals in
+// tests/scale.rs rung_arm) + the split-sum identity (rb[264] == rb[270] +
+// Σ rb[266..269], the same rung_arm pins and the draw-accounting pins in
+// tests/laws.rs).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
 fn k8_wb_hv_r1r2(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1270,15 +1280,18 @@ fn k8_wb_hha_r1r2(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-/// The F4 VALUE-BLIND window band base (RETIRED at the R-T2 law-order repair,
-/// 2026-12-20): R1/R2 matrix rows now consume their law words at the K7c (the F-1
-/// split's k7c_counts + k7c_prefix) LAW-ORDER
-/// prefix index (pref_at(fi, r)) — the CPU's engine.rs step-5 stream order puts the
-/// four core families FIRST, so their words live at the row's prefix slot, exactly
-/// like every R0/bias row. The F4 band (rb[270] + cumulative capacity) gave the
-/// fp16 families law-wrong words at R1 (the CPU never places w_out/b first) and
-/// predicted from the stored alpha; both desyncs are closed at the root (K7c's
-/// prediction is now the fresh-alpha law the K8b pass actualizes — see pref_count).
+/// RETAINED ALIAS of pref_at — uni_row_slot(…) ≡ pref_at(…) (identical body, both
+/// return the law-order K7c prefix slot). Kept because wb_row_r1r2 calls it at its
+/// 1 remaining call site; the doc law it names is CURRENT (no band exists today):
+/// the R-T2 law-order repair closed the retired F4 "value-blind band" for good —
+/// R1/R2 matrix rows consume their law words at the K7c prefix index pref_at(fi, r)
+/// (the CPU's engine.rs step-5 stream order puts the four core families FIRST, so
+/// their words live at the row's prefix slot, exactly like every R0/bias row). The
+/// F4 band (rb[270] + cumulative capacity) gave the fp16 families law-wrong words
+/// at R1 (the CPU never places w_out/b first) and predicted from the stored alpha;
+/// both desyncs are closed at the root (K7c's prediction is now the fresh-alpha law
+/// the K8b pass actualizes — see pref_count; rb[270] today is only the STORED
+/// fresh-alpha statistic P, the split-sum record).
 fn uni_row_slot(fi: u32, r: u32) -> u32 {
     return pref_at(fi, r);
 }
@@ -1293,16 +1306,18 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         // + Bernoulli(frac) (CONSUMES the row's law draws at base + scalar idx, u.rs
         // law), clamped ±127. The CPU computes q = w/af in f64; at the pinned
         // tolerances the f32 quotient is the documented boundary (residual ii).
-        // R-T2 BYTE-LAW/cfg-512 note: the changed-CODE count is the CPU changed_at
-        // law over the row's CODE bytes — snapshotted WORD-granular (a cols=512
-        // row is 512 B = 128 words ≤ the 256-word scratch; the old per-scalar
-        // chg_mask: array<u32,256> indexed by ABSOLUTE j went out of bounds at
-        // cols > 256).
+        // R-T2 BYTE-LAW/cfg-512 note: the changed-CODE count is the changed-BYTE law
+        // over the row's CODE bytes (device diff here; host mirror retired with
+        // teen6-full — see the store_code_f16_byte header) — snapshotted WORD-granular
+        // (a cols=512 row is 512 B = 128 words ≤ the 256-word scratch; the old
+        // per-scalar chg_mask: array<u32,256> indexed by ABSOLUTE j went out of
+        // bounds at cols > 256).
         let nslab = nslab_of(fi);
         let rung_row = fam_rung(fi);
         let cols_row = col_count(fi);
         let row_word0 = uni_base(fi) + r * row_words(rung_row, cols_row);
-        let rl = row_len_bytes(rung_row, cols_row);
+        // (D.6: an unused `let rl = row_len_bytes(...)` here was deleted — the whole
+        // row-word snapshot needs only row_words below.)
         let rw = min(row_words(rung_row, cols_row), 256u);
         var pre: array<u32, 256>; // whole-row WORD snapshot (code bytes only)
         for (var w: u32 = 0u; w < rw; w++) {
@@ -1318,8 +1333,10 @@ fn wb_row_r1r2(fi: u32, r: u32) {
                 mx = max(mx, abs(family_w(fi, r, j)));
             }
             let a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
-            // (alpha-byte changes are NOT part of the changed-CODE count: the CPU
-            // matter.rs changed_at diffs the row's CODE stream only — the R-T2 fix;
+            // (alpha-byte changes are NOT part of the changed-CODE count: the
+            // changed-BYTE law diffs the row's CODE stream only (the retired
+            // teen6-full host mirror's law — see the store_code_f16_byte header) —
+            // the R-T2 fix;
             // the STORED alpha still changes, this call is law-write only.)
             store_alpha_byte(fi, r, s, a_enc);
             let af = bitcast<f32>(e4m3_decode_byte(a_enc));
@@ -1356,7 +1373,9 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         }
         consumed = d; // the row's ACTUAL consumption (0 for an all-zero row)
         // R-T2 byte law: POST-rewrite WORD diff vs the pre-rewrite snapshot (the
-        // CPU changed_at law on the row's code BYTE stream; pack pads sit at row
+        // changed-BYTE law on the row's code BYTE stream — the device-side diff
+        // whose host twin is the retired teen6-full mirror (engine.rs replays the
+        // rb[256..263] stats); pack pads sit at row
         // ends and never change, so a word-diff over row_words counts only real
         // code/pad bytes — pads are written once at pack time and never here).
         var cnt1: u32 = 0u;
@@ -1382,8 +1401,10 @@ fn wb_row_r1r2(fi: u32, r: u32) {
         // byte diff snapshots the row's code bytes pre-rewrite, rewrites the codes
         // per-slab (set_code_i8_trit is a byte RMW that preserves the byte's other
         // trits — the CPU's set_trit law), then diffs the whole row post-rewrite
-        // (the CPU's changed_at law, whole-row — matter.rs counts CODE bytes only,
-        // so alpha-byte changes are NOT part of the count here either).
+        // (the changed-BYTE law, whole-row — CODE bytes only,
+        // so alpha-byte changes are NOT part of the count here either; the
+        // teen6-full host mirror that carried this law is retired — see the
+        // store_code_f16_byte header).
         let nslab = nslab_of(fi);
         let rung_r2 = fam_rung(fi); // == 2u here
         let cols_row = col_count(fi);
@@ -1396,6 +1417,9 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             pre[b] = word_byte(codes[row_word0 + b / 4u], b & 3u);
         }
         var trits: array<u32, 256>; // per-slab scratch, consumed in-slab
+        // HOST GEOMETRY LAW (E.1): uni.slab ≤ 256 exists EXACTLY for this scratch —
+        // the slab-local count min(uni.slab, cols − s·uni.slab) must never exceed the
+        // fixed array<u32, 256> bound (cli.rs + device_pregate refuse slab > 256).
         for (var s: u32 = 0u; s < nslab; s++) {
             let lo = s * uni.slab;
             let hi = min(lo + uni.slab, cols);
@@ -1433,8 +1457,8 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             if a_cnt != 0u {
                 a_enc = e4m3_encode_byte(bitcast<u32>(a_sum / f32(a_cnt)));
             }
-            // (alpha-byte changes are NOT part of the changed-CODE count — the CPU
-            // changed_at law diffs the row's CODE stream only.)
+            // (alpha-byte changes are NOT part of the changed-CODE count — the
+            // changed-BYTE law diffs the row's CODE stream only.)
             store_alpha_byte(fi, r, s, a_enc);
             // REWRITE this slab's scalar trit codes (the scratch's ONLY consumer)
             for (var jj: u32 = 0u; jj < hi - lo; jj++) {
@@ -1443,7 +1467,8 @@ fn wb_row_r1r2(fi: u32, r: u32) {
             }
         }
         // (w_out stays R0 always — this fn is never called for fi == 4.)
-        // POST-rewrite whole-row byte diff (the CPU changed_at law)
+        // POST-rewrite whole-row byte diff (the changed-BYTE law, device-side; the
+        // host twin is the retired teen6-full mirror — engine.rs replays the rb stats)
         var cnt2: u32 = 0u;
         for (var b: u32 = 0u; b < min(rl, 256u); b++) {
             let nb = word_byte(codes[row_word0 + b / 4u], b & 3u);
@@ -1460,8 +1485,10 @@ fn wb_row_r1r2(fi: u32, r: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// F2 BYTE LAW — the changed-code count is changed CODE BYTES (mirror of matter.rs
-// writeback_row's changed_at byte diff):
+// F2 BYTE LAW — the changed-code count is changed CODE BYTES (the device-side
+// wb_row_r1r2 / wb_row_f16 byte-diff arms + the host's rb[256..263] stats replay:
+// src/gpu/engine.rs replays those slots from k_cursor_log's rb rows; the host
+// mirror of this same law lived only in the retired teen6-full tree):
 //   · R1 (the pass above): 1 code byte per scalar; each position contributes 0/1 and
 //     the row's byte-changed count is the sum of the per-position markers (the CPU's
 //     set_i8 merge visits each scalar exactly once, so the sum IS the byte count).
@@ -1606,14 +1633,18 @@ fn k9_state_i8(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the K8/K9 writeback pass — no other kernel writes rb[256..263], so the copy is
 // the final author of those slots; the readback then carries live wb_changes per
 // step (the F2 dead-slot fix: the ghost read carried the zero of step 0 forever).
-// The 4 R1/R2 actual-consumed totals (F4, chg[8..12] on the 12-slot buffer) are
-// folded INTO rb[264] (the R0/bias K7c pref total — exact for the fp16 class law);
-// the per-family actuals are preserved at rb[266..269] and rb[270] carries the
-// PRE-fold rb[264] (= the fp16-law total P — the K8b window's BAND BASE, the F4
-// split-sum identity rb[264] == rb[270] + Σ rb[266..269] is pinned) with
-// (rb[265] = the K9 state-tail count). Dispatched BEFORE the K9 state kernels
-// (the driver's step: K8 → repair_f2_tail → K9) so the K9 state band base IS the
-// folded rb[264] — the CPU draw order (params' total, then the state tail).
+// THE R-T2 SPLIT-SUM LAW (the pre-R-T2 header said the actuals "are folded INTO
+// rb[264]" — WRONG today: the fold is retired; the body records the SPLIT —
+// 264 = prediction + actuals, 270 = prediction): rb[264] keeps the K7c
+// LAW-ORDER total P+A (pref_count == the K8b actuals by construction, and at R2
+// the D-twn law makes both zero) and rb[270] = rb[264] − Σ(chg[8..12]) = the
+// fp16-law statistic P alone; the per-family actuals stay at rb[266..269].
+// Identity: rb[264] == rb[270] + Σ rb[266..269] holds EXACTLY at every rung
+// (pinned by the split-sum/actuals pins in tests/scale.rs rung_arm). rb[264] is
+// also the state-tail band base (rb[266..269] = the per-family actuals; rb[265] =
+// the K9 state-tail count). Dispatched BEFORE the K9 state kernels (the driver's
+// step: K8 → repair_f2_tail → K9) so the K9 state band base IS the total rb[264]
+// — the CPU draw order (params' total, then the state tail).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
 fn repair_f2_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1640,8 +1671,9 @@ fn repair_f2_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     // split-sum identity rb[264] == rb[270] + Σ rb[266..269] is preserved EXACTLY
     // (the pre-repair band held it by the fold; the law-order shape holds it by
     // arithmetic). The per-family actuals stay at rb[266..269] (forensics +
-    // non-vacuity pins; at R1 they equal the K7c predictions — the pinned
-    // equality is asserted by the R-T2 run-parity pin).
+    // non-vacuity pins; at R1 they equal the K7c predictions — pinned by the
+    // split-sum/actuals pins in tests/scale.rs rung_arm + the draw-accounting
+    // pins in tests/laws.rs).
     rb[266] = atomicLoad(&chg[8]);
     rb[267] = atomicLoad(&chg[9]);
     rb[268] = atomicLoad(&chg[10]);
@@ -1679,7 +1711,8 @@ fn repair_f2_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// there, and the folded kernel only runs on the batched/deferred route).
 /// Uni.p6 = count, Uni.p8..p15 = key[0..8]. (p7 = a deliberate spacer: the
 /// folded-kernel law keys off p6 != 0 being count > 0 — p7 stays 0 always.)
-const G13_KEY0: u32 = 8u; // uni.p8 === key[0] (see uni_words: U_P8 = 45 = 37 + 8)
+// (the retired G13_KEY0 const was deleted — D.6: zero users; the key-slot law is
+// documented here and pinned by engine.rs's U_P8 = 45 = 37 + 8.)
 
 // ---------------------------------------------------------------------------
 // k_rng_folded (ADDITIVE — G-T13): the A1 K_rng kernel folded INTO the step's

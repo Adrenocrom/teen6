@@ -258,6 +258,11 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             eprintln!("--slab: must be ≥ 1 (0 would leave no slab columns to allocate)");
             return Err(1);
         }
+        if cfg.slab > 256 {
+            let slab = cfg.slab;
+            eprintln!("--slab: must be ≤ 256 (the R1/R2 writeback trit scratch is a fixed array<u32, 256>); got {slab}");
+            return Err(1);
+        }
     }
     if let Some(v) = argv.value("--seed") {
         cfg.seed = pnum::<u64>("--seed", &v, "an unsigned 64-bit integer")?;

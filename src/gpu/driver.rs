@@ -70,8 +70,12 @@ pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::T
 /// write and the media update would otherwise leave a truncated or zero-filled
 /// savefile, and the trained weights inside it were hours of compute). Sequence:
 /// write `path + ".tmp"` → `sync_all` (the tmp pages are durable before the rename)
-/// → atomic `rename` onto the real path. On any error the tmp is best-effort removed
-/// and the destination is left holding the PREVIOUS complete artifact.
+/// → atomic `rename` onto the real path → best-effort `sync_all` of the PARENT DIR
+/// (I.1 dir-durability law: on ext4-class delalloc/journaling backends the rename
+/// itself is not durable without a directory fsync — errors ignored, best-effort;
+/// on CoW/sync filesystems the open/sync is a no-op or fails harmlessly).
+/// On any error the tmp is best-effort removed and the destination is left holding
+/// the PREVIOUS complete artifact.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
     let write = || -> std::io::Result<()> {
@@ -82,7 +86,12 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::rename(&tmp, path)
     };
     match write() {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+            Ok(())
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -201,8 +210,12 @@ fn prune_snapshots(base: &str, keep: usize) {
         let mut p = dir.clone();
         p.push(name);
         let _ = std::fs::remove_file(&p);
-        // the same-N in-flight write temp of a pruned snapshot, if any survived a crash
-        let _ = std::fs::remove_file(p.with_extension("tmp"));
+        // the same-N in-flight write temp of a pruned snapshot, if any survived a
+        // crash: write_atomic's in-flight name is the artifact path with ".tmp"
+        // APPENDED AT THE END (`<name>.tmp`), so the sweep joins exactly that —
+        // `with_extension("tmp")` would replace the .snap{N} tail and yield
+        // `<…>.snap.tmp`, a name no component ever creates.
+        let _ = std::fs::remove_file(dir.join(format!("{name}.tmp")));
         if let Some(n) = rank {
             pruned_ranks.push(*n);
         }
@@ -261,7 +274,18 @@ fn nh_max_for_param_words(cap_words: u64) -> u64 {
 /// sidecar/savefile pair parses and before the engine consumes the loaded shapes
 /// (savefile::load already refuses nh > 46148; the pre-gate adds the device
 /// max_buffer_size law).
-fn device_pregate(nh: usize, max_buffer_size: u64) -> Result<(), TrainFail> {
+/// E.1 THE SLAB CEILING: --slab is also refused here (a CLI-lawful geometry must meet
+/// the same pre-allocation gate): the R1/R2 writeback kernel wb_row_r1r2 sizes its
+/// per-slab R2 trit scratch as the fixed array<u32, 256> (engine.wgsl), indexed by
+/// the slab-local count min(slab, cols − s·slab) — a slab > 256 would index it OUT
+/// OF BOUNDS on the device (backend-defined behavior = silent corruption of the
+/// stored trit codes and downstream dequant), so slab > 256 is a usage refusal EXACTLY
+/// like the width laws above.
+/// THE MESSAGE-APPROXIMATION law: the printed "(lower --hidden ≤ …)" ceilings are
+/// derived from THIS adapter's max_buffer_size at gate time — per-adapter
+/// approximations of the true lawful bound, not machine-wide constants (the machine
+/// laws — u64 overflow, MAX_LAWFUL_NH, the 256-slab ceiling — refuse exactly).
+fn device_pregate(nh: usize, slab: usize, max_buffer_size: u64) -> Result<(), TrainFail> {
     let pc = param_count(nh);
     let adam_bytes = match 4u64.checked_mul(pc) {
         Some(b) => b,
@@ -298,6 +322,11 @@ fn device_pregate(nh: usize, max_buffer_size: u64) -> Result<(), TrainFail> {
             "train: --hidden {nh} exceeds the device's lawful widths: the u32 draw-stream ceiling is --hidden ≤ {MAX_LAWFUL_NH} (pc + n must stay < 2^32)"
         )));
     }
+    if slab > 256 {
+        return Err(TrainFail::Usage(format!(
+            "train: --slab {slab} exceeds the device's lawful widths: the R1/R2 writeback trit scratch is a fixed array<u32, 256> (lower --slab ≤ 256)"
+        )));
+    }
     Ok(())
 }
 
@@ -315,6 +344,11 @@ fn device_pregate(nh: usize, max_buffer_size: u64) -> Result<(), TrainFail> {
 /// throughout; the caller casts the per-step value to f32 at the uniform boundary.
 /// (1-indexed t_abs as the driver's step_index; steps at t_abs == 0 are impossible —
 /// the first trained token is t_abs = 1, whose value is warmup's first 1/W fraction.)
+#[doc(hidden)]
+pub fn schedule_eta_for_pin(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
+    schedule_eta(t_abs, budget, eta_peak)
+}
+
 fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
     debug_assert!(t_abs >= 1, "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)");
     if budget == 0 {
@@ -391,11 +425,26 @@ fn train_run(
     // on device_pregate) so BOTH arms refuse an impossible width before their first
     // engine allocation.
 
+    // E.3 THE EMPTY-CORPUS REFUSAL: a ZERO-byte corpus is a usage refusal (exit 1)
+    // taken BEFORE the carve — there is nothing to train on, and the min/max clamps
+    // below cannot make a lawful slice of an empty corpus (they force cut = 1, and
+    // `&corpus[1..]` on len 0 panics). From len ≥ 1 on the carve is total and lawful:
+    // len 1 → cut = 1 (the .max(1) floor) → held EMPTY, the byte itself the train side
+    // (the pair target law trains 0 steps — a lawful degenerate run); every len ≥ 2 →
+    // the one-byte-each-side carve above.
+    if corpus.is_empty() {
+        return Err(TrainFail::Usage(
+            "empty corpus: there is nothing to train on".to_string(),
+        ));
+    }
     let cut: usize = ((corpus.len().max(2) as f64) * (1.0 - heldout_frac.clamp(0.0, 0.999999))) as usize;
     let cut = cut.min(corpus.len().saturating_sub(1)).max(1);
     let held_slice = &corpus[cut..];
     let h1 = crate::vbytes::h1_unigram(held_slice);
     let h2 = crate::vbytes::h2_bigram(held_slice);
+    // E.3 hook: the savefile's own s7 EvalMeta, surfaced when the resume arm decodes
+    // the pair (None on a fresh run — the constructor provenance below stands).
+    let mut saved_meta: Option<crate::savefile::EvalMeta> = None;
 
     // W6 RESUME: load the savefile + sidecar; the on-file (nh, slab, rung, state, exec,
     // adam) REPLACE the CLI construction flags (mismatches are integrity failures —
@@ -424,10 +473,13 @@ fn train_run(
             Ok(b) => b,
             Err(e) => return Err(TrainFail::Io(e)),
         };
-        let (r_params, r_exec, _r_meta) = match crate::savefile::load(&file_bytes) {
+        let (r_params, r_exec, r_meta) = match crate::savefile::load(&file_bytes) {
             Ok(t) => t,
             Err(e) => return Err(TrainFail::Load(format!("{e}"))),
         };
+        // E.3: the savefile's own s7 provenance is carried out of the arm (see the
+        // PROVENANCE CARRY-THROUGH law below the target computation).
+        saved_meta = Some(r_meta);
         // THE PAIR-COHERENCE LAWS: sidecar ↔ savefile must describe ONE model (nh/slab
         // agree; t == exec.n_tokens — both counters record the same trained-token
         // count) and the moments must have the model's own parameter count (they are
@@ -467,6 +519,11 @@ fn train_run(
                 r_exec.state
             )));
         }
+        if ckpt.stream_pos >= 1u64 << 32 {
+            return Err(TrainFail::Load(
+                "resume: sidecar stream_pos ≥ 2^32: unlawful draw cursor (exit 3 defense-in-depth mirror of opt_ckpt::load's RangeViolation)".to_string(),
+            ));
+        }
         if ckpt.t != r_exec.n_tokens {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: sidecar t = {} vs savefile n_tokens = {}",
@@ -483,9 +540,22 @@ fn train_run(
                 want_pc
             )));
         }
+        // I.6 THE SHORTER-CORPUS RESUME REFUSAL: a checkpoint is bound to the stream it
+        // was cut from — its t names a byte position inside the ORIGINAL corpus, and a
+        // CURRENT corpus whose train span (the len−1 pair span the target law below
+        // walks) is shorter than t0 cannot reproduce that byte stream. The old
+        // behavior trained 0 tokens, reported the fake 0.0 CE and rewrote the artifact
+        // unchanged; refuse instead with the Load-class integrity exit (3), right
+        // beside the coherence refusals above — never warn+NaN.
+        if (corpus.len().saturating_sub(1) as u64) < ckpt.t {
+            return Err(TrainFail::Load(
+                "resume: corpus shorter than the checkpoint's token position (train bytes < t0): the saved stream cannot be replayed here"
+                    .to_string(),
+            ));
+        }
         // the F-20 pre-gate on the EFFECTIVE (loaded) width — after the parse, before
         // any engine allocation at this width.
-        device_pregate(r_params.nh, gpu.device.limits().max_buffer_size)?;
+        device_pregate(r_params.nh, r_params.slab, gpu.device.limits().max_buffer_size)?;
         // F-A2 precedence: cfg.budget wins when set (> 0), else the stored B.
         let budget_eff = if fresh_budget_cfg > 0 { fresh_budget_cfg } else { ckpt.budget };
         (
@@ -498,7 +568,7 @@ fn train_run(
         )
     } else {
         // ---- the fresh arm: byte-identical to the pre-W6 construction, unchanged ----
-        device_pregate(nh, gpu.device.limits().max_buffer_size)?;
+        device_pregate(nh, slab, gpu.device.limits().max_buffer_size)?;
         let mut sm = SplitMix64::new(seed);
         let mut params_new = Params::new(nh, slab, matter_rung, &mut sm);
         params_new.seed_input_rows(&mut sm, 0.05);
@@ -530,6 +600,24 @@ fn train_run(
     let target: u64 = t0.checked_add((train_len.saturating_sub(t0 as usize) as u64).min(max_tokens))
         .expect("teen6 train: resume target t0 + max_tokens overflows u64");
 
+    // PROVENANCE CARRY-THROUGH law (E.3): on a resumed run, the artifact's s7
+    // provenance describes the ORIGINAL run — the resumed CLI --seed drew nothing
+    // (the stream continues from the SAVED key/position) and a differing corpus frac
+    // would otherwise stop the stored carve from describing the run that trained the
+    // weights. Provenance = the savefile's own s7 meta on resume; fresh runs keep the
+    // constructor values. Bytes of a same-seed resume are unchanged (stored ==
+    // re-derived there), so the byte-identity pins are unaffected.
+    let mut provenance = crate::savefile::EvalMeta {
+        heldout_start: cut,
+        eval_shift: 14,
+        seed_chain: seed,
+        gen_seed: 0,
+        runlog_digest: 0,
+    };
+    if let Some(meta) = saved_meta {
+        provenance = meta;
+    }
+
     let mut online_sum = 0.0f64;
     let mut online_n: u64 = 0;
     let mut ce_ema = f32::NAN;
@@ -537,18 +625,24 @@ fn train_run(
     let mut last_checked_tick: u64 = 0;
     // PROGRESS-LINE law (A): the most recent replay CE (the closure's per-row instrument;
     // the EMA is smoother but the line reports the raw window value) + the rate
-    // accumulator — the previous tick's wall instant and token count. First tick: the
-    // rate covers the WHOLE run from token 0 (last_tick_tokens starts at 0, instant at
-    // wall start) — no divide-by-zero (elapsed > 0 holds by construction from Instant).
+    // accumulator — the previous tick's wall instant and token count. The SEED law
+    // (two arms): a fresh run seeds the baseline at 0 (instant at wall start), so the
+    // first tick's rate covers the WHOLE run from token 0; a RESUMED run seeds it at
+    // t0 (the position the run started from), so the first tick's rate is THIS
+    // session's slope — a 0-seed would fold the prior session's tokens into one
+    // elapsed window and print a hugely inflated first-line rate. No divide-by-zero
+    // in either arm (elapsed > 0 holds by construction from Instant).
     let mut last_ce = f32::NAN;
     let mut last_tick_instant = std::time::Instant::now();
-    let mut last_tick_tokens: u64 = 0;
+    let mut last_tick_tokens: u64 = t0;
     let mut last_rate: f64 = 0.0;
     // RATE-EMA law (F-31): the displayed rate is an exponential moving average of the
     // per-tick marginal rates — 0.25 · new + 0.75 · old after the first executed tick.
-    // The FIRST tick seeds the EMA with the plain run-so-far slope (last_tick_tokens = 0
-    // ⇒ rate over the whole run from token 0); every later tick blends. The elapsed ≤ 0
-    // reuse-guard below leaves both last_rate and the seeded flag untouched.
+    // The FIRST tick seeds the EMA with the plain run-so-far slope over the SEED
+    // baseline (fresh run: last_tick_tokens = 0 ⇒ rate over the whole run from token
+    // 0; resumed run: last_tick_tokens = t0 ⇒ this session's slope from t0); every
+    // later tick blends. The elapsed ≤ 0 reuse-guard below leaves both last_rate and
+    // the seeded flag untouched.
     let mut rate_seeded = false;
     // A1 CYCLE-FLUSH law: ONE flush of `want` rows consumes at most `want · cap`
     // draws, because every row's consumption (rb[264] actuals + rb[265] state tail)
@@ -687,11 +781,18 @@ fn train_run(
         // SNAPSHOTS (save-every) ride FLUSH boundaries, not the 128-token progress tick:
         // a snapshot is written at every loop iteration (flush) where tokens_now is an
         // exact multiple of save_every. The old in-tick placement conflated the two
-        // cadences. For save_every ≥ 128 the emitted snapshot set is identical to the
-        // old behavior (every multiple of N ≥ 128 is a flush boundary too); for 0 < N <
-        // 128 the snapshots are DENSER (per flush boundary, not per progress tick) —
-        // the documented fix. Contents, path and format are unchanged (the write is
-        // atomic and the keep-last-K prune runs below — F-18/F-15).
+        // cadences: it sampled only where a 128-token tick boundary ALSO divided N.
+        // In the standard flush-32 regime (the cycle-flush law's every reviewed scale)
+        // the new per-flush set therefore reproduces the old set EXACTLY IFF 128 | N —
+        // old = multiples of lcm(128, N), new = multiples of lcm(32, N), and lcm
+        // equality needs the 128 tick period to divide N (32 | N alone is NOT
+        // identity: N = 64 samples the 64-multiple flush boundaries an every-128 tick
+        // never hit, exactly the denser sampling the prune test relies on).
+        // Otherwise the new set is DENSER, never sparser: every old tick boundary that
+        // N-matches is a flush boundary too (128 = 4·32), while extra N-matching flush
+        // boundaries exist (e.g. N = 130 samples the boundary at 2080 an every-128
+        // tick misses). Contents, path and format are unchanged (the write is atomic
+        // and the keep-last-K prune runs below — F-18/F-15).
         if let Some(base) = save_path.as_ref() {
             if save_every > 0 && tokens_now % save_every == 0 {
                 let (p_f, mut e_f) = ge.sync_to_host(&mut adam);
@@ -701,13 +802,7 @@ fn train_run(
                 // stale "always 0" value the driver used to persist is re-homed here
                 // (Exec::new's zero does not survive the sync shell).
                 e_f.n_tokens = tokens_now;
-                let bytes = crate::savefile::save(&p_f, &e_f, &crate::savefile::EvalMeta {
-                    heldout_start: cut,
-                    eval_shift: 14,
-                    seed_chain: seed,
-                    gen_seed: 0,
-                    runlog_digest: 0,
-                });
+                let bytes = crate::savefile::save(&p_f, &e_f, &provenance);
                 let snap_path = format!("{base}.snap{tokens_now}");
                 match write_atomic(std::path::Path::new(&snap_path), &bytes) {
                     Ok(()) => {
@@ -758,23 +853,25 @@ fn train_run(
     exec_f.n_tokens = target;
 
     if let Some(path) = save_path.as_ref() {
-        let meta = crate::savefile::EvalMeta {
-            heldout_start: cut,
-            eval_shift: 14,
-            seed_chain: seed,
-            gen_seed: 0,
-            runlog_digest: 0,
-        };
-        let bytes = crate::savefile::save(&params_f, &exec_f, &meta);
+        // The final site writes the carried provenance (E.3 law above): the original
+        // run's meta on resume, the constructor values on a fresh run.
+        let bytes = crate::savefile::save(&params_f, &exec_f, &provenance);
         // F-18: the FINAL artifact write is atomic; its failure is FATAL to the run
         // (TrainFail::Io — the user asked for exactly this artifact; "0 ok with no
         // file" would be the lie). F-19 contrast: snapshots degrade, the final save
         // propagates.
         write_atomic(std::path::Path::new(path), &bytes).map_err(TrainFail::Io)?;
-        // W6 SIDECAR — the FINAL site: the pair is one artifact, so a failed `.opt`
-        // write is FATAL with the savefile's own error (TrainFail::Io) — mirroring the
-        // final-savefile fatality (never "resumable run, dead moments"). At the end
-        // gate the saved t is the target (the same target step stream_pos records).
+        // W6 SIDECAR — the FINAL site: the pair is one artifact, so the sidecar's
+        // failure is FATAL (never a zero exit beside a dead-on-arrival artifact).
+        // THE I.2 PAIR-INTEGRITY LAW: the savefile has
+        // ALREADY landed here, so a sidecar failure (e.g. ENOSPC landing exactly
+        // between the two writes) leaves a COMPLETE-but-moment-less .bin on disk —
+        // every later resume of that orphaned pair is dead-on-arrival (the coherence
+        // laws refuse it). Classified Load, NOT Io: the artifact got written but is
+        // integrity-broken, and "io error" would tell the user a plain retry is
+        // harmless when the on-disk pair is broken; exit 3 (cli.rs's Load arm) names
+        // the artifact state. The snapshot site degrades exactly per F-19; the
+        // error-path-only reclassification leaves every success-path byte untouched.
         let opt_path = format!("{path}.opt");
         let opt_bytes = crate::opt_ckpt::save(
             target,
@@ -786,7 +883,11 @@ fn train_run(
             ge.key,
             ge.stream_pos,
         );
-        write_atomic(std::path::Path::new(&opt_path), &opt_bytes).map_err(TrainFail::Io)?;
+        if let Err(e) = write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
+            return Err(TrainFail::Load(format!(
+                "final sidecar write failed after the savefile landed (on-disk pair broken): {e}"
+            )));
+        }
     }
 
     let mean = (online_sum / online_n.max(1) as f64) as f32;

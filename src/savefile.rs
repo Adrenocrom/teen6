@@ -390,6 +390,13 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
             if b.len() < e2 {
                 return Err(SaveError::Truncated);
             }
+            // I.4 THE EXACT-END LAW (byte-exact, like s5/s6): trailing bytes past
+            // codes+alpha are a RangeViolation — a hostile trailing tail cannot ride a
+            // checksum-valid body. The save builder emits exactly e2, so every VALID
+            // artifact is unchanged (the save→load→save law cannot move).
+            if b.len() != e2 {
+                return Err(SaveError::RangeViolation);
+            }
             t.codes.copy_from_slice(&b[40..e1]);
             t.alpha.copy_from_slice(&b[e1..e2]);
             Ok(())
@@ -569,6 +576,13 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let mut present = sections.iter().map(|(i, _)| *i).collect::<Vec<u32>>();
     present.sort_unstable();
     present.dedup();
+    // I.3 THE EXACTLY-ONCE LAW: refuse, don't guess — duplicate section ids refused
+    // (first-span-wins is not a loader law; this mirrors the opt sidecar's
+    // exactly-once check: a lawful TEENV600 has 12 UNIQUE ids, so a deduped list
+    // shorter than the sections vec is a duplicate that must refuse, not load).
+    if present.len() != sections.len() {
+        return Err(SaveError::RangeViolation);
+    }
     for id in &present {
         if !CORE_SECTION_IDS.contains(id) {
             return Err(SaveError::UnknownSection);
