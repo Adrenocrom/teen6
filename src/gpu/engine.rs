@@ -12,7 +12,7 @@ pub(crate) const UNI_ROW_WORDS: usize = UNI_WORDS;
 pub(crate) const LOG_ROWS_CAP: usize = 128;
 const CHG_WORDS: usize = 12;
 
-pub(crate) fn ensure_stream_window(draw_start: u64, want: u64) {
+pub fn ensure_stream_window(draw_start: u64, want: u64) {
     if draw_start.checked_add(want).map_or(true, |sum| sum >= (1u64 << 32)) {
         panic!(
             "teen6 GPU stream ceiling (§A.3/A1 device-window law): the ChaCha8 window \
@@ -351,6 +351,22 @@ impl GpuEngine {
         k0_load: u32,
         g13: Option<(u32, [u32; 8], u32)>,
     ) -> [u32; UNI_WORDS] {
+        // SLICE-SPAN LAW (device-derived, host-checked): per-dispatch workgroups-per-slice
+        // S ≤ M where M = the DEVICE's max_compute_workgroups_per_dimension (65 535 on
+        // every conformant backend — the CORE-V minimum; no adapter may exceed it). The
+        // kernels loop over p1·64 lanes (k7_adam_out/core) / p3·16 blocks (k_rng_folded)
+        // per chunk-pass, so n is UNBOUNDED by the dispatch count. S ≤ M+M is lawfully
+        // unreachable (M ≥ 65 535; the span fits u32 for any n ≤ 2^29, itself far past
+        // the max_buffer_size law). At the reviewed scales (n ≤ 1024) the spans equal the
+        // old full-width counts — BIT-IDENTICAL lane→scalar mappings.
+        let m = self.gpu.device.limits().max_compute_workgroups_per_dimension as u64;
+        let n_len = crate::config::CORE_LEN(self.n) as u64;
+        let s_adam: u32 = m.min(n_len.div_ceil(64)).max(1) as u32;
+        let rng_count = u64::from(g13.map_or(0, |(c, _k, _r)| c));
+        let cap_words = self.params_count + self.n as u64;
+        // The window's block count: ceil(min(rng_count, cap)/16) — windows ≤ cap (§2 law).
+        let window_words = rng_count.min(cap_words);
+        let s_rng: u32 = m.min(window_words.div_ceil(16)).max(1) as u32;
         let n = self.n as u32;
         let slab = self.slab as u32;
         let l = &self.layout;
@@ -412,9 +428,12 @@ impl GpuEngine {
         u[U_O4] = o4;
         u[U_D_WB_SLOT] = 0;
         u[U_P0] = 0;
-        u[U_P1] = 0;
+        // SLICE-SPAN LAW: p1 = workgroups-per-slice for k7_adam_out/k7_adam_core
+        // (span p1·64 LANES — lanes, not workgroups); p3 = the same for k_rng_folded
+        // (span p3·16 BLOCKS); p2 stays the retired 0.
+        u[U_P1] = s_adam;
         u[U_P2] = 0;
-        u[U_P3] = 0;
+        u[U_P3] = s_rng;
         u[U_P4] = (1.0f32 - ADAM_B1).to_bits();
         u[U_P5] = (1.0f32 - ADAM_B2).to_bits();
         u[U_P6] = 0;
@@ -616,8 +635,19 @@ impl GpuEngine {
                 timestamp_writes: None,
             });
             self.pipes.dispatch(&mut pass, &bg_uni, "k_zero", 1, 1);
-            let nblocks = u32::try_from(rng_count.div_ceil(16)).unwrap_or(1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k_rng_folded", nblocks, 16);
+            // SLICE-SPAN LAW: the fold's dispatch IS the kernel's own loop — exactly
+            // s_rng workgroups × 16 lanes (workgroup_size(16) as today); the window's
+            // block count spans chunk-passes INSIDE the kernel (unbounded n).
+            let nblocks = u32::try_from(u64::from(rng_count).div_ceil(16)).unwrap_or(1);
+            let s_rng = uni[U_P3];
+            debug_assert_eq!(
+                u64::from(s_rng),
+                (nblocks as u64).min(
+                    self.gpu.device.limits().max_compute_workgroups_per_dimension as u64
+                ).max(1),
+                "SLICE-SPAN law: the folded rng's workgroups-per-slice must be the lawful min(M, nblocks) (uni.p3, set in uni_words)"
+            );
+            self.pipes.dispatch(&mut pass, &bg_uni, "k_rng_folded", s_rng * 16, 16);
             if self.state == StateMatter::Int8Sr {
                 self.pipes.dispatch(&mut pass, &bg_uni, "k0_h_load_int8", 1, 1);
             } else {
@@ -645,10 +675,21 @@ impl GpuEngine {
                 &mut pass,
                 &bg_uni,
                 "k7_adam_out",
-                (VOCAB * self.n + VOCAB) as u32,
+                (uni[U_P1] as u32) * 64,
                 64,
             );
-            self.pipes.dispatch(&mut pass, &bg_uni, "k7_adam_core", crate::config::CORE_LEN(self.n) as u32, 64);
+            // SLICE-SPAN LAW (the k7 kernels loop over chunk-passes of S_adam·64 lanes;
+            // exactly S_adam = uni.p1 workgroups are dispatched — UNBOUNDED n, wgs = p1
+            // ≤ M always). The m/v slot uni.n_out + i is derived from each kernel lane's
+            // own i (F1 law holds); at the reviewed scales the first pass covers
+            // everything — the OLD dispatch width == S_adam exactly (bit-identity).
+            self.pipes.dispatch(
+                &mut pass,
+                &bg_uni,
+                "k7_adam_core",
+                (uni[U_P1] as u32) * 64,
+                64,
+            );
             self.pipes.dispatch(&mut pass, &bg_uni, "k7c_draw_prefix", 1, 1);
             self.dispatch_writeback(&mut pass, &bg_uni);
             self.pipes.dispatch(&mut pass, &bg_uni, "repair_f2_tail", 1, 1);

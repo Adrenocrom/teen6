@@ -255,7 +255,19 @@ impl RngPipeline {
         let mut kb = [0u32; 16];
         kb[..8].copy_from_slice(key);
         let key_buf = gpu.words_buffer(&kb, "k_rng.key");
-        let ub = [draw_start as u32, count, 0, 0];
+        let first_block = draw_start / 16;
+        let last_block = (draw_start + count as u64 - 1) / 16;
+        let n_blocks = (last_block - first_block + 1) as u32;
+        // SLICE-SPAN LAW (init/mirror path): S_rng = the DEVICE's workgroup ceiling M
+        // clamped to the window's block count — at n ≤ M·16 (n ≤ ~1.05 M at M = 65 535)
+        // this equals the OLD ceil(nblocks/16) exactly (bit-identity); beyond it, the
+        // slice loop in rng.wgsl main covers the remaining blocks in chunk-passes of
+        // S·16 blocks (the loop's `my_first_draw ≥ win_end` return IS the exit).
+        let m = gpu.device.limits().max_compute_workgroups_per_dimension as u64;
+        let s: u32 = m
+            .min(u64::from(n_blocks).div_ceil(16))
+            .max(1) as u32;
+        let ub = [draw_start as u32, count, s, 0]; // uni.w2 = s (the SLICE-SPAN law)
         let uni_buf = gpu.uniform_words_buffer(&ub, "k_rng.uni");
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("k_rng.bg"),
@@ -275,10 +287,6 @@ impl RngPipeline {
                 },
             ],
         });
-        let first_block = draw_start / 16;
-        let last_block = (draw_start + count as u64 - 1) / 16;
-        let n_blocks = (last_block - first_block + 1) as u32;
-        let wgs = n_blocks.div_ceil(16);
         let mut enc = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("k_rng.enc") });
@@ -289,7 +297,9 @@ impl RngPipeline {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(wgs, 1, 1);
+            // SLICE-SPAN LAW: dispatch exactly s workgroups (≤ M — never n-bound); at
+            // the reviewed scales s == the OLD ceil(nblocks/16) (bit-identity).
+            pass.dispatch_workgroups(s, 1, 1);
         }
         gpu.queue.submit(Some(enc.finish()));
     }

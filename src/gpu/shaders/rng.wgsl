@@ -20,8 +20,9 @@
 //   @group(0) @binding(0) key:  8 key words as two vec4<u32> (16-byte-aligned slots)
 //   @group(0) @binding(1) out:  the u32 draw window, count words long
 //   @group(0) @binding(2) uni:  u32[4] = draw_start (low u32; host asserts window < 2^32),
-//                               count, pad, pad
-
+//                               count, w2 = SLICE-SPAN workgroups-per-slice (S_rng — the
+//                               driver's device-derived min(M, ceil(nblocks/16)); each
+//                               chunk-pass covers w2·16 blocks), pad (retired 0)
 struct KeyBuf {
     k: array<vec4<u32>, 2>,
 }
@@ -81,11 +82,19 @@ fn double_rounds(w: ptr<function, array<u32, 16>>) {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let draw_start: u32 = uni.draw_start;
     let win_end: u32 = draw_start + uni.count; // host asserts draw_start+count < 2^32
-    let block_index: u32 = draw_start / 16u + gid.x;
-    let my_first_draw: u32 = block_index * 16u;
-    if (my_first_draw >= win_end) {
-        return;
-    }
+    // SLICE-SPAN LAW: the dispatcher launches exactly uni.w2 workgroups (S_rng ≤ the
+    // device's max_compute_workgroups_per_dimension, NEVER n-bound); each chunk-pass
+    // covers w2·16 blocks. first_block is the same base for every pass, so the block
+    // derivation (key, block_index) is pass-invariant — bit-identical to the one-shot
+    // shape whenever S_rng·16 ≥ nblocks (S_rng = ceil(nblocks/16) at every reviewed n).
+    let span_blocks: u32 = uni.w2 * 16u;
+    var chunk: u32 = 0u;
+    loop {
+        let block_index: u32 = draw_start / 16u + chunk * span_blocks + gid.x;
+        let my_first_draw: u32 = block_index * 16u;
+        if (my_first_draw >= win_end) {
+            return; // monotone in chunk: past win_end no pass has work — the loop exit
+        }
 
     var st: array<u32, 16>;
     st[0] = C0;
@@ -118,5 +127,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let slot: u32 = draw_index - draw_start;
             out_buf[slot] = w[i] + st[i];
         }
+    }
+        chunk = chunk + 1u;
     }
 }

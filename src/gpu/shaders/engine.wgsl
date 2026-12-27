@@ -191,9 +191,10 @@ struct Uni {
     d_wb_slot: u32,  // RESERVED (0)
     // F8: p4/p5 = the HOST-INJECTED exact (1−b1)/(1−b2) f32 BIT SHAPES (the K7 EMA
     // new-weights; the shader's 0.1/0.001 parses are off by 3/111 ulp — never used).
-    // p0..p3 = RETIRED at repair-2 (F4): the R1/R2 row bases are K7c's rb[270] band
-    // base + cumulative caps (see the K8b header) — the uni slots stay ZERO (layout
-    // stability; nothing reads them).
+    // p0 + p2 = RETIRED at repair-2 (F4); p1/p3 = the SLICE-SPAN law's per-slice
+    // WORKGROUP counts (S_adam / S_rng — written by the host's uni_words at every
+    // batched dispatch; the retired reads stayed zero anyway). The R1/R2 row bases
+    // are K7c's rb[270] band base + cumulative caps (see the K8b header).
     // G-T13: p6 = the folded-kernel's rng window COUNT; p7 = spacer (always 0);
     // p8..p15 = the ChaCha8 key words key[0..8); p16 = the log-slab rung row
     // (batched path; the primitive path leaves ALL of p6..p17 at zero); the RETIRED
@@ -841,14 +842,23 @@ fn k6_gc_gg_go(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Two DEDICATED dispatches (one bind group):
 //   k7_adam_out : i < n_out (readout group), lr = eta_out (eta_core·eta_out_factor),
 //                 w updates F_out/F_bout, g = grads[i];
-//   k7_adam_core: i < n_core (FULL CORE_LEN — the F1 driver dispatches ≥ n_core
-//                 lanes; the reviewed constant-256 shape starved core indices ≥ 256
-//                 whenever n > 240 — see the k6 header comment), lr = eta_core,
+//   k7_adam_core: i < n_core (FULL CORE_LEN — the SLICE-SPAN chunk loop below makes
+//                 the lane→scalar mapping n-unbounded; the reviewed constant-256
+//                 shape starved core indices ≥ 256 whenever n > 240 — see the k6
+//                 header comment), lr = eta_core,
 //                 w spans core_offsets order
 //                 hv [o0,o1), hh [o1,o2), ina [o2,o3), hha [o3,o4), b [o4, o4+n),
 //                 g = grads[n_out + i]; m/v slots at [n_out + i].
 //   (b (the core bias) is a core-group span per engine.rs — both gc and gg
 //   contributions are already folded into the core grads' (o4..) span.)
+// SLICE-SPAN LAW (large-n repair): the driver dispatches EXACTLY uni.p1 workgroups
+// per k7 kernel (S_adam ≤ M = the device's max_compute_workgroups_per_dimension —
+// never n-bound) and each lane walks span = p1·64 LANES per chunk-pass
+// (`i = chunk·span + gid.x`), so full n_out/n_core coverage holds for ANY n. At the
+// reviewed scales (n ≤ 1024) S_adam·64 ≥ max(n_out, n_core) ⇒ the first pass covers
+// every lane and the loop exits after chunk 0 — the dispatch count, the lane→scalar
+// mapping and every scalar update are BIT-IDENTICAL to the old one-shot shape
+// (wgs = ceil(lanes/64) = lanes/64 = p1 exactly, since lanes = p1·64).
 // k7c_draw_prefix (single lane): per-row LAW draw start across the writeback
 // families in engine.rs step-5 ORDER (hv/ina/hh/hha rows r-ascending INTERLEAVED
 // per r, then w_out rows, then b, then b_out) + the consumed-window total into
@@ -858,8 +868,13 @@ fn k6_gc_gg_go(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k7_adam_out(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if i >= uni.n_out { return; }
+    // SLICE-SPAN LAW: this lane covers i = chunk·(p1·64) + gid.x for chunk 0.. —
+    // exactly p1 workgroups are dispatched, so the loop is full n_out coverage.
+    let span_lanes: u32 = uni.p1 * 64u;
+    var chunk: u32 = 0u;
+    loop {
+        let i = chunk * span_lanes + gid.x;
+        if (i >= uni.n_out) { break; }
     let lr = bitcast<f32>(uni.eta_out);
     let bc1 = bitcast<f32>(uni.bc1);
     let bc2 = bitcast<f32>(uni.bc2);
@@ -882,12 +897,20 @@ fn k7_adam_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         f_bout[i - VOCAB * uni.n] = f_bout[i - VOCAB * uni.n] - dw;
     }
+        chunk = chunk + 1u;
+    }
 }
 
 @compute @workgroup_size(64)
 fn k7_adam_core(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if i >= uni.n_core { return; }
+    // SLICE-SPAN LAW: i = chunk·(p1·64) + gid.x across the chunk loop covers ALL of
+    // n_core (the m/v slot uni.n_out + i is derived from each lane's own i — lawful
+    // for any chunk; the F1 repair pin passes through the full-coverage guarantee).
+    let span_lanes: u32 = uni.p1 * 64u;
+    var chunk: u32 = 0u;
+    loop {
+        let i = chunk * span_lanes + gid.x;
+        if (i >= uni.n_core) { break; }
     let lr = bitcast<f32>(uni.eta_core);
     let bc1 = bitcast<f32>(uni.bc1);
     let bc2 = bitcast<f32>(uni.bc2);
@@ -913,6 +936,8 @@ fn k7_adam_core(@builtin(global_invocation_id) gid: vec3<u32>) {
         f_hha[i - uni.o3] = f_hha[i - uni.o3] - dw;
     } else {
         f_b[i - uni.o4] = f_b[i - uni.o4] - dw;
+    }
+        chunk = chunk + 1u;
     }
 }
 
@@ -1631,6 +1656,11 @@ const G13_KEY0: u32 = 8u; // uni.p8 === key[0] (see uni_words: U_P8 = 45 = 37 + 
 //   count from uni.p6, key from uni.p8..p15; lane gid.x generates block
 //   draw_start/16 + gid.x; dispatch lanes = the window's block count (the
 //   driver's nblocks·16/cap law — same sizing as sync_rng_mirror's win).
+// SLICE-SPAN LAW (large-n repair): the driver dispatches EXACTLY uni.p3
+// workgroups (S_rng ≤ M, never n-bound) and each lane walks span_blocks =
+// p3·16 BLOCKS per chunk-pass (`blk = first_block + chunk·span + gid.x`) — the
+// window's block count is UNBOUNDED. At the reviewed scales S_rng·16 ≥ nblocks
+// ⇒ pass 0 covers every block and the monotone early-return exits after pass 0.
 // Dispatched AFTER k_zero (count/pad zeroing) and with workgroup_size(16) lanes
 // (rng.wgsl's exact shape).
 // ---------------------------------------------------------------------------
@@ -1642,8 +1672,14 @@ fn k_rng_folded(@builtin(global_invocation_id) gid: vec3<u32>) {
     let win_end: u32 = draw_start + count; // host law: draw_start + count < 2^32
     let first_block: u32 = draw_start / 16u;
     let last_block: u32 = (draw_start + count - 1u) / 16u;
-    let blk: u32 = first_block + gid.x;
-    if blk > last_block { return; } // over-dispatch guard (lanes ≥ nblocks)
+    // SLICE-SPAN LAW: chunk-passes of p3·16 blocks each; blk grows monotonically
+    // through the loop, so the early return IS the loop exit (equivalent to the
+    // old one-shot over-dispatch guard).
+    let span_blocks: u32 = uni.p3 * 16u;
+    var chunk: u32 = 0u;
+    loop {
+        let blk: u32 = first_block + chunk * span_blocks + gid.x;
+        if blk > last_block { return; } // over-dispatch guard (lanes ≥ nblocks)
 
     var st: array<u32, 16>;
     st[0] = 0x61707865u; // "expa"
@@ -1683,6 +1719,8 @@ fn k_rng_folded(@builtin(global_invocation_id) gid: vec3<u32>) {
             rngd[draw_index - draw_start] = w[i2] + st[i2];
         }
         i2 = i2 + 1u;
+    }
+        chunk = chunk + 1u;
     }
 }
 
@@ -1785,8 +1823,3 @@ fn k_cursor_log(@builtin(global_invocation_id) gid: vec3<u32>) {
     // silent-corruption site (verifier F3, 2026-12-20).
     rb[271] = rb[271] + rb[264] + rb[265];
 }
-
-
-
-
-

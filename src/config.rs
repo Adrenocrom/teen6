@@ -49,4 +49,10 @@ pub struct TrainReport {
     pub tok_per_sec: f64,
     pub h1: Option<f64>,
     pub h2: Option<f64>,
+    // PROGRESS-LINE law (A, additive): the run's final progress fraction (100.0 when the
+    // driver completed its budget) and terminal ETA in seconds (0.0 at completion — the
+    // same units progress_line renders; NaN would mean "never finishes", impossible at
+    // the end gate).
+    pub pct: f64,
+    pub eta_secs: f64,
 }

@@ -152,12 +152,15 @@ macro_rules! train_or_skip {
 type LogRow = [u32; 272];
 
 /// The rng word window ONE engine step consumes, using the driver's exact formula
-/// (src/gpu/driver.rs): smallest word-multiple of `param_count + hidden`, clamped, ≥ 1.
+/// (src/gpu/driver.rs): min(nblocks·16, cap) = cap exactly, clamped, ≥ 1 (the A1
+/// STREAM-WINDOW law post-SLICE-SPAN — the 1 << 28 dispatch clamp is RETIRED; the
+/// slice-span kernels bound the dispatch count by the device, not by n).
 fn rng_window_words(params_count: u64, n: usize) -> u32 {
     let cap = params_count + n as u64;
     let nblocks = cap.div_ceil(16);
-    (u32::try_from(nblocks * 16).unwrap_or(1 << 20))
-        .min(cap.min(1 << 28) as u32)
+    u32::try_from(nblocks * 16)
+        .unwrap_or(1)
+        .min(cap.min(1 << 32) as u32)
         .max(1)
 }
 
@@ -170,6 +173,37 @@ fn state_wire_len(state: StateMatter, n: usize) -> usize {
         StateMatter::Fp16Sr => 2 * n,
         StateMatter::Int8Sr => n + (n + STATE_SLAB - 1) / STATE_SLAB,
     }
+}
+
+/// The in-place training PROGRESS-LINE format law (driver::progress_line, §A): the exact
+/// wire shape the train driver \r-rewrites on stderr, pinned byte-for-byte so downstream
+/// tooling (and the train-CLI contract that stdout stays UNTOUCHED) can rely on it:
+/// `[train] {t}/{target} tok {pct:6.2}% ce {ce:.4} ema {ema:.4} {rate:.1} tok/s eta {HH:MM:SS}`.
+/// ETA seconds are rounded DOWN; a non-finite (or ≤ 0) rate hands the driver NAN →
+/// the eta field renders `--:--:--`.
+#[test]
+fn host_progress_line_format() {
+    let line = driver::progress_line(768, 1024, 4.5213, 4.9812, 1234.56, 3_661.7);
+    assert_eq!(
+        line,
+        "[train] 768/1024 tok  75.00% ce 4.5213 ema 4.9812 1234.6 tok/s eta 01:01:01",
+        "the progress-line wire format (pct 6.2 right-aligned, 4-dp CE/EMA, 1-dp rate, floored ETA)"
+    );
+    // percentage is the plain t·100/target; two-decimal fixed
+    assert_eq!(
+        driver::progress_line(1, 3, 5.0, 5.0, 1.0, 2.0),
+        "[train] 1/3 tok  33.33% ce 5.0000 ema 5.0000 1.0 tok/s eta 00:00:02"
+    );
+    // h ≥ 100 renders unpadded-left-of-2 (the field is a MINIMUM width)
+    let big = driver::progress_line(0, 1_000_000, 10.0, 10.0, 1.0, 600_000.0);
+    assert!(big.ends_with("eta 166:40:00"), "{big}");
+    // the NaN-rate arm: eta renders --:--:-- (no fake countdown)
+    let stalled = driver::progress_line(512, 1024, ce_v(), ce_v(), 0.0, f64::NAN);
+    assert!(stalled.ends_with("eta --:--:--"), "{stalled}");
+}
+
+fn ce_v() -> f32 {
+    6.0
 }
 
 /// A tiny training harness mirroring `driver::train_run`'s loop (flush=32, log_row=i,
