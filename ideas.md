@@ -670,3 +670,270 @@ Follow-up suggestions (not implemented here):
   a crafted nh=0 savefile therefore loads but can never be resumed. Add the
   `nh64 == 0` arm (no lawful writer emits it — the CLI refuses `--hidden 0`)
   and a loader_hardening arm.
+
+---
+
+## 9  Algorithmics & scaling research pass (2026-12-27)
+
+Static source audit + primary-source research; no GPU benchmarks were re-run in
+this pass. "Bit-exact" below means preserving logical weights, per-row arithmetic
+order, RNG draw indices and TEENV600/TEENVOPT bytes. The measured frontier numbers
+are the ones recorded in `tests/big_scale.rs:104-119`, not fresh measurements.
+
+### 9.1  The actual cost model
+
+For hidden width `n` and `V = 256`:
+
+```
+P(n) = 2n² + 769n + 256                 parameters (model.rs:5-7)
+W(n) = P(n) + n                         RNG-window words
+train/eval/gen time per byte = Θ(n²)    recurrent matrices dominate at n ≳ 384
+recurrent state = Θ(n)                  no KV cache, no O(context) term
+Adam state = 8P bytes; sidecar = 8P+196 bytes
+```
+
+The recurrence is a **full gated RNN**, not a literal minGRU: both candidate and
+gate contain recurrent products (`W_hh·h`, `W_hha·h`; `engine.wgsl:625-645`).
+Training is a one-step gradient only — `h_prev` is treated as constant, with no
+BPTT or eligibility trace (`engine.wgsl:783-830`). Thus sequence memory costs O(n)
+but long-range credit assignment is the main quality limitation.
+
+There are three independent scaling walls:
+
+| wall | current evidence | consequence |
+|---|---|---|
+| per-submission device time | n=2048 ≈0.6 s, 2560 ≈1.2 s, 3072 ≈1.6–1.9 s; 3584+ killed on the recorded radv/amdgpu stack (`tests/big_scale.rs:104-119`) | practical frontier is ≈3k width until kernels are cheaper |
+| per-buffer bytes | `4P` and `4W` must fit `max_buffer_size` (`driver.rs:288-333`) | on a 2³¹−1-byte adapter, n≤16192; n=16384 needs five oversized buffers |
+| u32 draw addressing | `W(n) < 2³²` (`savefile.rs:13`, `engine.rs:14-26`) | arithmetic ceiling n≤46148, not a practical target |
+
+At n=16384, P=549,470,464 and the R0/fp32 savefile+sidecar pair is ≈5.13 GiB;
+the literal R0 engine buffer census is ≈12.3 GiB before driver overhead. R2 does
+**not** remove the dominant costs: decoded f32 weights, gradients and Adam moments
+are still resident.
+
+### 9.2  New correctness findings that block meaningful scaling
+
+**N-1 [P0] Fresh R1 training is an exact zero fixed point.** The CLI seeds input
+rows with σ=0.05 (`driver.rs:599-600`). R1 stores `alpha=e4m3(max|w|/127)`
+(`matter.rs:188-195`); this e4m3 encoding underflows to zero below roughly
+`max|w| ≈ 127·2⁻¹⁰ ≈ 0.124` (`u.rs:281-333`). Therefore every seeded R1 slab is
+zero, `w_hh/w_hha/b` start zero, and `w_out` starts zero (`model.rs:48-52`). With
+h=0 the first step has `cand=0`, `gate=1/2`, hence `h'=0`; then `∇W_out=ρh'ᵀ=0`
+and `δ=W_outᵀρ=0`, so every core gradient stays zero forever. Only `b_out` learns
+a unigram model. Changing seed/LR/budget cannot escape this. The existing R1
+scale arm pins the zero-draw regime (`tests/scale.rs:608-632`) but there is no
+R1 learning gate; the learning gate uses R0 (`tests/laws.rs:525-569`).
+**Fix before using R1 for any scaling study:** rung-aware nonzero init for all
+core slabs and `w_out`, and/or a wider-exponent/lower-floor scale representation;
+add an R1 CE-below-unigram test. Merely raising input σ leaves recurrent slabs
+below the ignition floor for O(0.124/η) steps.
+
+**N-2 [P0] Int8 state has the same scale-floor hazard.** `state_matter.rs:43-55`
+uses `e4m3(max|h|/127)`. Whenever `max|h| ≲ 0.124`, the whole state slab becomes
+zero and K0 feeds that zero back on the next step (`engine.wgsl:514-555`).
+Early training is especially exposed. Fp16 state does not
+have this floor. Pin a nonzero-state/learning test or move the state scale to a
+wider-exponent format.
+
+**N-3 [P1] The SR stream repeats with a width-dependent period.** At a flush head
+the driver reseats the same ChaCha8 key at cursor 0 when the worst-case window
+would reach 2³² (`driver.rs:706-739`). Near-full R0 consumption therefore repeats
+after approximately `2³²/W(n)` tokens: ≈4,675 at n=512, ≈30.6 at n=8192 and ≈7.8
+at n=16384. The arithmetic is exact; any quality effect is unmeasured. The host
+ChaCha8 already has a 64-bit counter (`u.rs:28-60`), while the device forces the
+high block word to zero (`engine.wgsl:1736-1760`). Extend the device cursor and
+block counter to 64 bits (prefix-compatible below 2³²) or deliberately derive a
+new key per cycle. Add the near-ceiling GPU seam test first (S-8.5).
+
+**N-4 [P1] R1/R2 changed-byte telemetry truncates at wide rows.** R1 snapshots
+`min(row_words,256)` words and R2 `min(rl,256)` bytes (`engine.wgsl:1317,1407-1415`).
+`wb_changes` is therefore undercounted for R1 rows wider than 512 columns
+(n>512) and R2 rows wider than 1024 columns (n>1024). Weights and draws are
+unaffected, but savefile s6 telemetry is wrong. Restore full-row or
+boundary-exact accounting while parallelizing K8b.
+
+### 9.3  Highest-value implementation optimizations (bit-exact)
+
+1. **Fix the 2×-sparse GPU codes layout.** `pack.rs:18,98,166` and
+   `engine.wgsl:281-284` call a 16-bit-unit count `row_words` but use it as a
+   u32-word stride, while `pack_bytes_le` packs four bytes per word
+   (`pack.rs:233-250`). Every row uses only half its stride. Use
+   `ceil(row_bytes/4)` consistently in pack/unpack/shader. This is a GPU-layout
+   change only, not a TEENV600 change. At R0 it saves ≈2P bytes of device memory,
+   ≈2P bytes per save readback and ≈2P bytes of host `codes_w`; at n=16384 that is
+   ≈1.02 GiB in each place and brings `codes` back under the 2 GiB buffer cap.
+
+2. **Parallelize the O(n²) row kernels without changing reduction order.**
+   K1, K2, K5a, K6-delta and R0 K8 use `@workgroup_size(1)` with one row per
+   workgroup (`engine.wgsl:558,625,679,783,1134`). Use 64 rows per workgroup
+   (one row per lane), keeping each row's j/k-ascending accumulation verbatim.
+   This preserves bits while removing 32/64-lane underutilization. R1/R2 K8b is
+   worse: four kernels each run **one invocation total** over all rows
+   (`engine.wgsl:1244-1271`, `engine.rs:580-585`). Give each row its own
+   workgroup (prefer size 1 here to avoid replicating the 2×256-word private
+   scratch per lane). This is likely the largest throughput win and directly
+   attacks the watchdog frontier.
+
+3. **Remove full-parameter temporaries and passes.**
+   - K1 decodes all P weights every step (`engine.wgsl:558-623`). Let K8 write
+     the dequantized stored code back into `f_*`; then the next step can consume
+     it directly and K1 disappears (seven dispatches and P dequantizations).
+   - K6 writes a P-word gradient buffer that K7 immediately consumes
+     (`engine.wgsl:794-950`). Fuse per-parameter gradient production with Adam to
+     remove `grads` (4P bytes and ≈8P bytes/token of traffic). This also removes
+     one oversized buffer at n=16384.
+   - Generate RNG after K7c and size the window from the exact parameter total
+     plus the state-tail bound, instead of always generating W=P+n words
+     (`driver.rs:719-721`, `engine.rs:681`). R2 matrix draws are zero, so this is
+     a large R1/R2 saving; longer term, counter-based ChaCha inside K8/K9 can
+     eliminate `rngd` (4W bytes) entirely.
+
+4. **Reclaim host RAM and upload bandwidth.** `GpuEngine.packed` is retained but
+   never read (`engine.rs:79,281`); `params`/`exec` outlive engine construction
+   (`driver.rs:611`); `adam` is retained between saves. Drop/clear them. Add a
+   zero-initialized `create_buffer` path for device-only buffers instead of
+   uploading `3P+n` zero words through host Vecs (`engine.rs:220-276`), and upload
+   f32/u32 slices without full-size byte temporaries (`mod.rs:84-108`). At
+   n=16384 these changes avoid multi-GiB host residency and ≈6.14 GiB of zero
+   upload. Stream savefile/sidecar sections to the atomic tmp file rather than
+   building full wire Vecs (`savefile.rs:63-146`, `opt_ckpt.rs:91-109`).
+
+5. **Small exact wins.** Give `k7_adam_out` its own `ceil(OUT_LEN/64)` dispatch
+   count instead of the CORE-derived `s_adam` (currently ≈10× over-dispatch at
+   n=1024 and ≈26× at n=3072); check `max_storage_buffer_binding_size` in the
+   pre-gate; fix the window-hint binary search to solve `P+n≤Q`, not `P≤Q−1`;
+   recognize `.opt.tmp` in snapshot pruning.
+
+6. **Make host eval/gen scale too.** `forward_ce` dequantizes all 256 input
+   columns per row although only one is selected (`eval.rs:20-30`): direct column
+   selection reduces 512n dequantizations to 2n with identical arithmetic. Reuse
+   scratch buffers instead of allocating per token (`eval.rs:12-16,39-54`,
+   `gen.rs:49-66`). Eval currently computes two state updates per byte
+   (`forward_ce` + `next_state`, `eval.rs:90-99`); share weight reads while
+   preserving both bias-order variants for bit-exactness, or version eval to one
+   GPU-consistent state order. Independent rows can then use a persistent worker
+   pool for large-n host walks.
+
+### 9.4  Law-changing research tracks, in recommended order
+
+**R-9.1 [P1] Optimizer-state compression.** Adam m/v is 8P bytes in VRAM and in
+the sidecar, and is the first per-buffer wall. Block-wise 8-bit m/v is the most
+direct capacity experiment: it attacks both the 2 GiB buffer cap and the 8P-byte
+sidecar. Keep embeddings/readout/scales higher precision initially and validate
+CE-vs-tokens plus resume behavior at n=512/1024 before touching the wire law.
+Factoring only `v` (Adafactor-style) does **not** clear n=16384: the remaining
+full-size `m` is still >2 GiB. Full Adafactor (no momentum) is a different
+optimizer, not a drop-in memory tweak.
+
+**R-9.2 [P1] Chunked/delayed online updates.** Applying Adam and quantized
+writeback every byte is what forces 34–35 dispatches, a full parameter traffic
+pass and one submit per token. Accumulate gradients over K tokens and apply one
+update per chunk (K=8/32 first), keeping the recurrence state continuous. This
+changes the online law but can cut optimizer/RNG/writeback frequency by K and
+make better use of the GPU. It is also the prerequisite for any scan-style
+training: a parallel scan assumes weights are fixed across the scanned span.
+
+**R-9.3 [P2] A true minGRU/linear-recurrence mode.** The minGRU paper's parallel
+scan does not apply to the current `W_hh/W_hha` candidate/gate, and per-token
+weight updates would defeat it even for an input-only recurrence. A new mode
+with input-only candidate/gate plus chunked updates could use an associative
+scan and change sequence scaling qualitatively. Treat it as a new architecture
+with its own quality/throughput comparison, not as an optimization of TEENV600.
+
+**R-9.4 [P2] Width/token scaling methodology.** The README's LARGE/4096-token
+example is a memory probe, not a quality configuration (≈0.029 tokens/parameter
+at n=8192). Build an n×tokens loss grid at fixed held-out data and compare rungs
+at equal parameters, equal artifact bytes and equal wall-clock. Do not import
+Chinchilla's transformer ratio as a teen6 constant; fit the tiny-online-RNN curve
+empirically. Also remove the current experimental confounds: training can cross
+the stored carve (S-8.1), token count cannot exceed one corpus pass, and the
+1024-token warmup floor means short-budget runs never reach peak LR.
+
+**R-9.5 [P2] Width-transferable optimization.** There is no width-scaled init or
+LR (`model.rs:57-66`, `config.rs:3`). Test simple 1/√n rules first, then a
+muP-style per-family parametrization, tuning at n=256/512 and validating at
+2048/3072. Prodigy can be used offline as an LR estimator at small n, then the
+estimated constant frozen into deterministic runs. AdEMAMix is interesting for
+nonstationary online data but adds another 4P-byte EMA, so it is not a
+memory-scaling priority. Schedule-Free is optional: WSD is already implemented
+and resume-safe (`driver.rs:370-397`, `opt_ckpt.rs`).
+
+**R-9.6 [P3] Numerical scaling study.** Recurrent/readout dots use ascending
+f32 accumulation (`engine.wgsl:625-645,679-691,783-830`). Measure error against
+an f64 host reference at n=1024/3072/8192 before changing accumulation. Kahan,
+pairwise or f64 accumulation may matter at large n, but all are law-changing and
+should be justified by measured CE/gradient error, not adopted prophylactically.
+
+### 9.5  Source-backed research notes
+
+Primary sources fetched for this pass; the "teen6 implication" is our inference,
+not a claim made by the paper.
+
+- **minGRU/minLSTM — “Were RNNs All We Needed?”** (arXiv:2410.01201, Oct 2024):
+  https://arxiv.org/abs/2410.01201 — demonstrates fully parallelizable training
+  for the simplified recurrences. **Implication:** promising only after an
+  input-only recurrence and chunked updates; not applicable to the current full
+  gated recurrence or per-token updates.
+- **8-bit optimizers — “8-bit Optimizers via Block-wise Quantization”**
+  (arXiv:2110.02861, ICLR 2022): https://arxiv.org/abs/2110.02861 — block-wise
+  dynamic quantization maintains 32-bit optimizer performance with much less
+  state in the studied tasks. **Implication:** best external support for the
+  m/v compression experiment; tiny online RNN stability still needs local proof.
+- **Adafactor** (arXiv:1804.04235, 2018): https://arxiv.org/abs/1804.04235 —
+  row/column factored second moments give sublinear optimizer storage.
+  **Implication:** useful memory idea, but factoring v alone leaves the m buffer
+  above the n=16384 per-buffer cap.
+- **Scaling Laws for Precision** (arXiv:2411.04330, Nov 2024):
+  https://arxiv.org/abs/2411.04330 — low-precision training/inference changes
+  effective parameter count and loss. **Implication:** compare R0/R1/R2 by
+  quality-per-byte and quality-per-second, not just equal n.
+- **BitNet / BitNet b1.58** (arXiv:2310.11453, Oct 2023;
+  arXiv:2402.17764, Feb 2024): https://arxiv.org/abs/2310.11453 and
+  https://arxiv.org/abs/2402.17764 — ternary training can scale competitively
+  in the authors' Transformer setting. **Implication:** supports an R2 research
+  track, but does not validate teen6's post-Adam ternary writeback or its current
+  single-lane K8b implementation.
+- **MiniCPM / WSD** (arXiv:2404.06395, Apr 2024):
+  https://arxiv.org/abs/2404.06395 — warmup-stable-decay supports continual
+  training and data/model scaling studies. **Implication:** already present;
+  tune it rather than adding another scheduler.
+- **Chinchilla** (arXiv:2203.15556, 2022): https://arxiv.org/abs/2203.15556 —
+  model size and training tokens should be co-scaled in the studied regime.
+  **Implication:** motivates an n×token grid; its exact ratio is not a teen6 law.
+- **muP / muTransfer** (arXiv:2203.03466, NeurIPS 2021):
+  https://arxiv.org/abs/2203.03466 — hyperparameters can transfer across width
+  with the right parametrization. **Implication:** candidate for avoiding a full
+  LR/init sweep at every n; mapping to this RNN and quantized init is unverified.
+- **AdEMAMix** (arXiv:2409.03137, Sep 2024): https://arxiv.org/abs/2409.03137 —
+  a second long-horizon EMA improves token efficiency in the reported LLMs.
+  **Implication:** possible online-forgetting research, but +4P bytes is the
+  wrong first move under the current memory wall.
+- **Schedule-Free AdamW** (arXiv:2405.15682, May 2024):
+  https://arxiv.org/abs/2405.15682 — removes the need to know the stopping step.
+  **Implication:** optional alternative to the existing budget-dependent WSD,
+  not a throughput optimization.
+- **Prodigy** (arXiv:2306.06101, Jun 2023): https://arxiv.org/abs/2306.06101 —
+  estimates the Adam learning-rate scale. **Implication:** useful as an offline
+  small-n tuning instrument; freeze the result for deterministic production runs.
+
+### 9.6  Recommended execution order
+
+1. **Correctness gates:** N-1/N-2 (R1 and int8-state learning), N-4 telemetry;
+   keep R0/fp32 as the scaling control.
+2. **Measure:** timestamp scopes + post-W5 `step_bench`, peak VRAM/host RSS,
+   draws/token, reseat count and the 2048–4096 kill boundary. Record step-only,
+   replay and save costs separately.
+3. **Cheap capacity wins:** codes stride, drop retained host buffers, zero-init
+   device buffers, direct uploads, streaming saves.
+4. **Throughput:** 64-wide row kernels, row-parallel R1/R2 K8b, separate
+   `k7_adam_out` dispatch count.
+5. **Structural memory/throughput:** K8→f-scratch (delete K1), fused K6/K7
+   (delete grads), on-demand RNG (shrink/delete rngd), then split m/v only if
+   the adapter still requires it.
+6. **Stream law:** 64-bit device cursor/counter with the near-ceiling seam test.
+7. **Research:** 8-bit optimizer prototype, chunked updates, then a true
+   minGRU/scan architecture and width-transfer study.
+
+Do **not** batch multiple tokens into one submission on the watchdog-limited
+stack, assume R2 reduces total VRAM, or treat the n=46148 arithmetic ceiling as
+a runnable configuration.
