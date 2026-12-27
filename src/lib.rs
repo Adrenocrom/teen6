@@ -1,10 +1,9 @@
-#![recursion_limit = "512"]
-
 pub mod u;
 pub mod matter;
 pub mod state_matter;
 pub mod model;
 pub mod savefile;
+pub mod opt_ckpt;
 pub mod vbytes;
 pub mod gen;
 pub mod eval;

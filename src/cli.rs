@@ -20,11 +20,12 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag; 2 no adapter or runtime I/O; 3 savefile integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source", "--max-tokens", "--heldout-frac", "--hidden", "-d", "--slab", "--seed",
     "--save-every", "--eta-core", "--eta-out-factor", "--matter-rung", "--state-rung", "--save",
+    "--keep-snapshots", "--resume", "--budget",
 ];
 
 const EVAL_FLAGS: &[&str] = &["--load", "--source", "--heldout-frac"];
@@ -168,6 +169,14 @@ pub fn run() -> i32 {
         eprintln!("{USAGE}");
         return 1;
     }
+    // F-8 help path: `-h`/`--help` anywhere after the program name (before or after the
+    // verb) prints the usage on STDOUT and exits 0 — help is not a usage error, so it
+    // must not ride the stderr+exit-1 path. `teen6` with no args keeps usage-on-stderr
+    // + exit 1.
+    if argv_raw.args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return 0;
+    }
     let verb = argv_raw.args[0].as_str();
     match verb {
         "train" | "eval" | "gen" => {}
@@ -217,6 +226,9 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         state_rung: StateRung::Fp32,
         save: None,
         save_every: None,
+        keep_snapshots: 2,
+        resume: None,
+        budget: 0,
         prompt_b: None,
         prompt_text: None,
         gen_temp: None,
@@ -224,6 +236,10 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     };
     if let Some(v) = argv.value("--max-tokens") {
         cfg.max_tokens = pnum::<u64>("--max-tokens", &v, "an unsigned 64-bit integer")?;
+        if cfg.max_tokens == 0 {
+            eprintln!("--max-tokens: must be ≥ 1 (0 would train nothing; omit the flag for the default)");
+            return Err(1);
+        }
     }
     if let Some(v) = argv.value("--heldout-frac") {
         cfg.heldout_frac = pnum::<f64>("--heldout-frac", &v, "a float (f64)")?;
@@ -238,6 +254,10 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     }
     if let Some(v) = argv.value("--slab") {
         cfg.slab = pnum::<u32>("--slab", &v, "an unsigned integer (u32)")?;
+        if cfg.slab == 0 {
+            eprintln!("--slab: must be ≥ 1 (0 would leave no slab columns to allocate)");
+            return Err(1);
+        }
     }
     if let Some(v) = argv.value("--seed") {
         cfg.seed = pnum::<u64>("--seed", &v, "an unsigned 64-bit integer")?;
@@ -275,6 +295,32 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if let Some(v) = argv.value("--save") {
         cfg.save = Some(v);
     }
+    // W6 KEEP-LAST-K: at least one snapshot must survive a prune (K = 0 would delete
+    // EVERY snapshot including the one just written — a usage-level refusal). The
+    // prune itself runs after each successful snapshot write (src/gpu/driver.rs).
+    if let Some(v) = argv.value("--keep-snapshots") {
+        let k = pnum::<usize>("--keep-snapshots", &v, "an unsigned integer")?;
+        if k < 1 {
+            eprintln!("--keep-snapshots: must be ≥ 1 (0 would delete every snapshot)");
+            return Err(1);
+        }
+        cfg.keep_snapshots = k;
+    }
+    // W6 F-A2 BUDGET: the total token budget B for the LR schedule. 0 is LAWFUL (= the
+    // schedule is off: constant eta, bit-identical to the pre-W6 path) — so unlike
+    // --max-tokens there is no "must be ≥ 1" refusal here; the flag is simply absent
+    // (cfg.budget stays the 0 default) when the caller wants no schedule.
+    if let Some(v) = argv.value("--budget") {
+        cfg.budget = pnum::<u64>("--budget", &v, "an unsigned 64-bit integer (0 = the LR schedule is off)")?;
+    }
+    // W6 RESUME: --resume PATH names the savefile to continue from; the sidecar is
+    // PATH + ".opt" and is loaded automatically by the driver (a missing sidecar is a
+    // natural I/O error there → exit 2). --resume MAY coexist with --save (the
+    // continued run writes its OWN artifacts at /save); the shape laws (nh/slab/rung/
+    // state must match the file, checked in driver.rs) surface as exit 3.
+    if let Some(v) = argv.value("--resume") {
+        cfg.resume = Some(v);
+    }
     if cfg.save_every.is_some() && cfg.save.is_none() {
         eprintln!("--save-every: refused — the snapshot cadence needs a --save PATH base name");
         return Err(1);
@@ -304,6 +350,14 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             eprintln!("gpu train stream: I/O error: {e} (exit 2)");
             Err(2)
         }
+        // F-20 PRE-GATE: a width the device cannot lawfully hold is a USAGE refusal
+        // (impossible configuration), not a runtime I/O — the caller asked for
+        // something impossible before a single token was trained (README exit-code
+        // table: usage-level refusals exit 1 with one stderr line naming the problem).
+        Err(TrainFail::Usage(msg)) => {
+            eprintln!("{msg}");
+            Err(1)
+        }
     }
 }
 
@@ -325,11 +379,22 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
         }
     };
     let corpus = read_flag_file("--source", &src)?;
-    let _heldout_frac = match argv.value("--heldout-frac") {
+    let passed_frac = match argv.value("--heldout-frac") {
         Some(v) => pnum::<f64>("--heldout-frac", &v, "a float (f64)")?,
         None => 0.1,
     };
     let stored = meta.heldout_start.min(corpus.len());
+    // F-30 eval-honesty: --heldout-frac has NO effect on behavior (the stored carve is
+    // law); when the passed value disagrees with the carve the stored bytes imply, say
+    // so exactly once and continue (silent overrides are what the old dead flag was).
+    if corpus.len() > 0 {
+        let implied = (corpus.len() - stored) as f64 / corpus.len() as f64;
+        if (passed_frac - implied).abs() > 1e-6 {
+            eprintln!(
+                "eval: note --heldout-frac {passed_frac} differs from the stored carve ({implied:.6}) — the stored carve is used"
+            );
+        }
+    }
     if stored == corpus.len() {
         eprintln!("eval: the stored carve (heldout_start={stored}) leaves nothing held out of {src} ({n} bytes)", n = corpus.len());
         return Err(2);
@@ -372,7 +437,24 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
         None => 64,
     };
     let temp: Option<f32> = match argv.value("--gen-temp") {
-        Some(v) => Some(pnum::<f64>("--gen-temp", &v, "a float (f64)")? as f32),
+        Some(v) => {
+            // Gen-temp law (F-32): gen.rs divides 1/t — and 1/subnormal == +Inf, which
+            // would poison the sampling softmax — so the value must be finite and > 0.
+            // Validate on the parsed f64 (rejecting 0, negatives, NaN, ±inf) BEFORE the
+            // cast, then re-check the f32 result: a f64 ≤ ~3.4e38 that rounds up past
+            // f32::MAX at cast time would arrive as +Inf.
+            let t64 = pnum::<f64>("--gen-temp", &v, "a float (f64)")?;
+            if !(t64 > 0.0 && t64.is_finite()) {
+                eprintln!("--gen-temp: must be finite and > 0 — got '{v}' (temperature sampling divides 1/t)");
+                return Err(1);
+            }
+            let t32 = t64 as f32;
+            if !t32.is_finite() || !(t32 > 0.0) {
+                eprintln!("--gen-temp: value '{v}' is not representable as a finite f32 > 0");
+                return Err(1);
+            }
+            Some(t32)
+        }
         None => None,
     };
     let chain_term: u64 = match argv.value("--gen-seed") {

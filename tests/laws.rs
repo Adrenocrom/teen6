@@ -100,6 +100,9 @@ fn bench_cfg(seed: u64, source: &str, max_tokens: u64) -> TrainCfg {
         state_rung: StateRung::Fp32,
         save: None,
         save_every: None,
+        keep_snapshots: 2,
+        resume: None,
+        budget: 0,
         prompt_b: None,
         prompt_text: None,
         gen_temp: None,
@@ -143,6 +146,9 @@ macro_rules! train_or_skip {
             }
             Err(TrainFail::Load(m)) => panic!("train_stream_gpu: load failure: {m}"),
             Err(TrainFail::Io(e)) => panic!("train_stream_gpu: io error: {e}"),
+            // the F-20 pre-gate fire would be a bench-cfg bug (a width the bench
+            // itself cannot host) — a loud failure, not a skip.
+            Err(TrainFail::Usage(m)) => panic!("train_stream_gpu: pre-gate refusal: {m}"),
         }
     };
 }

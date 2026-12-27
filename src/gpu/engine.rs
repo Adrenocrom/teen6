@@ -331,7 +331,7 @@ impl GpuEngine {
         let cap = (self.params_count + self.n as u64) as u32;
         let nblocks = cap.div_ceil(16);
         let draw_start = self.rng.true_draws();
-        let win = min_u64(u64::from(nblocks) * 16, u64::from(cap));
+        let win = (u64::from(nblocks) * 16).min(u64::from(cap));
         let out_buf = &self.b_rngd;
         let pipe = &self.rng_pipe;
         let key = self.key;
@@ -576,16 +576,27 @@ impl GpuEngine {
     }
 
     fn sync_host_scratch(&mut self) {
-        let hw = pollster::block_on(self.gpu.read_words(&self.b_h, self.n));
-        self.h_host = hw.iter().map(|&w| f32::from_bits(w)).collect();
-        let dw = pollster::block_on(self.gpu.read_words(&self.b_dact, self.n));
-        self.dact_host = dw.iter().map(|&w| f32::from_bits(w)).collect();
-        let dw2 = pollster::block_on(self.gpu.read_words(&self.b_dgate, self.n));
-        self.dgate_host = dw2.iter().map(|&w| f32::from_bits(w)).collect();
-        let dw3 = pollster::block_on(self.gpu.read_words(&self.b_dout, VOCAB));
-        self.dout_host = dw3.iter().map(|&w| f32::from_bits(w)).collect();
-        let mf = pollster::block_on(self.gpu.read_words(&self.b_mfreq, VOCAB));
-        self.mfreq_host = mf.iter().map(|&w| w as i32).collect();
+        // F-4 batch: 5 sequential readback submit+poll(Wait) round trips → ONE
+        // `read_ranges` call (1 encoder/1 submit/1 poll). The vecs are resized
+        // and word-filled by the callee; the f32::from_bits / i32 casts after are
+        // exactly the old host math (bit-identity).
+        let mut h_w: Vec<u32> = Vec::new();
+        let mut dact_w: Vec<u32> = Vec::new();
+        let mut dgate_w: Vec<u32> = Vec::new();
+        let mut dout_w: Vec<u32> = Vec::new();
+        let mut mf_w: Vec<u32> = Vec::new();
+        self.gpu.read_ranges(&mut [
+            (&self.b_h, 0, self.n, &mut h_w),
+            (&self.b_dact, 0, self.n, &mut dact_w),
+            (&self.b_dgate, 0, self.n, &mut dgate_w),
+            (&self.b_dout, 0, VOCAB, &mut dout_w),
+            (&self.b_mfreq, 0, VOCAB, &mut mf_w),
+        ]);
+        self.h_host = h_w.iter().map(|&w| f32::from_bits(w)).collect();
+        self.dact_host = dact_w.iter().map(|&w| f32::from_bits(w)).collect();
+        self.dgate_host = dgate_w.iter().map(|&w| f32::from_bits(w)).collect();
+        self.dout_host = dout_w.iter().map(|&w| f32::from_bits(w)).collect();
+        self.mfreq_host = mf_w.iter().map(|&w| w as i32).collect();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -690,7 +701,13 @@ impl GpuEngine {
                 (uni[U_P1] as u32) * 64,
                 64,
             );
-            self.pipes.dispatch(&mut pass, &bg_uni, "k7c_draw_prefix", 1, 1);
+            // F-1 SPLIT (W5): k7c_counts runs ONE lane per pref slot (4n + 258 lanes, 64-wide
+            // workgroups) — the per-row count math goes parallel; k7c_prefix keeps the single
+            // lane for the law-order inclusive prefix (the pinned serialization). Cross-dispatch
+            // storage visibility inside the pass is the established wgpu guarantee this chain
+            // already relies on (k7's fresh f_out/f_* writes are read by K7c/K1 next).
+            self.pipes.dispatch(&mut pass, &bg_uni, "k7c_counts", 4 * n + VOCAB as u32 + 2, 64);
+            self.pipes.dispatch(&mut pass, &bg_uni, "k7c_prefix", 1, 1);
             self.dispatch_writeback(&mut pass, &bg_uni);
             self.pipes.dispatch(&mut pass, &bg_uni, "repair_f2_tail", 1, 1);
             match self.state {
@@ -754,27 +771,39 @@ impl GpuEngine {
     }
 
     pub fn read_adam(&self) -> (Vec<f32>, Vec<f32>) {
-        let m = pollster::block_on(self.gpu.read_words(&self.b_m, self.mv_words));
-        let v = pollster::block_on(self.gpu.read_words(&self.b_v, self.mv_words));
+        // F-8 chunked batch: m and v (2×mv_words today ≈ 2.2 GiB staging peak
+        // next to the resident engine at the frontier) read through ONE
+        // `read_ranges` call — internally ≤64 MiB passes over the persistent
+        // staging (first-save OOM coin-flip removed); then the identical
+        // f32::from_bits host math.
+        let mut m_w: Vec<u32> = Vec::new();
+        let mut v_w: Vec<u32> = Vec::new();
+        self.gpu.read_ranges(&mut [
+            (&self.b_m, 0, self.mv_words, &mut m_w),
+            (&self.b_v, 0, self.mv_words, &mut v_w),
+        ]);
         (
-            m.iter().map(|&w| f32::from_bits(w)).collect(),
-            v.iter().map(|&w| f32::from_bits(w)).collect(),
+            m_w.iter().map(|&w| f32::from_bits(w)).collect(),
+            v_w.iter().map(|&w| f32::from_bits(w)).collect(),
         )
     }
 
+    /// F-4/F-9 — public-API readback for the save path; the async signature is
+    /// kept (callers `pollster::block_on` it), the body never awaits: all three
+    /// sections ride ONE sync `read_ranges` call (1 encoder/1 submit/1 poll per
+    /// pass), identical LE words. `unused_async` pins the now-synchronous body.
+    #[allow(clippy::unused_async)]
     pub async fn read_packed_words(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        let codes = self.gpu.read_words(&self.b_codes, self.layout.codes_words).await;
-        let alpha = self
-            .gpu
-            .read_words(&self.b_alpha, (self.layout.alpha_bytes + 3) / 4)
-            .await;
+        let mut codes_w: Vec<u32> = Vec::new();
+        let mut alpha_w: Vec<u32> = Vec::new();
+        let mut state_w: Vec<u32> = Vec::new();
         let sw = state_words_of(self.n, self.state);
-        let state = if sw == 0 {
-            Vec::new()
-        } else {
-            self.gpu.read_words(&self.b_hq, sw).await
-        };
-        (codes, alpha, state)
+        self.gpu.read_ranges(&mut [
+            (&self.b_codes, 0, self.layout.codes_words, &mut codes_w),
+            (&self.b_alpha, 0, (self.layout.alpha_bytes + 3) / 4, &mut alpha_w),
+            (&self.b_hq, 0, sw, &mut state_w),
+        ]);
+        (codes_w, alpha_w, state_w)
     }
 }
 
@@ -784,14 +813,6 @@ pub fn bytewise(words: &[u32]) -> Vec<u8> {
         b.extend_from_slice(&w.to_le_bytes());
     }
     b
-}
-
-fn min_u64(a: u64, b: u64) -> u64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
 }
 
 fn rehydrate_wtensor(

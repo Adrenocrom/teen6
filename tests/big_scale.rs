@@ -225,6 +225,9 @@ fn big_cfg(seed: u64, source: &str, max_tokens: u64, hidden: usize) -> TrainCfg 
         state_rung: StateRung::Fp32,
         save: None,
         save_every: None,
+        keep_snapshots: 2,
+        resume: None,
+        budget: 0,
         prompt_b: None,
         prompt_text: None,
         gen_temp: None,
@@ -408,6 +411,9 @@ fn gpu_big_vram_frontier() {
                     Err(TrainFail::NoAdapter) => Err("no-adapter"),
                     Err(TrainFail::Load(m)) => panic!("train_stream_gpu: load failure: {m}"),
                     Err(TrainFail::Io(e)) => panic!("train_stream_gpu: io error: {e}"),
+                    // the F-20 pre-gate fire would be a ladder-eligibility bug (this
+                    // n was already demoted pre-spawn by the same 4·pc law) — loud.
+                    Err(TrainFail::Usage(m)) => panic!("train_stream_gpu: pre-gate refusal: {m}"),
                 }
             }))
         };
@@ -474,6 +480,7 @@ fn gpu_big_vram_frontier() {
         Err(TrainFail::NoAdapter) => panic!("second run lost the adapter (driver kill?)"),
         Err(TrainFail::Load(m)) => panic!("second run: load failure: {m}"),
         Err(TrainFail::Io(e)) => panic!("second run: io error: {e}"),
+        Err(TrainFail::Usage(m)) => panic!("second run: pre-gate refusal: {m}"),
     };
     assert_eq!(rep_b.ce_window.to_bits(), rep.ce_window.to_bits(), "bit-equal mean CE at the frontier");
     let bytes_b = std::fs::read(big_dir().join("big_b.bin")).expect("save B exists");

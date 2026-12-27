@@ -6,10 +6,27 @@ use crate::model::{AdamMoments, Exec, Params, param_count};
 use crate::state_matter::StateMatter;
 use crate::u::{ChaCha8, SplitMix64};
 
+/// F-17/F-36 The u32 draw-stream ceiling on the hidden width (the crate-level law
+/// lives in savefile; re-exported here for the pre-gate's message arithmetic:
+/// param_count(n) + n < 2^32 holds exactly up to n = 46148 — pinned in
+/// tests/big_scale.rs `host_big_sizing_laws`).
+use crate::savefile::MAX_LAWFUL_NH;
+
+/// W6 — the Adam-optimizer SIDECAR's wire contract lives in src/opt_ckpt.rs (TEENVOPT);
+/// the driver writes it beside every save artifact and reads it under `--resume`
+/// (see the RESUME block in train_run).
+
 pub enum TrainFail {
     NoAdapter,
     Load(String),
     Io(std::io::Error),
+    /// F-20 PRE-GATE refusal: the requested configuration cannot lawfully exist on
+    /// this device (a `--hidden` width whose Adam m/v or rng-window buffers exceed
+    /// the device's `max_buffer_size`, or a width past the u32 draw-stream ceiling —
+    /// see savefile::MAX_LAWFUL_NH). Semantically a USAGE error (the impossible
+    /// request predates any training), so cli.rs renders it with one stderr line and
+    /// exit code 1.
+    Usage(String),
 }
 
 /// The in-place training progress line (A): one \r-rewritten stderr row — percentage,
@@ -45,10 +62,293 @@ pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::T
         Ok(bytes) => bytes,
         Err(e) => return Err(TrainFail::Io(e)),
     };
-    Ok(train_run(gpu, cfg, &source))
+    train_run(gpu, cfg, &source)
 }
 
-fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::config::TrainReport {
+/// F-18 ATOMIC ARTIFACT WRITE law: a training artifact that survives a crash must be a
+/// COMPLETE TEENV600 file — never a torn half-write (a crash/power-loss between the
+/// write and the media update would otherwise leave a truncated or zero-filled
+/// savefile, and the trained weights inside it were hours of compute). Sequence:
+/// write `path + ".tmp"` → `sync_all` (the tmp pages are durable before the rename)
+/// → atomic `rename` onto the real path. On any error the tmp is best-effort removed
+/// and the destination is left holding the PREVIOUS complete artifact.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    let write = || -> std::io::Result<()> {
+        std::fs::write(&tmp, bytes)?;
+        let f = std::fs::File::open(&tmp)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    match write() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// F-15 KEEP-LAST-K PRUNE after each successful snapshot write: at most `keep` of the
+/// `{base}.snap…` artifacts under the snapshot dir remain — with more present the
+/// OLDEST are deleted (the numeric suffix is the deletion order; an unparseable
+/// suffix sorts as the OLDEST). SAFETY: the prune must never delete the final
+/// `--save` artifact — so any `{file_name}.snapT` tail that is empty, malformed, or a
+/// `.tmp` with an unparseable N makes the walk STOP (return) without deleting
+/// anything: that ambiguous file could BE the final artifact. Well-formed
+/// candidates (COUNTED as snapshots):
+///     `{file_name}.snap{N}`       (N parsed → its numeric rank)
+///     `{file_name}.snap{N}.tmp`   (a snapshot's in-flight write temp — same rank;
+///                                  a leftover from a crash is swept alongside)
+/// W6 SIDECAR SIBLINGS (NOT keep-CANDIDATES — one "snapshot" is one artifact pair):
+///     `{file_name}.snap{N}.opt`   (the TEENVOPT sidecar of the rank-N snapshot;
+///                                  swept WITH its rank's deletes, never counted —
+///                                  counting it would halve the effective K)
+/// The walk strips a trailing ".opt" FIRST, then the remainder parses exactly like
+/// before ({N} → the sidecar's rank; {N}.tmp → the existing tmp-rank behavior); any
+/// OTHER unparsable tail still STOPS the walk (the same safety law: a malformed
+/// sibling could be the final artifact's own name). A `.snap`-EXTENSION-LESS base
+/// cannot be walked safely (e.g. base `run.snap` renders final artifact `run.snap`
+/// — matching `{file_name}.snap` exactly), so the walk refuses (the final `--save`
+/// artifact carries NO `.snap{N}` suffix and is never a prune candidate either way).
+fn prune_snapshots(base: &str, keep: usize) {
+    const SUFFIX: &str = ".snap";
+    let base_path = std::path::Path::new(base);
+    if base_path.extension().is_none() {
+        // `run.snap` / `out` — the walk cannot prove which sibling is the final
+        // artifact. Never prune.
+        return;
+    }
+    let Some(file_name) = base_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let dir: std::path::PathBuf = base_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    // snap entries: the COUNTED keep-candidates ({N} and {N}.tmp, today's vec);
+    // opt entries: the rank-keyed sidecar siblings (swept, never counted).
+    let mut snaps: Vec<(Option<u64>, String)> = Vec::new();
+    let mut opts: Vec<(u64, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !name.starts_with(file_name) {
+            continue;
+        }
+        let tail = &name[file_name.len()..];
+        let Some(rest) = tail.strip_prefix(SUFFIX) else { continue };
+        // W6: a `.opt` tail names the sidecar of a SAME-RANK snapshot — strip it
+        // FIRST; the remainder parses exactly like the pre-W6 walk.
+        let (sidecar, rest) = match rest.strip_suffix(".opt") {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        if rest.is_empty() {
+            if !sidecar {
+                // `{file_name}.snap` (no N): the base itself ends in ".snap" — the
+                // final artifact would match this name exactly. Never prune on this
+                // ambiguity.
+                return;
+            }
+            // `{file_name}.snap.opt` has no rank: never prune (same safety class —
+            // a parse-less sibling is skipped, not a walk stop: ".snap.opt" cannot
+            // be the final artifact, which carries no ".snap" at all).
+            continue;
+        }
+        let parse_rank = |rest: &str| -> Option<u64> {
+            // a bare {N} tail (the common sidecar/a snapshot form) OR a {N}.tmp tail
+            // (the in-flight-write form): the remainder is the rank.
+            if let Some(stripped) = rest.strip_suffix(".tmp") {
+                stripped.parse::<u64>().ok()
+            } else {
+                rest.parse::<u64>().ok()
+            }
+        };
+        if sidecar {
+            match parse_rank(rest) {
+                Some(n) => opts.push((n, name)),
+                // an unparseable `.opt` tail is junk the final artifact can never BE
+                // (it carries no ".snap" suffix at all) — lawfully SKIP, not a stop.
+                None => continue,
+            }
+            continue;
+        }
+        if rest.ends_with(".tmp") {
+            let Some(n) = rest.trim_end_matches(".tmp").parse::<u64>().ok() else {
+                // a malformed write-tmp could be the final artifact's tmp — stop.
+                return;
+            };
+            snaps.push((Some(n), name));
+            continue;
+        }
+        match rest.parse::<u64>() {
+            Ok(n) => snaps.push((Some(n), name)),
+            Err(_) => return, // malformed suffix: the final artifact could match — never prune
+        }
+    }
+    if snaps.len() <= keep {
+        return;
+    }
+    snaps.sort_by_key(|(n, _)| *n); // None (unparseable) sorts as the OLDEST tie
+    let cut = snaps.len() - keep;
+    let mut pruned_ranks: Vec<u64> = Vec::new();
+    for (rank, name) in &snaps[..cut] {
+        let mut p = dir.clone();
+        p.push(name);
+        let _ = std::fs::remove_file(&p);
+        // the same-N in-flight write temp of a pruned snapshot, if any survived a crash
+        let _ = std::fs::remove_file(p.with_extension("tmp"));
+        if let Some(n) = rank {
+            pruned_ranks.push(*n);
+        }
+    }
+    // W6: the pruned ranks' sidecar siblings are swept WITH them — snapshot and
+    // sidecar are one artifact pair; no orphaned `.opt` may survive its snapshot.
+    if !pruned_ranks.is_empty() {
+        for (rank, name) in &opts {
+            if !pruned_ranks.contains(rank) {
+                continue;
+            }
+            let mut p = dir.clone();
+            p.push(name);
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// The largest hidden width whose Adam m/v buffers fit `cap_words` words: solves
+/// param_count(n) ≤ cap_words by binary search over the REAL param_count — the exact
+/// arithmetic (pc(n) = 2n² + 769n + 256; the window adds n more words) the big-scale
+/// ladder uses, capped at the u32 draw-stream ceiling (MAX_LAWFUL_NH = 46148).
+fn nh_max_for_param_words(cap_words: u64) -> u64 {
+    let mut best = 0u64;
+    let mut lo = 1u64;
+    let mut hi = MAX_LAWFUL_NH;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if param_count(mid as usize) <= cap_words {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// F-20 THE DEVICE PRE-GATE — after try_new + corpus read, BEFORE the multi-GB
+/// Params/Adam allocations, prove the width is lawful on this device:
+///   * the Adam m/v buffers are ONE param_count-word wgpu buffer EACH = 4·pc bytes,
+///     capped at `max_buffer_size` (GpuEngine::new would fail-fast on exactly this
+///     with the uncaptured-wgpu CreateBuffer OOM panic),
+///   * the rngd draw window holds (pc + nh) words = (pc + nh)·4 bytes,
+///   * the width itself must sit at/below the u32 draw-stream ceiling
+///     (savefile::MAX_LAWFUL_NH = 46148, the frontier tests/big_scale.rs pins).
+/// Violation ⇒ Err(TrainFail::Usage(msg)): an IMPOSSIBLE CONFIGURATION is a usage
+/// refusal (exit 1 through the cli.rs Usage arm), one computed stderr line naming
+/// the offending numbers and the width to lower instead. (tests/big_scale.rs's CLI
+/// arm demotes by the SAME host-side 4·pc rule pre-spawn, so the ladder never
+/// spawns a too-big width; this gate is the direct user's fail-loud path.)
+/// W6: called in BOTH construction arms — fresh: with the CLI nh, at the historical
+/// position (before Params::new); resume: with the LOADED params.nh, right after the
+/// sidecar/savefile pair parses and before the engine consumes the loaded shapes
+/// (savefile::load already refuses nh > 46148; the pre-gate adds the device
+/// max_buffer_size law).
+fn device_pregate(nh: usize, max_buffer_size: u64) -> Result<(), TrainFail> {
+    let pc = param_count(nh);
+    let adam_bytes = match 4u64.checked_mul(pc) {
+        Some(b) => b,
+        None => {
+            return Err(TrainFail::Usage(format!(
+                "train: --hidden {nh} exceeds the device's lawful widths: Adam m/v 4·pc({pc}) overflows u64 (lower --hidden ≤ {})",
+                MAX_LAWFUL_NH
+            )))
+        }
+    };
+    let window_bytes = match (pc + nh as u64).checked_mul(4) {
+        Some(b) => b,
+        None => {
+            return Err(TrainFail::Usage(format!(
+                "train: --hidden {nh} exceeds the device's lawful widths: rng window (pc + {nh})·4 overflows u64 (lower --hidden ≤ {})",
+                MAX_LAWFUL_NH
+            )))
+        }
+    };
+    if adam_bytes > max_buffer_size {
+        let nh_max = nh_max_for_param_words(max_buffer_size / 4);
+        return Err(TrainFail::Usage(format!(
+            "train: --hidden {nh} exceeds the device's lawful widths: Adam m/v 4·pc({pc}) = {adam_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden ≤ {nh_max})"
+        )));
+    }
+    if window_bytes > max_buffer_size {
+        let nh_max = nh_max_for_param_words(max_buffer_size / 4 - 1);
+        return Err(TrainFail::Usage(format!(
+            "train: --hidden {nh} exceeds the device's lawful widths: rng window (pc + {nh})·4 = {window_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden ≤ {nh_max})"
+        )));
+    }
+    if nh as u64 > MAX_LAWFUL_NH {
+        return Err(TrainFail::Usage(format!(
+            "train: --hidden {nh} exceeds the device's lawful widths: the u32 draw-stream ceiling is --hidden ≤ {MAX_LAWFUL_NH} (pc + n must stay < 2^32)"
+        )));
+    }
+    Ok(())
+}
+
+/// F-A1 THE LR SCHEDULE (host-only; k7's Adam math is untouched — this is a pure
+/// per-step multiplier on the eta_core uniform argument, F-A2-resume-safe):
+///   B == 0 (schedule off): eta_peak constant — BIT-IDENTICAL to the pre-W6 constant
+///     path (the driver never even calls this fn when budget == 0, so the default
+///     bytes cannot move).
+///   B > 0: W = max(1024, ⌈0.01·B⌉) tokens of linear warmup 0→η_peak; stable phase at
+///     η_peak; if B ≥ 8M: linear η_peak→0.1·η_peak over the final ⌈0.20·B⌉ tokens, then
+///     hold 0.1·η_peak to the end.
+/// eta(t_abs=1-indexed, B) is a PURE function of the persisted (t, B) pair — a resumed
+/// run recomputes the identical sequence from its sidecar (t0, B), which is exactly
+/// what makes the schedule resume-safe by construction (F-A2). f64 host math
+/// throughout; the caller casts the per-step value to f32 at the uniform boundary.
+/// (1-indexed t_abs as the driver's step_index; steps at t_abs == 0 are impossible —
+/// the first trained token is t_abs = 1, whose value is warmup's first 1/W fraction.)
+fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
+    debug_assert!(t_abs >= 1, "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)");
+    if budget == 0 {
+        // schedule off: constant — the pure-function arm the bit-identity law points at.
+        return eta_peak;
+    }
+    let b = budget as f64;
+    let warm: u64 = (0.01f64 * b).ceil().max(1024.0) as u64;
+    // the warmup ramp: eta = t/W · peak, exactly 0 at t = 0 (never a step) and ≥ peak
+    // from t = W on (the stable phase takes over there).
+    if t_abs < warm {
+        return t_abs as f64 / warm as f64 * eta_peak;
+    }
+    // the decay phase (B ≥ 8 000 000 only): the final ⌈0.20·B⌉ tokens ramp
+    // η_peak → 0.1·η_peak LINEARLY, then hold 0.1·η_peak to the end (the decay is
+    // anchored at the SCHEDULE's absolute end, so a resumed run decays on the same
+    // absolute token positions — this is the F-A2 resume-safety that a
+    // remaining-tokens-anchored ramp would break).
+    if budget >= 8_000_000 {
+        let decay: u64 = (0.20f64 * b).ceil() as u64;
+        let decay_start = budget.saturating_sub(decay); // ≥ 1: budget ≥ 8M > decay/2
+        if t_abs > decay_start {
+            let frac = ((t_abs - decay_start) as f64 / decay as f64).min(1.0);
+            return (1.0 - 0.9 * frac) * eta_peak;
+        }
+    }
+    eta_peak
+}
+
+fn train_run(
+    gpu: Gpu,
+    cfg: crate::config::TrainCfg,
+    corpus: &[u8],
+) -> Result<crate::config::TrainReport, TrainFail> {
     let wall_start = std::time::Instant::now();
 
     let nh: usize = if cfg.hidden > 0 { cfg.hidden } else { 512 };
@@ -79,6 +379,17 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
         crate::config::StateRung::Int8 => StateMatter::Int8Sr,
         crate::config::StateRung::Fp32 => StateMatter::Fp32,
     };
+    // W6 BUDGET (F-A2): the CLI may override the stored sidecar budget. On a fresh run
+    // this is plain cfg.budget; on a resume the precedence is resolved below, after the
+    // sidecar's stored B is known.
+    let fresh_budget_cfg: u64 = cfg.budget;
+
+    // F-20 PRE-GATE — the FRESH arm's placement is the historical one (before the first
+    // GB-scale allocation: Params::new / AdamMoments::new below). The RESUME arm's gate
+    // runs right after the loaded widths are known (same fn, same three laws — the
+    // 4·pc Adam buffers, the (pc + n)·4 draw window, the u32 ceiling; see the comment
+    // on device_pregate) so BOTH arms refuse an impossible width before their first
+    // engine allocation.
 
     let cut: usize = ((corpus.len().max(2) as f64) * (1.0 - heldout_frac.clamp(0.0, 0.999999))) as usize;
     let cut = cut.min(corpus.len().saturating_sub(1)).max(1);
@@ -86,24 +397,143 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
     let h1 = crate::vbytes::h1_unigram(held_slice);
     let h2 = crate::vbytes::h2_bigram(held_slice);
 
-    let mut sm = SplitMix64::new(seed);
-    let mut params = Params::new(nh, slab, matter_rung, &mut sm);
-    params.seed_input_rows(&mut sm, 0.05);
-    let mut exec = Exec::new(nh, 14);
-    exec.state = state_rung;
-    let np = param_count(nh);
-    let mut adam = AdamMoments::new(np);
+    // W6 RESUME: load the savefile + sidecar; the on-file (nh, slab, rung, state, exec,
+    // adam) REPLACE the CLI construction flags (mismatches are integrity failures —
+    // exit 3) and the fresh construction locals are REPLACED by the unified arm below.
+    // The F-A1 schedule budget follows the F-A2 precedence: cfg.budget when > 0, else
+    // the sidecar's stored B. On resume --max-tokens means ADDITIONAL tokens (the
+    // target law, below).
+    let (params, exec, mut adam, t0, budget_eff, resume_key): (
+        Params,
+        Exec,
+        AdamMoments,
+        u64,
+        u64,
+        std::option::Option<([u32; 8], u64)>,
+    ) = if let Some(path) = cfg.resume.as_ref() {
+        // ---- the resume arm reads the PAIR first, then validates the shapes ----
+        let opt_bytes = match std::fs::read(format!("{path}.opt")) {
+            Ok(b) => b,
+            Err(e) => return Err(TrainFail::Io(e)),
+        };
+        let ckpt = match crate::opt_ckpt::load(&opt_bytes) {
+            Ok(c) => c,
+            Err(e) => return Err(TrainFail::Load(format!("{e}"))),
+        };
+        let file_bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return Err(TrainFail::Io(e)),
+        };
+        let (r_params, r_exec, _r_meta) = match crate::savefile::load(&file_bytes) {
+            Ok(t) => t,
+            Err(e) => return Err(TrainFail::Load(format!("{e}"))),
+        };
+        // THE PAIR-COHERENCE LAWS: sidecar ↔ savefile must describe ONE model (nh/slab
+        // agree; t == exec.n_tokens — both counters record the same trained-token
+        // count) and the moments must have the model's own parameter count (they are
+        // the state the engine re-writes with that exact slot law). THE CALLER'S
+        // construction flags must ALSO agree with the file: a --hidden/--slab/
+        // --matter-rung/--state-rung that contradicts the saved shapes is an integrity
+        // failure (exit 3), never a silent re-construction at the caller's width —
+        // on-file (nh, slab, rung, state, exec, adam) REPLACE the flags and any
+        // disagreement means the caller misunderstood what they are resuming into.
+        if ckpt.nh != r_params.nh || ckpt.slab != r_params.slab {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: sidecar (nh {}, slab {}) vs savefile (nh {}, slab {})",
+                ckpt.nh, ckpt.slab, r_params.nh, r_params.slab
+            )));
+        }
+        if nh != r_params.nh {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --hidden {nh} vs savefile nh {}",
+                r_params.nh
+            )));
+        }
+        if slab != r_params.slab {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --slab {slab} vs savefile slab {}",
+                r_params.slab
+            )));
+        }
+        if r_params.w_hv.rung != matter_rung {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --matter-rung {matter_rung:?} vs savefile rung {:?}",
+                r_params.w_hv.rung
+            )));
+        }
+        if r_exec.state != state_rung {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --state-rung vs savefile state {:?}",
+                r_exec.state
+            )));
+        }
+        if ckpt.t != r_exec.n_tokens {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: sidecar t = {} vs savefile n_tokens = {}",
+                ckpt.t, r_exec.n_tokens
+            )));
+        }
+        let want_pc = param_count(r_params.nh) as usize;
+        if ckpt.m.len() != want_pc || ckpt.v.len() != want_pc {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: moments {}·{} words != param_count({}) = {}",
+                ckpt.m.len(),
+                ckpt.v.len(),
+                r_params.nh,
+                want_pc
+            )));
+        }
+        // the F-20 pre-gate on the EFFECTIVE (loaded) width — after the parse, before
+        // any engine allocation at this width.
+        device_pregate(r_params.nh, gpu.device.limits().max_buffer_size)?;
+        // F-A2 precedence: cfg.budget wins when set (> 0), else the stored B.
+        let budget_eff = if fresh_budget_cfg > 0 { fresh_budget_cfg } else { ckpt.budget };
+        (
+            r_params,
+            r_exec,
+            AdamMoments { m: ckpt.m, v: ckpt.v },
+            ckpt.t,
+            budget_eff,
+            Some((ckpt.key, ckpt.stream_pos)),
+        )
+    } else {
+        // ---- the fresh arm: byte-identical to the pre-W6 construction, unchanged ----
+        device_pregate(nh, gpu.device.limits().max_buffer_size)?;
+        let mut sm = SplitMix64::new(seed);
+        let mut params_new = Params::new(nh, slab, matter_rung, &mut sm);
+        params_new.seed_input_rows(&mut sm, 0.05);
+        let mut exec_new = Exec::new(nh, 14);
+        exec_new.state = state_rung;
+        let np = param_count(nh);
+        let adam = AdamMoments::new(np);
+        (params_new, exec_new, adam, 0, fresh_budget_cfg, None)
+    };
+    // The step-stream seed law (fresh arm): the SAME seed the run was born with, mixed
+    // — byte-identical to today. On resume the engine is re-seated from the SAVED
+    // cursor below instead (set_rng_mirror).
     let step_rng = &mut ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
     let mut ge = GpuEngine::new(gpu, &params, &exec, &adam, step_rng);
+    if let Some((key, stream_pos)) = resume_key {
+        // set_rng_mirror ge.key = saved, ge.rng = from start, skip_words(stream_pos),
+        // sync_rng_mirror, write cursor → host mirror and DEVICE stream both land exactly on
+        // stream_pos. Byte-exact continuity: rng window content derives ONLY from
+        // (key, draw_start) — the ChaCha8 block derivation (key, block index) is
+        // position-invariant, so skip_words landing at exactly stream_pos reproduces
+        // the same bits (the law host_skip_words_land_exact_draw_position pins).
+        ge.set_rng_mirror(key, stream_pos);
+    }
 
     let train_len = corpus.len().saturating_sub(1);
-    let target: u64 = (train_len as u64).min(max_tokens);
+    // THE TOKEN-TARGET LAW: fresh → cap = corpus; resume → t0 + ADDITIONAL tokens
+    // (the --max-tokens flag RESTARTS the count on resume, documented in the README:
+    // the schedule (t, B) pair is absolute and unaffected by the additive budget).
+    let target: u64 = t0.checked_add((train_len.saturating_sub(t0 as usize) as u64).min(max_tokens))
+        .expect("teen6 train: resume target t0 + max_tokens overflows u64");
 
     let mut online_sum = 0.0f64;
     let mut online_n: u64 = 0;
     let mut ce_ema = f32::NAN;
-    let mut online_last: Vec<f32> = Vec::with_capacity(1024);
-    let mut t: u64 = 0;
+    let mut t: u64 = t0;
     let mut last_checked_tick: u64 = 0;
     // PROGRESS-LINE law (A): the most recent replay CE (the closure's per-row instrument;
     // the EMA is smoother but the line reports the raw window value) + the rate
@@ -114,6 +544,12 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
     let mut last_tick_instant = std::time::Instant::now();
     let mut last_tick_tokens: u64 = 0;
     let mut last_rate: f64 = 0.0;
+    // RATE-EMA law (F-31): the displayed rate is an exponential moving average of the
+    // per-tick marginal rates — 0.25 · new + 0.75 · old after the first executed tick.
+    // The FIRST tick seeds the EMA with the plain run-so-far slope (last_tick_tokens = 0
+    // ⇒ rate over the whole run from token 0); every later tick blends. The elapsed ≤ 0
+    // reuse-guard below leaves both last_rate and the seeded flag untouched.
+    let mut rate_seeded = false;
     // A1 CYCLE-FLUSH law: ONE flush of `want` rows consumes at most `want · cap`
     // draws, because every row's consumption (rb[264] actuals + rb[265] state tail)
     // is bounded by cap = param_count + n — the window the per-step
@@ -163,10 +599,22 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
         }
 
         for (i, (x_t, x_t1)) in xys.iter().enumerate() {
+            // F-A1 THE SCHEDULE CALL SITE (one call per row, where step_index is
+            // formed): budget == 0 bypasses schedule_eta entirely (the argument is
+            // the pre-W6 constant — the default path's bytes cannot move); budget > 0
+            // multiplies the pure (t_abs, B) schedule into the eta_core slot. The
+            // OUT-FACTOR argument is UNCHANGED — the η_out = factor · η(t) law rides
+            // the factor uniform exactly as before (uni.eta_out = eta_core · factor
+            // in the engine's uni_words).
+            let eta_step: f32 = if budget_eff == 0 {
+                eta_core
+            } else {
+                schedule_eta(t + 1 + i as u64, budget_eff, eta_core as f64) as f32
+            };
             ge.engine_step_deferred(
                 crate::matter::WritebackRule::SR,
                 softcap,
-                eta_core,
+                eta_step,
                 eta_out_factor,
                 *x_t,
                 *x_t1,
@@ -189,10 +637,6 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
                 // EMA instead of NaN for the whole run).
                 ce_ema = if ce_ema.is_nan() { ce } else { CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce };
                 last_ce = ce;
-                if online_last.len() == 1024 {
-                    online_last.remove(0);
-                }
-                online_last.push(ce);
                 let _ = i;
             };
             ge.replay_deferred_rows(0, rows as usize, t + 1, &y_tokens, &mut cb);
@@ -210,8 +654,18 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             // guard lawfully — e.g. mocked sub-microsecond ticks) REUSE the previous
             // rate instead of emitting ±inf/NaN.
             let elapsed_secs = last_tick_instant.elapsed().as_secs_f64();
+            // RATE-EMA law: first executed tick seeds the EMA with the plain slope
+            // (preserving the "first tick covers the run from token 0" law); every
+            // later tick blends 0.25 marginal + 0.75 smoothed. A non-positive elapsed
+            // keeps the previous rate (and the seed state) untouched.
+            let new_rate = (tokens_now - last_tick_tokens) as f64 / elapsed_secs;
             if elapsed_secs > 0.0 {
-                last_rate = (tokens_now - last_tick_tokens) as f64 / elapsed_secs;
+                last_rate = if !rate_seeded {
+                    rate_seeded = true;
+                    new_rate
+                } else {
+                    0.25 * new_rate + 0.75 * last_rate
+                };
             }
             let eta_secs = if last_rate.is_finite() && last_rate > 0.0 {
                 (target - tokens_now) as f64 / last_rate
@@ -228,17 +682,67 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             ));
             last_tick_instant = std::time::Instant::now();
             last_tick_tokens = tokens_now;
-            if let Some(base) = save_path.as_ref() {
-                if save_every > 0 && tokens_now % save_every.max(1) == 0 {
-                    let (p_f, e_f) = ge.sync_to_host(&mut adam);
-                    let bytes = crate::savefile::save(&p_f, &e_f, &crate::savefile::EvalMeta {
-                        heldout_start: cut,
-                        eval_shift: 14,
-                        seed_chain: seed,
-                        gen_seed: 0,
-                        runlog_digest: 0,
-                    });
-                    let _ = std::fs::write(format!("{base}.snap{tokens_now}"), &bytes);
+        }
+
+        // SNAPSHOTS (save-every) ride FLUSH boundaries, not the 128-token progress tick:
+        // a snapshot is written at every loop iteration (flush) where tokens_now is an
+        // exact multiple of save_every. The old in-tick placement conflated the two
+        // cadences. For save_every ≥ 128 the emitted snapshot set is identical to the
+        // old behavior (every multiple of N ≥ 128 is a flush boundary too); for 0 < N <
+        // 128 the snapshots are DENSER (per flush boundary, not per progress tick) —
+        // the documented fix. Contents, path and format are unchanged (the write is
+        // atomic and the keep-last-K prune runs below — F-18/F-15).
+        if let Some(base) = save_path.as_ref() {
+            if save_every > 0 && tokens_now % save_every == 0 {
+                let (p_f, mut e_f) = ge.sync_to_host(&mut adam);
+                // THE TOKEN-COUNTER LAW (W6): s7's n_tokens records the run's ABSOLUTE
+                // trained-token count at this flush — the resumed run's coherence check
+                // (ckpt.t == exec.n_tokens, driver.rs) reads exactly this field, so the
+                // stale "always 0" value the driver used to persist is re-homed here
+                // (Exec::new's zero does not survive the sync shell).
+                e_f.n_tokens = tokens_now;
+                let bytes = crate::savefile::save(&p_f, &e_f, &crate::savefile::EvalMeta {
+                    heldout_start: cut,
+                    eval_shift: 14,
+                    seed_chain: seed,
+                    gen_seed: 0,
+                    runlog_digest: 0,
+                });
+                let snap_path = format!("{base}.snap{tokens_now}");
+                match write_atomic(std::path::Path::new(&snap_path), &bytes) {
+                    Ok(()) => {
+                        // W6 SIDECAR WRITE (after the savefile lands, before the prune —
+                        // the pair is one artifact): t = tokens_now (the absolute token
+                        // count), B = budget_eff, and the moments/cursor the exact
+                        // post-sync state (read AFTER sync_to_host, which leaves
+                        // ge.stream_pos at the post-flush law position). Degrades EXACTLY
+                        // like the snapshot itself (F-19): a failed sidecar write is one
+                        // stderr line, never a dead run.
+                        let opt_path = format!("{snap_path}.opt");
+                        let opt_bytes = crate::opt_ckpt::save(
+                            tokens_now,
+                            budget_eff,
+                            p_f.nh,
+                            p_f.slab,
+                            &adam.m,
+                            &adam.v,
+                            ge.key,
+                            ge.stream_pos,
+                        );
+                        match write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
+                            Err(e) => eprintln!(
+                                "snapshot sidecar write failed at {tokens_now}: {e}"
+                            ),
+                            Ok(()) => {}
+                        }
+                        // F-15: the prune runs only AFTER a successful write — a failed
+                        // snapshot write never deletes an older good checkpoint.
+                        prune_snapshots(base, cfg.keep_snapshots);
+                    }
+                    // F-19 SNAPSHOT DEGRADE law: a failed SNAPSHOT write is degraded,
+                    // never fatal — the run continues (one stderr line names the
+                    // token position and error; the next cadence tick retries).
+                    Err(e) => eprintln!("snapshot write failed at {tokens_now}: {e}"),
                 }
             }
         }
@@ -248,7 +752,10 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
     // final report (and everything after) starts on a fresh line.
     eprintln!();
 
-    let (params_f, exec_f) = ge.sync_to_host(&mut adam);
+    let (params_f, mut exec_f) = ge.sync_to_host(&mut adam);
+    // THE TOKEN-COUNTER LAW (W6), final site: s7's n_tokens = the run's absolute token
+    // count (see the snapshot-site comment: the resume coherence law reads this field).
+    exec_f.n_tokens = target;
 
     if let Some(path) = save_path.as_ref() {
         let meta = crate::savefile::EvalMeta {
@@ -259,15 +766,40 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
             runlog_digest: 0,
         };
         let bytes = crate::savefile::save(&params_f, &exec_f, &meta);
-        let _ = std::fs::write(path, &bytes);
+        // F-18: the FINAL artifact write is atomic; its failure is FATAL to the run
+        // (TrainFail::Io — the user asked for exactly this artifact; "0 ok with no
+        // file" would be the lie). F-19 contrast: snapshots degrade, the final save
+        // propagates.
+        write_atomic(std::path::Path::new(path), &bytes).map_err(TrainFail::Io)?;
+        // W6 SIDECAR — the FINAL site: the pair is one artifact, so a failed `.opt`
+        // write is FATAL with the savefile's own error (TrainFail::Io) — mirroring the
+        // final-savefile fatality (never "resumable run, dead moments"). At the end
+        // gate the saved t is the target (the same target step stream_pos records).
+        let opt_path = format!("{path}.opt");
+        let opt_bytes = crate::opt_ckpt::save(
+            target,
+            budget_eff,
+            params_f.nh,
+            params_f.slab,
+            &adam.m,
+            &adam.v,
+            ge.key,
+            ge.stream_pos,
+        );
+        write_atomic(std::path::Path::new(&opt_path), &opt_bytes).map_err(TrainFail::Io)?;
     }
 
     let mean = (online_sum / online_n.max(1) as f64) as f32;
     let wall_secs = wall_start.elapsed().as_secs_f64();
     let tok_per_sec = if wall_secs > 0.0 { target as f64 / wall_secs } else { 0.0 };
 
-    crate::config::TrainReport {
+    Ok(crate::config::TrainReport {
         tokens: target,
+        // BYTE-PINNED REPORT LAW (F-22): the f32 → f64 cast here (f32-mean online CE
+        // promoted into the f64 report field) is INTENTIONAL and pinned by
+        // bit-equality tests (tests/laws.rs and tests/big_scale.rs compare
+        // rep.ce_window.to_bits()); the f32 rounding is part of the determinism
+        // contract — do NOT "improve" it to a pure-f64 mean.
         ce_window: mean as f64,
         wall_secs,
         tok_per_sec,
@@ -276,5 +808,5 @@ fn train_run(gpu: Gpu, cfg: crate::config::TrainCfg, corpus: &[u8]) -> crate::co
         // PROGRESS-LINE law: the run is COMPLETE here — 100 %, eta 0.
         pct: 100.0,
         eta_secs: 0.0,
-    }
+    })
 }

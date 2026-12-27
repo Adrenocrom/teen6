@@ -37,11 +37,20 @@ lane doing the inclusive prefix over 4n+258 counts in the exact law order.
 Counts are order-independent; the pinned ascending prefix serialization is
 unchanged; no draw-stream or `uni` change. Est: the single biggest step-time
 reduction at n ≥ 2048; directly raises the frontier rung.
+STATUS (W5 2026-12-27): DONE — engine.wgsl now has `k7c_counts`
+(@workgroup_size(64), 4n+258 lanes) + `k7c_prefix` (single lane, prefix tail
+verbatim); ENTRY_POINTS = 41; deferred chain = 34 dispatches; gates
+gpu_rng_first_step_value_class_accounting / cursor_lockstep /
+roundtrip_all_rungs / determinism / step_bench_n256 / scale_step_laws_n1024
+green. Frontier impact measured by tests/step_bench.rs (TEEN6_STEP_BENCH=1).
+
 
 **F-2 — host churn per step is already a floor (verified census, do not "fix").**
 deferred route per token: 0 `create_buffer`, 0 `create_bind_group` (cached,
 engine.rs:472 `bind_g13_cache`), 1 encoder, 1 submit, 1 `write_buffer` (256 B),
-33 dispatches in one pass. Keep as-is: batching steps into one submission would
+34 dispatches in one pass after the W5 k7c split (k7c_counts + k7c_prefix replace
+the single k7c_draw_prefix = 33 dispatches pre-W5; ENTRY_POINTS = 41). Keep as-is:
+batching steps into one submission would
 push per-submit device time past the radv ~2 s kill line (big_scale.rs header).
 Do not "optimize" the submit granularity without revisiting this fact.
 

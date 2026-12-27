@@ -35,6 +35,23 @@ pub struct TrainCfg {
     pub state_rung: StateRung,
     pub save: Option<String>,
     pub save_every: Option<u64>,
+    /// F-15 KEEP-LAST-K: how many `{base}.snap{tokens}` snapshot artifacts the driver
+    /// keeps after each successful snapshot write — when the existing snap files
+    /// EXCEED this count, the OLDEST (by numeric suffix; unparseable ties count as
+    /// oldest) are deleted. `1` keeps only the newest snapshot; the final `--save`
+    /// artifact is NEVER pruned (it has no `.snap` suffix). Default 2 (the previous
+    /// behavior kept every snapshot forever — a real multi-day run would otherwise
+    /// litter the disk with hundreds of GB of stale checkpoints).
+    pub keep_snapshots: usize,
+    /// W6 RESUME: path of the savefile to resume; the sidecar is PATH + ".opt"
+    /// (loaded automatically). On resume the ON-FILE (nh, slab, rung, state, exec,
+    /// adam) REPLACE the CLI construction flags — mismatches are integrity failures
+    /// (TrainFail::Load → exit 3) — and `--max-tokens` means ADDITIONAL tokens.
+    pub resume: Option<String>,
+    /// W6 BUDGET (F-A2): total token budget B for the F-A1 LR schedule; 0 = schedule
+    /// OFF (bit-identical constant-eta behavior). On resume with --budget absent,
+    /// the stored sidecar budget is used.
+    pub budget: u64,
     pub prompt_b: Option<String>,
     pub prompt_text: Option<String>,
     pub gen_temp: Option<f64>,

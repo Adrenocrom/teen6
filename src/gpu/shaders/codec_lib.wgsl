@@ -15,6 +15,8 @@
 //   · codec.wgsl stays UNTOUCHED and remains the pinned reference: it keeps its OWN
 //     UniCodec binding layout and its 7 entry points and is NEVER concatenated into an
 //     engine pipeline as-is. No other file in this crate concatenates it.
+// (codec.wgsl was deleted from the tree; its pinned historical text lives at the git tag
+// teen6-full-pre-min.)
 //
 // The ONE deliberate delta from codec.wgsl (documented; everything else verbatim):
 //   sr_decompose_f32 takes the per-element ChaCha draw WORD as a parameter. codec.wgsl

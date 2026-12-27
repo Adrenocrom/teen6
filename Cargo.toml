@@ -12,4 +12,9 @@ pollster = "0.4"
 pollster = "0.4"
 
 [profile.release]
-opt-level = 2
+# panic = "unwind" is REQUIRED: tests/big_scale.rs:405 and tests/scale.rs:403 rely on
+# std::panic::catch_unwind for the frontier-ladder/ceiling probes — "abort" would kill the process.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

@@ -9,11 +9,16 @@
 // (h_load / h_load_int8), k1×7, k2, k4×2, k5×6 (a/b(mx)/bzsum/e/c/d), k6×2 (delta /
 // gc_gg_go), k7×2, k7c, k8×7, k8b×4, k9×2, + the ONE repair-wave tail
 // (repair_f2_tail) = 37 @compute entry points (pinned by EnginePipelines's
-// 37-entry ENTRY_POINTS list, src/gpu/mod.rs).
+// ENTRY_POINTS list, src/gpu/mod.rs — 37 entries at the F11 recount, 41 after
+// the W5 F-1 k7c split below).
 // **G-T13 (+3, batched-stream additive): k_zero, k_rng_folded,
 // k_cursor_log = 40** — pinned by EnginePipelines::ENTRY_POINTS (the additive
 // kernels only ever dispatch on the batched/deferred route; the primitive
 // engine_step_gpu pass is UNCHANGED: same kernels, same order, same readbacks).
+// **W5 (F-1 split, 2026-12-27): k7c_counts + k7c_prefix replace k7c_draw_prefix
+// = 41** — still pinned by EnginePipelines::ENTRY_POINTS (+1 @compute entry
+// point; the counts phase is one lane per pref slot, the prefix phase stays
+// single-lane, byte-identical arithmetic).
 // NOTE: no k_activate — WGSL cannot write a uniform binding; the batched route's
 // per-row Uni variation rides wgpu DYNAMIC UNIFORM OFFSETS on binding 32 (see the
 // binding block's NOTE + engine.rs's engine_step_batch).
@@ -39,7 +44,8 @@
 //     powi and injects them as uniform bits — the GPU has no powf at all (stronger than
 //     the documented pow-vs-powi note; bit-exact by construction).
 //   · Draw window law (§2): the host pre-generates [stream_pos, stream_pos + consumed)
-//     with K_rng (A1, bit-exact G-T3). K7c (single lane) computes the LAW draw indices
+//     with K_rng (A1, bit-exact G-T3). K7c (the F-1 split: k7c_counts one lane per
+//     pref slot + k7c_prefix single lane) computes the LAW draw indices
 //     per writeback row in engine.rs step-5 order (hv/ina/hh/hha rows r-ascending
 //     INTERLEAVED per r — the CPU's loop nests all four core families per r — then w_out
 //     rows, then b, then b_out; each row j-ascending; u.rs sr law: no draw for
@@ -77,7 +83,7 @@
 //     · host mirror engine.rs h_new: `(1.0 - gate[r]) * h_prev[r] + gate[r] * cand[r]`
 //       — SAME statement shape, audited together (D-J-3-A).
 //   PIN PATH | α recomputation + SR floor/frac (K8b wb_row_r1r2 R1, K9_state_i8,
-//     K7c pref_count R1) — D-J-3-B: the α statistic is `mx / 127.0` → e4m3 (NO
+//     the K7c counts lane pref_count R1) — D-J-3-B: the α statistic is `mx / 127.0` → e4m3 (NO
 //     mul+add chain: pure div + bit path); the q = w/af floor+frac chain is
 //     `floor(w/af)`, `frac = q - nn` (subtraction, no mul-add), the Bernoulli
 //     up-test is `draw>>8 * 2^-24 < frac` (mul + COMPARE, no addend) — no `a*b+c`
@@ -248,7 +254,7 @@ struct Uni {
 // EnginePipelines (mod.rs); the host pre-writes the B × 64-word table into
 // b_uni ONCE per batch. The `utable`/k_activate pairing is retired by this
 // documented equivalent (a wgpu CORE feature; same-pass sequencing precedent
-// already holds for the 37-kernel pass).
+// already holds for the 41-kernel pass).
 @group(0) @binding(33) var<storage, read_write> blog:   array<u32>;
 
 // ---------------------------------------------------------------------------
@@ -859,7 +865,12 @@ fn k6_gc_gg_go(@builtin(global_invocation_id) gid: vec3<u32>) {
 // every lane and the loop exits after chunk 0 — the dispatch count, the lane→scalar
 // mapping and every scalar update are BIT-IDENTICAL to the old one-shot shape
 // (wgs = ceil(lanes/64) = lanes/64 = p1 exactly, since lanes = p1·64).
-// k7c_draw_prefix (single lane): per-row LAW draw start across the writeback
+// k7c (F-1 SPLIT, W5 2026-12-27 — two dispatches, one lane shape change):
+//   k7c_counts: ONE LANE PER PREF SLOT (4·n + 258 lanes, workgroup_size(64)) — the
+//               per-row law draw COUNTER (pref_count) parallel per slot (bit-exact:
+//               a slot's count depends only on its own row/family fresh values).
+//   k7c_prefix: THE SINGLE LANE keeps the law-order inclusive prefix verbatim.
+// Per-row LAW draw start across the writeback
 // families in engine.rs step-5 ORDER (hv/ina/hh/hha rows r-ascending INTERLEAVED
 // per r, then w_out rows, then b, then b_out) + the consumed-window total into
 // rb[264]. R2 = 0 draws (D-twn); R1 = every scalar of a nonzero-alpha slab; R0/
@@ -941,13 +952,26 @@ fn k7_adam_core(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-@compute @workgroup_size(1)
-fn k7c_draw_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
-    let n = uni.n;
-    // LAW ORDER = engine.rs step 5 EXACTLY: for r in 0..n { hv[r], ina[r], hh[r],
-    // hha[r] } (row-INTERLEAVED core families), then w_out rows r-ascending, then
-    // b, then b_out.
+// ---------------------------------------------------------------------------
+// K7c: the law-order draw-slot prefix, SPLIT (F-1, W5 2026-12-27):
+//   k7c_counts — the per-slot law draw COUNT (pref_count) as ONE LANE PER PREF SLOT
+//                (4·n + 258 lanes, workgroup_size(64)); bit-exact because a slot's
+//                count depends ONLY on that slot's own row/family fresh values
+//                (pref_count reads family_w of (fi, r) + the row/slab geometry — NO
+//                cross-row state), so the count phase is order-independent across
+//                slots; the prefix lane runs strictly after (the step chain's
+//                established cross-dispatch storage visibility — the same
+//                k7-fresh-values → K7c dependency shape).
+//   k7c_prefix — the INCLUSIVE PREFIX single lane: the old kernel's tail VERBATIM
+//                (the pinned ascending law-order serialization, byte-identical).
+// Same bytes, two dispatches instead of one; no draw-stream, no Uni, no K8 change.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(64)
+fn k7c_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // ONE lane per pref slot: lanes = 4·n + 258 (over-dispatch guarded). slot → (fi, r)
+    // is the EXACT inverse of pref_row — LAW ORDER = engine.rs step 5 EXACTLY: for r
+    // in 0..n { hv[r], ina[r], hh[r], hha[r] } (row-INTERLEAVED core families), then
+    // w_out rows r-ascending, then b, then b_out.
     // F4 (review major, repaired): the four R1/R2 matrix families are NOT
     // predicted here — their consumption is the K8 kernel's ACTUAL count, and the
     // K8b kernels ADD that into rb[264] through the tail. Folding BOTH a prediction
@@ -961,28 +985,42 @@ fn k7c_draw_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
     // R1/R2 actuals land); the K8b value-blind BAND that consumed it at R1 is
     // RETIRED (the R-T2 law-order repair) — K8b consumes the row's law words at
     // the row's LAW-ORDER prefix slot like every fp16 row.
-    for (var r: u32 = 0u; r < n; r++) {
-        for (var fi: u32 = 0u; fi < 4u; fi++) {
-            // R-T2 LAW-ORDER REPAIR (2026-12-20, gpu_drift_trace round): every family is
-            // PREFIX-driven in LAW order — at R1 the count is the FRESH-alpha
-            // value-blind law (pref_count recomputes e4m3(max|w|/127) from the row's
-            // post-Adam values EXACTLY as wb_row_r1r2 does, so predicted == actual by
-            // construction and K8b consumes the CPU's law words verbatim); at R2 the
-            // D-twn ZERO-draw law (pref_count returns 0). The F4 value-blind BAND
-            // (rb[270]-based) gave the fp16 families law-wrong words (the CPU consumes
-            // matrices FIRST at [0..D_mat)) and predicted from the STORED alpha —
-            // both desyncs are closed at the root: rb[264] IS the total and rb[270]
-            // remains the fp16-law total P (the F4 split-sum identity rb[264] ==
-            // rb[270] + Σ rb[266..269] is preserved — with prediction == actual, the
-            // identity now holds by construction rather than by the tail's fold).
-            set_pref_raw(fi, r, pref_count(fi, r));
-        }
-    }
-    for (var r: u32 = 0u; r < VOCAB; r++) {
+    let slot_total = 4u * uni.n + VOCAB + 2u;
+    let slot = gid.x;
+    if slot >= slot_total { return; }
+    if slot < 4u * uni.n {
+        let fi = slot % 4u;
+        let r = slot / 4u;
+        // R-T2 LAW-ORDER REPAIR (2026-12-20, gpu_drift_trace round): every family is
+        // PREFIX-driven in LAW order — at R1 the count is the FRESH-alpha
+        // value-blind law (pref_count recomputes e4m3(max|w|/127) from the row's
+        // post-Adam values EXACTLY as wb_row_r1r2 does, so predicted == actual by
+        // construction and K8b consumes the CPU's law words verbatim); at R2 the
+        // D-twn ZERO-draw law (pref_count returns 0). The F4 value-blind BAND
+        // (rb[270]-based) gave the fp16 families law-wrong words (the CPU consumes
+        // matrices FIRST at [0..D_mat)) and predicted from the STORED alpha —
+        // both desyncs are closed at the root: rb[264] IS the total and rb[270]
+        // remains the fp16-law total P (the F4 split-sum identity rb[264] ==
+        // rb[270] + Σ rb[266..269] is preserved — with prediction == actual, the
+        // identity now holds by construction rather than by the tail's fold).
+        set_pref_raw(fi, r, pref_count(fi, r));
+    } else if slot < 4u * uni.n + VOCAB {
+        let r = slot - 4u * uni.n;
         set_pref_raw(4u, r, pref_count(4u, r));
+    } else if slot == 4u * uni.n + VOCAB {
+        set_pref_raw(5u, 0u, pref_count(5u, 0u));
+    } else {
+        set_pref_raw(6u, 0u, pref_count(6u, 0u));
     }
-    set_pref_raw(5u, 0u, pref_count(5u, 0u));
-    set_pref_raw(6u, 0u, pref_count(6u, 0u));
+}
+
+@compute @workgroup_size(1)
+fn k7c_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x != 0u { return; }
+    let n = uni.n;
+    // The count loops live in k7c_counts (one lane per slot, above); this kernel
+    // keeps the SINGLE lane for the law-order inclusive prefix — the pinned
+    // serialization. The statements below are the old kernel's tail VERBATIM.
     // inclusive prefix → per-row draw starting index; rb[264] = the consumed-window total
     var total: u32 = 0u;
     for (var r: u32 = 0u; r < n; r++) {
@@ -1233,7 +1271,8 @@ fn k8_wb_hha_r1r2(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /// The F4 VALUE-BLIND window band base (RETIRED at the R-T2 law-order repair,
-/// 2026-12-20): R1/R2 matrix rows now consume their law words at the K7c LAW-ORDER
+/// 2026-12-20): R1/R2 matrix rows now consume their law words at the K7c (the F-1
+/// split's k7c_counts + k7c_prefix) LAW-ORDER
 /// prefix index (pref_at(fi, r)) — the CPU's engine.rs step-5 stream order puts the
 /// four core families FIRST, so their words live at the row's prefix slot, exactly
 /// like every R0/bias row. The F4 band (rb[270] + cumulative capacity) gave the
@@ -1457,7 +1496,7 @@ fn wb_row_r1r2(fi: u32, r: u32) {
 fn k9_state_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x != 0u { return; }
     let n = uni.n;
-    let base = rb[264]; // param window total (K7c) — the state tail starts here
+    let base = rb[264]; // param window total (K7c prefix) — the state tail starts here
     var err2: f32 = 0.0;
     var norm2: f32 = 0.0;
     var used: u32 = 0u;
@@ -1615,7 +1654,7 @@ fn repair_f2_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ============================ G-T13 (batched stream) ===========================
 // ADDITIVE section (the frozen G-T13 design; engine.wgsl header rb-layout law
 // extends to rb[271] — see the k_cursor_log header). Nothing above this point
-// changed: the 37 legacy entry points, their rb writes and the K7c/K8/K9/tail
+// changed: the (now 38) legacy entry points, their rb writes and the K7c/K8/K9/tail
 // law order are UNTOUCHED (the primitive engine_step_gpu keeps its exact
 // submission/readback semantics; every new kernel is additive).
 //
