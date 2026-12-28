@@ -42,7 +42,12 @@ impl ChaCha8 {
         Self::new(key, 0)
     }
     pub fn new(key: [u32; 8], counter: u64) -> Self {
-        Self { key, counter, buf: [0u8; 64], pos: 64 }
+        Self {
+            key,
+            counter,
+            buf: [0u8; 64],
+            pos: 64,
+        }
     }
     fn refill(&mut self) {
         let mut st = [0u32; 16];
@@ -85,7 +90,12 @@ impl ChaCha8 {
         if self.pos >= 64 {
             self.refill();
         }
-        let v = u32::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1], self.buf[self.pos + 2], self.buf[self.pos + 3]]);
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
         self.pos += 4;
         v
     }
@@ -169,7 +179,11 @@ pub fn f32_to_f16_rtne(v: f32) -> u16 {
     let aexp = ((b >> 23) & 0xFF) as i32;
     let mant = b & 0x007F_FFFF;
     if aexp == 0xFF {
-        return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00
+        };
     }
     let exp = aexp - 127 + 15;
     if exp >= 31 {
@@ -272,7 +286,11 @@ pub fn sr_f16_code(w: f32, rng: &mut ChaCha8) -> u16 {
     let n = n as i64 + up;
     if n >= 2048 {
         let e = (k + 16) as u16;
-        return if e >= 31 { sign | 0x7C00 } else { sign | (e << 10) };
+        return if e >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | (e << 10)
+        };
     }
     let e = (k + 15) as u16;
     sign | (e << 10) | ((n - 1024) as u16)
@@ -307,11 +325,7 @@ pub fn fp8_e4m3_encode(v: f32) -> u8 {
     }
     let qf = (1.0 + (mant as f64) / 8_388_608.0) * 8.0;
     let q = rtne_u64(qf) as i32;
-    let (e_out, m_out) = if q >= 16 {
-        (exp + 1, 0)
-    } else {
-        (exp, q - 8)
-    };
+    let (e_out, m_out) = if q >= 16 { (exp + 1, 0) } else { (exp, q - 8) };
     if e_out >= 15 {
         return sign | 0x7E;
     }
@@ -391,4 +405,3 @@ pub fn fnv1a32(data: &[u8]) -> u32 {
     }
     h
 }
-

@@ -2,10 +2,11 @@
 
 teen6 trains a language model **online, one byte at a time, on a GPU**. It has a
 256-byte vocabulary (every possible byte, **no tokenizer**), one minGRU-style
-recurrent layer, fp32 math and Adam, and R0/R1/R2 weight storage (fp16, int8, or
-ternary). Weights are stored in their quantized "matter" form: R0/R1 weight
-writeback uses unbiased stochastic rounding, R2 uses deterministic ternary
-quantization, and there is no fp32 master copy.
+recurrent layer, fp32 math and Adam (fp32 by default; deep stacks can use 8-bit
+Adam), and R0/R1/R2 weight storage (fp16, int8, or ternary). Weights are stored
+in their quantized "matter" form: R0/R1 weight writeback uses unbiased
+stochastic rounding, R2 uses deterministic ternary quantization, and there is
+no fp32 master copy.
 
 Only **`train` needs a GPU adapter**. **`eval` and `gen` are host-only** walks over
 a saved model, so you can inspect and sample a checkpoint on a machine without a
@@ -180,13 +181,19 @@ target/release/teen6 train \
 - each block is `x = x + minGRU(RMSNorm(x))`, and the block's recurrent state is the minGRU state;
 - `--chunk C` runs BPTT over C bytes and performs **one Adam/SR update per chunk** (`C = 1` is the online limit). Activations for every (byte, layer) are kept for the backward pass, which is the VRAM cost the depth notes warn about;
 - `--mixed-rungs` keeps the embedding, output head and norm parameters in R0/fp16 while the large middle matrices run R1/int8;
-- deep savefiles carry section 26 (`TEENV600`); legacy one-layer savefiles are unchanged and still load.
+- `--scan` opts into the scan-compatible architecture: candidate and gate are input-only (the recurrent matrices are omitted), so each chunk is evaluated by an exact parallel prefix scan. It requires `--layers ≥ 2`; the default (`scan=false`) keeps the historical recurrent minGRU. Scan savefiles use section 27; non-scan deep savefiles remain section 26;
+- `--adam-state fp32|int8` selects the deep optimizer-state format (default `fp32`). `int8` is deep-only block-scaled 8-bit Adam: 64-parameter blocks, one f32 scale per moment per block, signed int8 `m` / unsigned u8 `v`, with stochastic rounding. For parameter count `P`, the q8 sidecar is v2 with sections `{1,4,5,6}` and exact size `220 + 136*ceil(P/64)` bytes; the fp32 sidecar remains v1 at `196 + 8P` bytes. Resume requires matching `--adam-state` and `--scan`;
+- deep savefiles carry section 26 (`TEENV600`), or section 27 for scan mode; legacy one-layer savefiles are unchanged and still load.
 
-For hidden width `n` and `L` blocks the exact deep parameter count is:
+For hidden width `n` and `L` blocks the exact deep parameter counts are:
 
 ```
-P(n,L) = 4L n^2 + (2L + 513) n + 256
+P(n,L)      = 4L n^2 + (2L + 513) n + 256
+P_scan(n,L) = 2L n^2 + (2L + 513) n + 256
 ```
+
+`P_scan` omits the two recurrent `n×n` matrices per block, so the
+scan-compatible stack has `2L n^2` fewer parameters.
 
 Deep `eval` and `gen` are host-only walks over the same stack, exactly like the legacy model.
 
@@ -216,8 +223,8 @@ The savefile formula is exact for the listed widths, where `n` is a multiple of
 | LARGE | 8192 | 140,517,632 | 283,503,756 B (~270 MiB) | 1,124,141,252 B (~1.05 GiB) |
 
 Byte counts are exact for the listed configuration; human-readable units are
-rounded. Other matter/state rungs change the savefile size; the sidecar size
-depends only on `P(n)`.
+rounded. Other matter/state rungs change the savefile size. For the fp32
+sidecar, size depends only on `P(n)`; deep q8 sidecars use the v2 formula above.
 
 There are **no head or context-window presets**: `--slab` only controls
 quantization grouping. The legacy model has one recurrent layer; `--layers N`
@@ -247,6 +254,7 @@ smaller width.
 | `--layers N` | `1` | Integer in `1..=64`. Number of stacked pre-RMSNorm residual minGRU blocks. `1` is the legacy single-layer model; `≥ 2` selects the deep stack (more_depth.md). |
 | `--chunk N` | `1` | Integer in `1..=4096`. Bytes per BPTT chunk / optimizer update for the deep stack. `1` is online per-byte learning; `> 1` requires `--layers ≥ 2`. |
 | `--mixed-rungs` | off | Boolean flag (no value). Deep stack only: embedding, output head and norm parameters stay R0/fp16 while the large middle matrices run R1/int8. Requires `--layers ≥ 2`. |
+| `--scan` | off | Boolean flag (no value). Deep only: input-only candidate/gate (recurrent matrices omitted) with an exact parallel prefix scan over each chunk. Requires `--layers ≥ 2`; off keeps the historical recurrent minGRU. Uses savefile section 27; resume must match. |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
 
@@ -257,6 +265,7 @@ smaller width.
 | `--eta-core F` | `1e-4` | Finite float > 0. Base/core learning rate. |
 | `--eta-out-factor F` | `100` | Finite float > 0 and ≤ 100. Output LR = `eta-core * factor` (default `1e-2`). |
 | `--budget N` | `0` | `u64` total token budget `B` for the F-A1 schedule. `0` disables the schedule on fresh runs; resume precedence is described below. |
+| `--adam-state F` | `fp32` | `fp32` or `int8`. `int8` requires `--layers ≥ 2` (deep only): block-scaled 8-bit Adam with 64-parameter blocks, one f32 scale per moment per block, signed int8 `m` / unsigned u8 `v`, stochastic rounding. Writes sidecar v2; resume requires the same format. |
 
 ### Checkpoints
 
@@ -318,9 +327,12 @@ not removed there; the `.bin` examples are unaffected.
 **Resume.** `--resume PATH` loads `PATH` and `PATH.opt` automatically. The saved
 shape replaces the construction flags, and any `--hidden`, `--slab`,
 `--matter-rung`, or `--state-rung` you pass must match the file (exit 3 on
-mismatch). For a non-default model, repeat the original shape flags. Resume also
-checks sidecar/savefile coherence and assumes the **same source stream**; the
-corpus must extend past the checkpoint's token position. The stored carve and
+mismatch). For a non-default model, repeat the original shape flags. For a deep
+savefile also repeat `--layers`, `--chunk`, `--mixed-rungs`, `--scan`, and
+`--adam-state`; `--scan` and `--adam-state` must match the savefile/sidecar
+(exit 3 on mismatch). q8 sidecars are deep-only. Resume also checks
+sidecar/savefile coherence and assumes the **same source stream**; the corpus
+must extend past the checkpoint's token position. The stored carve and
 provenance are carried forward in the artifact, so a new `--heldout-frac` does
 not re-carve the resumed run's saved metadata.
 
@@ -425,13 +437,17 @@ Common issues:
 - **Resume mismatch (exit 3):** repeat the saved `--hidden`, `--slab`,
   `--matter-rung`, and `--state-rung`. Sidecar/savefile shape or counter
   mismatches are also integrity failures. For a deep savefile also repeat
-  `--layers` and `--mixed-rungs`.
+  `--layers`, `--chunk`, `--mixed-rungs`, `--scan`, and `--adam-state` (the
+  chunk geometry is not stored in the savefile; the Adam update counter is
+  restored as `ceil(n_tokens / chunk)`). `--scan` must match section 26 vs 27,
+  and `--adam-state` must match sidecar v1 fp32 vs v2 q8. q8 sidecars are
+  deep-only; the legacy one-layer path refuses them.
 - **Corrupt savefile (exit 3):** bad magic, checksum mismatch, truncation,
   unknown sections, and legacy `THZ0` / `WLAD` / `YNGM` / `VB01` tails are
   refused, not ignored.
 - **Impossible width (exit 1):** `--hidden` above 46148, or a width whose Adam
-  m/v or RNG-window buffers exceed `max_buffer_size`, is refused before
-  allocation. Lower `--hidden`.
+  state (fp32 m/v or q8 blocks) or RNG-window buffers exceed `max_buffer_size`,
+  is refused before allocation. Lower `--hidden`.
 - **In-sample note:** this is a warning, not an error. Reduce `--max-tokens`
   below the carve start if you need a genuinely held-out eval.
 - **Device loss:** some driver failures are fail-fast panics (often exit 101)
@@ -462,15 +478,19 @@ precedence.
 ## Tests
 
 ```sh
-cargo test --test laws --release      # 23 benches: 15 host, 8 GPU
+cargo test --test laws --release      # host + GPU law benches
 cargo test --test scale --release
 cargo test --test big_scale --release
 cargo test --test deep_smoke --release  # deep stack: host + GPU smoke/parity/learning
+cargo test --test deep_race_probe --release  # deep regression: large-width dispatch, writeback races, 4-layer/512
+cargo test --test adam_q8_host --release  # q8 sidecar v2 layout, exact size, roundtrip
+cargo test --test adam_q8_gpu --release   # q8 GPU state, resume identity, learning, large dispatch
+cargo test --test scan_host --release     # scan param count, section 27, host parity
+cargo test --test scan_gpu --release      # scan/BPTT parity, learning, resume, large chunk
 ```
 
 GPU benches skip cleanly when no adapter is available; host benches always run.
-In this checkout, the full suite has 56 benches across 7 live test targets. Tests
-use `shakespeare.txt` when present, otherwise a deterministic synthetic corpus.
+Tests use `shakespeare.txt` when present, otherwise a deterministic synthetic corpus.
 
 The laws bench also pins save/load/save byte identity across all three matter
 rungs and all three state arms (the six tested rung/state combinations), and the
@@ -503,10 +523,12 @@ that verifies them. These nine laws are the implementation contract.
    instead use deterministic ternary quantization (D-twn) and consume zero draws;
    `w_out` and the biases remain R0/fp16 and still follow the R0 draw rule.
    RTNE f16 is done by bit manipulation, never WGSL `round`.
-3. **Precision and optimizer state.** fp32 math, logits, CE, and Adam moments;
-   no fp32 master weight copy — matter is the storage. **TEENV600 itself stores
-   no optimizer state; the TEENVOPT `.opt` sidecar does**, so `--resume` restores
-   Adam m/v and the stream cursor. At the library level, a load without a sidecar
+3. **Precision and optimizer state.** fp32 math, logits, CE, and default fp32
+   Adam moments; no fp32 master weight copy — matter is the storage. **TEENV600
+   itself stores no optimizer state; the TEENVOPT `.opt` sidecar does**, so
+   `--resume` restores Adam m/v and the stream cursor. The fp32 sidecar is v1
+   (`196 + 8P` bytes); deep `--adam-state int8` uses the v2 q8 sidecar
+   (`220 + 136*ceil(P/64)` bytes). At the library level, a load without a sidecar
    starts `m = v = 0` (the documented first-window boost); CLI `--resume` always
    requires `PATH.opt`.
 4. **WGSL numerics.** Parity-tanh (series < 0.35, exp-form ≥ 0.35), stable
@@ -520,10 +542,10 @@ that verifies them. These nine laws are the implementation contract.
 7. **Savefile integrity.** `TEENV600` uses per-section framing
    `[u32 id][u64 len][u32 0][u32 fnv1a32]` plus payload. `THZ0` / `WLAD` /
    `YNGM` / `VB01` tails are refused with exit 3, not ignored. Resume = load +
-   continue: weights, state, and counters come from TEENV600; Adam m/v plus the
-   RNG key/cursor come from TEENVOPT (law 3's `m = v = 0` is the library-level
-   no-sidecar fallback). The sidecar loader is **total over bytes**: a malformed
-   sidecar never panics — exit 3 with one line.
+   continue: weights, state, and counters come from TEENV600; Adam moments
+   (fp32 v1 or q8 v2) plus the RNG key/cursor come from TEENVOPT (law 3's
+   `m = v = 0` is the library-level no-sidecar fallback). The sidecar loader is
+   **total over bytes**: a malformed sidecar never panics — exit 3 with one line.
 8. **No adapter.** Exit 2, one clear line, before any partial state exists.
 9. **Adam constants.** The Adam bias-correction constants (`ADAM_B1` /
    `ADAM_B2`, `GAMMA_CAND = 2/3`) live in the kernel uni table and mirror
@@ -541,18 +563,46 @@ one-layer path above is unchanged.
 - **Chunked BPTT.** `--chunk C` forwards C bytes with per-(byte, layer)
   activations, backpropagates in reverse while carrying the recurrent-state
   gradient, then performs **one** Adam update and **one** SR writeback. Gradients
-  are averaged over the chunk, so the learning-rate meaning is chunk-size
-  independent. `C = 1` is the online limit.
+  are averaged over the chunk, and Adam bias correction counts updates (not
+  bytes), so the learning-rate meaning is chunk-size independent. `C = 1` is the
+  online limit.
 - **Mixed rungs.** `--mixed-rungs` stores the embedding, output head and norm
   parameters in R0/fp16 and the large middle matrices in R1/int8. Without the
   flag every matrix uses `--matter-rung` (the output head stays R0).
-- **RNG window.** Capacity is `deep_param_count(n,L) + L·n` words; the cursor
-  advances by the actual per-chunk draw total, with the same u32 reseat law as
-  the legacy driver.
+- **Scan mode.** `--scan` selects the opt-in scan-compatible architecture:
+  candidate and gate are input-only (recurrent matrices omitted), so each chunk
+  is evaluated by an exact parallel prefix scan over affine pairs, not an
+  approximation. It requires `--layers ≥ 2`; the default (`scan=false`) keeps
+  the historical recurrent minGRU. The exact scan parameter count is
+  `P_scan(n,L) = 2L n^2 + (2L+513)n + 256`. Scan models use savefile section
+  27; resume requires the same `--scan` setting.
+- **8-bit Adam.** `--adam-state int8` (deep only) stores Adam moments as
+  block-scaled 8-bit values: 64-parameter blocks, one f32 scale per moment per
+  block, signed int8 `m` and unsigned u8 `v`, stochastically rounded. The q8
+  update uses the dequantized just-written quantized moments for the parameter
+  step, so resume continues from exactly the state the sidecar stores (no
+  fp32-only drift). q8 does not enlarge the RNG window: rounding reuses the
+  existing per-parameter `rngd` words through domain-separated bijective mixes.
+  The per-moment GPU buffer is `68*ceil(P/64)` bytes; sidecar v2 sections
+  `{1,4,5,6}` are exactly `220 + 136*ceil(P/64)` bytes. `--adam-state fp32`
+  remains the default and keeps the v1 sidecar (`196 + 8P` bytes).
+- **RNG window.** Capacity is `deep_param_count(n,L) + L·n` words (scan mode
+  uses `deep_param_count_scan(n,L) + L·n`); the cursor advances by the actual
+  per-chunk draw total, with the same u32 reseat law as the legacy driver.
+  `--adam-state int8` leaves this capacity unchanged.
 - **Savefile.** Deep models are TEENV600 section 26 (self-describing tensors,
-  per-layer states and quantized state payloads). Legacy sections 20–25 are
-  omitted; legacy savefiles without section 26 load exactly as before.
+  per-layer states and quantized state payloads); scan-mode models use section
+  27, which omits the recurrent matrices. A file carrying both 26 and 27 is
+  rejected. Legacy sections 20–25 are omitted; legacy savefiles without section
+  26/27 load exactly as before. The `.opt` sidecar is v1 for fp32 Adam and v2
+  (sections `{1,4,5,6}`) for q8.
+- **Resume.** Deep resume requires repeating `--layers`, `--chunk`,
+  `--mixed-rungs`, `--scan`, and `--adam-state`; chunk geometry is not stored in
+  the savefile, and the Adam update counter is restored as
+  `ceil(n_tokens / chunk)`. `--scan` must match section 26 vs 27 and
+  `--adam-state` must match sidecar v1 vs v2. q8 sidecars are deep-only; the
+  legacy one-layer path refuses them.
 - **Library entry point.** `train_stream_gpu(cfg)` keeps its legacy signature
   and behavior. Deep runs use `train_stream_gpu_ex(cfg, DeepOptions { layers,
-  chunk, mixed_rungs })`; `DeepOptions::default()` is the legacy one-layer
-  online configuration.
+  chunk, mixed_rungs, adam_state, scan })`; `DeepOptions::default()` is the legacy
+  one-layer online configuration.

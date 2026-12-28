@@ -2,7 +2,13 @@ use crate::matter::{row_len, Rung, WTensor, VOCAB};
 use crate::model::Params;
 use crate::state_matter::{StateMatter, STATE_SLAB};
 
-pub fn build_layout(nh: usize, slab: usize, rung: Rung, state: StateMatter, state_n: usize) -> Layout {
+pub fn build_layout(
+    nh: usize,
+    slab: usize,
+    rung: Rung,
+    state: StateMatter,
+    state_n: usize,
+) -> Layout {
     let mats = [
         (FamKind::Hv, nh, VOCAB, rung, true),
         (FamKind::Ina, nh, VOCAB, rung, true),
@@ -16,14 +22,32 @@ pub fn build_layout(nh: usize, slab: usize, rung: Rung, state: StateMatter, stat
         let rl = row_len(r, cols);
         let row_pad = rl % 2;
         let row_words = (rl + row_pad) / 2;
-        fams_raw.push((kind, rows, cols, r, code_word_off, rows * row_words, has_alpha, row_pad));
+        fams_raw.push((
+            kind,
+            rows,
+            cols,
+            r,
+            code_word_off,
+            rows * row_words,
+            has_alpha,
+            row_pad,
+        ));
         code_word_off += rows * row_words;
     }
     for (kind, cols) in [(FamKind::B, nh), (FamKind::BOut, VOCAB)] {
         let row_pad = (2 * cols) % 2;
         debug_assert_eq!(row_pad, 0);
         let row_words = cols;
-        fams_raw.push((kind, 1, cols, Rung::R0, code_word_off, row_words, false, row_pad));
+        fams_raw.push((
+            kind,
+            1,
+            cols,
+            Rung::R0,
+            code_word_off,
+            row_words,
+            false,
+            row_pad,
+        ));
         code_word_off += row_words;
     }
     let codes_words = code_word_off;
@@ -85,7 +109,13 @@ pub fn pack_params(params: &Params, state: StateMatter, h_q: &[u8]) -> (Packed, 
     let mut codes = vec![0u32; layout.codes_words];
     let mut alpha = vec![0u8; layout.alpha_bytes];
 
-    let tensors: [&WTensor; 5] = [&params.w_hv, &params.w_ina, &params.w_hh, &params.w_hha, &params.w_out];
+    let tensors: [&WTensor; 5] = [
+        &params.w_hv,
+        &params.w_ina,
+        &params.w_hh,
+        &params.w_hha,
+        &params.w_out,
+    ];
     for (fi, t) in tensors.iter().enumerate() {
         let f = &layout.fams[fi];
         debug_assert_eq!(t.rows, f.rows);
@@ -141,7 +171,14 @@ pub fn pack_params(params: &Params, state: StateMatter, h_q: &[u8]) -> (Packed, 
         StateMatter::Fp32 => Vec::new(),
         _ => bytes_word::pack_bytes_le(h_q),
     };
-    (Packed { codes, alpha: words, state }, layout)
+    (
+        Packed {
+            codes,
+            alpha: words,
+            state,
+        },
+        layout,
+    )
 }
 
 pub fn unpack_param_bytes(
@@ -170,7 +207,8 @@ pub fn unpack_param_bytes(
         if f.alpha_byte_len > 0 {
             for r in 0..f.rows {
                 let base = f.alpha_byte_off + r * f.nslab;
-                alpha_out.extend_from_slice(&alpha_bytes_full[base..base + f.alpha_byte_len / f.rows]);
+                alpha_out
+                    .extend_from_slice(&alpha_bytes_full[base..base + f.alpha_byte_len / f.rows]);
             }
         }
     }

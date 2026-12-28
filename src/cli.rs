@@ -1,4 +1,4 @@
-use crate::config::{MatterRung, StateRung, TrainCfg};
+use crate::config::{AdamFormat, MatterRung, StateRung, TrainCfg};
 use crate::gpu::driver::TrainFail;
 
 struct Argv {
@@ -7,7 +7,9 @@ struct Argv {
 
 impl Argv {
     fn from_env() -> Self {
-        Self { args: std::env::args().skip(1).collect() }
+        Self {
+            args: std::env::args().skip(1).collect(),
+        }
     }
     fn value(&self, name: &str) -> Option<String> {
         let mut it = self.args.iter();
@@ -20,18 +22,42 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
-    "--source", "--max-tokens", "--heldout-frac", "--hidden", "-d", "--slab", "--layers",
-    "--chunk", "--mixed-rungs", "--seed", "--save-every", "--eta-core", "--eta-out-factor",
-    "--matter-rung", "--state-rung", "--save", "--keep-snapshots", "--resume", "--budget",
+    "--source",
+    "--max-tokens",
+    "--heldout-frac",
+    "--hidden",
+    "-d",
+    "--slab",
+    "--layers",
+    "--chunk",
+    "--mixed-rungs",
+    "--scan",
+    "--adam-state",
+    "--seed",
+    "--save-every",
+    "--eta-core",
+    "--eta-out-factor",
+    "--matter-rung",
+    "--state-rung",
+    "--save",
+    "--keep-snapshots",
+    "--resume",
+    "--budget",
 ];
 
 const EVAL_FLAGS: &[&str] = &["--load", "--source", "--heldout-frac"];
 
 const GEN_FLAGS: &[&str] = &[
-    "--load", "--prompt-b", "--prompt-text", "--len", "--gen-temp", "--gen-seed", "--seed",
+    "--load",
+    "--prompt-b",
+    "--prompt-text",
+    "--len",
+    "--gen-temp",
+    "--gen-seed",
+    "--seed",
 ];
 
 fn verb_flags(verb: &str) -> &'static [&'static str] {
@@ -51,7 +77,7 @@ fn value_slot_ok(v: &str) -> bool {
 }
 
 fn is_bool_flag(verb: &str, tok: &str) -> bool {
-    verb == "train" && tok == "--mixed-rungs"
+    verb == "train" && (tok == "--mixed-rungs" || tok == "--scan")
 }
 
 fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
@@ -122,6 +148,17 @@ fn pstate(flag: &str, v: &str) -> Result<StateRung, i32> {
     }
 }
 
+fn padam(flag: &str, v: &str) -> Result<AdamFormat, i32> {
+    match v {
+        "fp32" => Ok(AdamFormat::Fp32),
+        "int8" => Ok(AdamFormat::Int8),
+        _ => {
+            eprintln!("{flag}: value must be fp32|int8 — got '{v}'");
+            Err(1)
+        }
+    }
+}
+
 fn opt_row(name: &str, v: Option<f64>) -> String {
     match v {
         Some(x) => format!("{name}={x:.6}"),
@@ -141,7 +178,14 @@ fn read_flag_file(flag: &str, path: &str) -> Result<Vec<u8>, i32> {
 
 fn load_savefile(
     bytes: &[u8],
-) -> Result<(crate::model::Params, crate::model::Exec, crate::savefile::EvalMeta), i32> {
+) -> Result<
+    (
+        crate::model::Params,
+        crate::model::Exec,
+        crate::savefile::EvalMeta,
+    ),
+    i32,
+> {
     match crate::savefile::load(bytes) {
         Ok(t) => Ok(t),
         Err(e) => {
@@ -164,7 +208,10 @@ fn hex_prompt(v: &str) -> Result<Vec<u8>, i32> {
         if let Some(b) = parsed {
             prompt.push(b);
         } else {
-            eprintln!("--prompt-b: malformed hex byte pair after {} bytes", prompt.len());
+            eprintln!(
+                "--prompt-b: malformed hex byte pair after {} bytes",
+                prompt.len()
+            );
             return Err(1);
         }
     }
@@ -242,7 +289,9 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if let Some(v) = argv.value("--max-tokens") {
         cfg.max_tokens = pnum::<u64>("--max-tokens", &v, "an unsigned 64-bit integer")?;
         if cfg.max_tokens == 0 {
-            eprintln!("--max-tokens: must be ≥ 1 (0 would train nothing; omit the flag for the default)");
+            eprintln!(
+                "--max-tokens: must be ≥ 1 (0 would train nothing; omit the flag for the default)"
+            );
             return Err(1);
         }
     }
@@ -293,8 +342,22 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if argv.args.iter().any(|a| a == "--mixed-rungs") {
         deep.mixed_rungs = true;
     }
+    if argv.args.iter().any(|a| a == "--scan") {
+        deep.scan = true;
+    }
+    if let Some(v) = argv.value("--adam-state") {
+        deep.adam_state = padam("--adam-state", &v)?;
+    }
+    if deep.adam_state == AdamFormat::Int8 && deep.layers == 1 {
+        eprintln!("--adam-state int8 requires --layers ≥ 2 (deep stack only)");
+        return Err(1);
+    }
     if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
         eprintln!("--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)");
+        return Err(1);
+    }
+    if deep.scan && deep.layers == 1 {
+        eprintln!("--scan requires --layers ≥ 2 (the scan-compatible deep stack)");
         return Err(1);
     }
     if let Some(v) = argv.value("--seed") {
@@ -502,7 +565,15 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
     let seed = meta.gen_seed ^ chain_term;
     let out = if let Some(d) = &params.deep {
         if exec.h_layers.len() == d.layers {
-            crate::gen::deep_generate_warm(d, exec.h_layers.clone(), &prompt, len, false, temp, seed)
+            crate::gen::deep_generate_warm(
+                d,
+                exec.h_layers.clone(),
+                &prompt,
+                len,
+                false,
+                temp,
+                seed,
+            )
         } else {
             crate::gen::deep_generate(d, &prompt, len, false, temp, seed)
         }
@@ -511,6 +582,9 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
     } else {
         crate::gen::generate(&params, &prompt, len, false, temp, seed)
     };
-    println!("{}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    println!(
+        "{}",
+        out.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
     Ok(0)
 }

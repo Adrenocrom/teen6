@@ -1,10 +1,10 @@
 use crate::config::{ADAM_B1, ADAM_B2, GAMMA_CAND};
+use crate::gpu::pack::{pack_params, unpack_param_bytes, Layout, Packed};
+use crate::gpu::{EnginePipelines, Gpu};
 use crate::matter::{Rung, WritebackRule, VOCAB};
 use crate::model::{param_count, AdamMoments, Exec, Params};
 use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
-use crate::gpu::pack::{pack_params, unpack_param_bytes, Layout, Packed};
-use crate::gpu::{EnginePipelines, Gpu};
 
 const RB_WORDS: usize = 271 + 1;
 pub(crate) const LOG_ROW_WORDS: usize = RB_WORDS;
@@ -13,7 +13,10 @@ pub(crate) const LOG_ROWS_CAP: usize = 128;
 const CHG_WORDS: usize = 12;
 
 pub fn ensure_stream_window(draw_start: u64, want: u64) {
-    if draw_start.checked_add(want).map_or(true, |sum| sum >= (1u64 << 32)) {
+    if draw_start
+        .checked_add(want)
+        .map_or(true, |sum| sum >= (1u64 << 32))
+    {
         panic!(
             "teen6 GPU stream ceiling (§A.3/A1 device-window law): the ChaCha8 window \
              draw_start {draw_start} + want {want} crosses u32 device addressability \
@@ -190,6 +193,10 @@ impl GpuEngine {
     }
 
     fn from_params(gpu: Gpu, params: &Params, exec: &Exec, adam: &AdamMoments) -> GpuEngine {
+        assert!(
+            adam.q8.is_none(),
+            "legacy GpuEngine requires fp32 Adam moments (q8 is deep-stack only)"
+        );
         let n = params.nh;
         let state = exec.state;
         let (packed, layout) = pack_params(params, state, &exec.h_q);
@@ -269,10 +276,7 @@ impl GpuEngine {
             ),
             b_chg: gpu.words_buffer(&vec![0u32; lens.chg], "e.chg"),
             b_mfreq: gpu.words_buffer(&mfreq_words, "e.mfreq"),
-            b_uni: gpu.uniform_words_buffer(
-                &vec![0u32; LOG_ROWS_CAP * UNI_ROW_WORDS],
-                "e.uni",
-            ),
+            b_uni: gpu.uniform_words_buffer(&vec![0u32; LOG_ROWS_CAP * UNI_ROW_WORDS], "e.uni"),
             b_blog: gpu.words_buffer(&vec![0u32; lens.log_rows * LOG_ROW_WORDS], "e.blog"),
             pipes,
             layout,
@@ -316,7 +320,8 @@ impl GpuEngine {
     ) -> GpuEngine {
         let mut ge = Self::from_params(gpu, params, exec, adam);
         ge.rng = ChaCha8::new(rng.key_snapshot(), 0);
-        ge.rng.restore_from(rng.key_snapshot(), rng.counter(), rng.buf_pos());
+        ge.rng
+            .restore_from(rng.key_snapshot(), rng.counter(), rng.buf_pos());
         ge.key = ge.rng.key_snapshot();
         ge.stream_pos = ge.rng.true_draws();
         ge.sync_rng_mirror();
@@ -375,7 +380,11 @@ impl GpuEngine {
         // out-of-range u32 index stays below n_core + span_lanes = 4,287,143,972 <
         // 2^32 (a 7,823,324-word margin). At the reviewed scales (n ≤ 1024) the
         // spans equal the old full-width counts — BIT-IDENTICAL lane→scalar mappings.
-        let m = self.gpu.device.limits().max_compute_workgroups_per_dimension as u64;
+        let m = self
+            .gpu
+            .device
+            .limits()
+            .max_compute_workgroups_per_dimension as u64;
         let n_len = crate::config::CORE_LEN(self.n) as u64;
         let s_adam: u32 = m.min(n_len.div_ceil(64)).max(1) as u32;
         let rng_count = u64::from(g13.map_or(0, |(c, _k, _r)| c));
@@ -657,9 +666,12 @@ impl GpuEngine {
         self.state_valid = self.state != StateMatter::Fp32;
         let bg_uni = self.bind_with_g13_cached();
         let n = self.n as u32;
-        let mut enc = self.gpu.device.create_command_encoder(
-            &wgpu::CommandEncoderDescriptor { label: Some("engine.step.g13") },
-        );
+        let mut enc = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("engine.step.g13"),
+            });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("engine.step.g13.pass"),
@@ -678,30 +690,44 @@ impl GpuEngine {
                 ).max(1),
                 "SLICE-SPAN law: the folded rng's workgroups-per-slice must be the lawful min(M, nblocks) (uni.p3, set in uni_words)"
             );
-            self.pipes.dispatch(&mut pass, &bg_uni, "k_rng_folded", s_rng * 16, 16);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k_rng_folded", s_rng * 16, 16);
             if self.state == StateMatter::Int8Sr {
-                self.pipes.dispatch(&mut pass, &bg_uni, "k0_h_load_int8", 1, 1);
+                self.pipes
+                    .dispatch(&mut pass, &bg_uni, "k0_h_load_int8", 1, 1);
             } else {
                 self.pipes.dispatch(&mut pass, &bg_uni, "k0_h_load", 1, 1);
             }
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_hv", n, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_ina", n, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_hh", n, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_hha", n, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_out", VOCAB as u32, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_hv", n, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_ina", n, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_hh", n, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_hha", n, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_out", VOCAB as u32, 1);
             self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_b", 1, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k1_decode_bout", 1, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k2_cand_gate", n, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k1_decode_bout", 1, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k2_cand_gate", n, 1);
             self.pipes.dispatch(&mut pass, &bg_uni, "k4_mix", n, 64);
             self.pipes.dispatch(&mut pass, &bg_uni, "k4_copy", n, 64);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k5_a_rows", VOCAB as u32, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k5_b_softmax", 1, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k5_a_rows", VOCAB as u32, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k5_b_softmax", 1, 1);
             self.pipes.dispatch(&mut pass, &bg_uni, "k5_b_zsum", 1, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k5_e_p", VOCAB as u32, 64);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k5_c_resid", VOCAB as u32, 64);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k5_e_p", VOCAB as u32, 64);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k5_c_resid", VOCAB as u32, 64);
             self.pipes.dispatch(&mut pass, &bg_uni, "k5_d_mfreq", 1, 1);
             self.pipes.dispatch(&mut pass, &bg_uni, "k6_delta", n, 1);
-            self.pipes.dispatch(&mut pass, &bg_uni, "k6_gc_gg_go", n.max(VOCAB as u32), 64);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k6_gc_gg_go", n.max(VOCAB as u32), 64);
             self.pipes.dispatch(
                 &mut pass,
                 &bg_uni,
@@ -726,20 +752,29 @@ impl GpuEngine {
             // lane for the law-order inclusive prefix (the pinned serialization). Cross-dispatch
             // storage visibility inside the pass is the established wgpu guarantee this chain
             // already relies on (k7's fresh f_out/f_* writes are read by K7c/K1 next).
-            self.pipes.dispatch(&mut pass, &bg_uni, "k7c_counts", 4 * n + VOCAB as u32 + 2, 64);
+            self.pipes.dispatch(
+                &mut pass,
+                &bg_uni,
+                "k7c_counts",
+                4 * n + VOCAB as u32 + 2,
+                64,
+            );
             self.pipes.dispatch(&mut pass, &bg_uni, "k7c_prefix", 1, 1);
             self.dispatch_writeback(&mut pass, &bg_uni);
-            self.pipes.dispatch(&mut pass, &bg_uni, "repair_f2_tail", 1, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "repair_f2_tail", 1, 1);
             match self.state {
                 StateMatter::Fp32 => {}
                 StateMatter::Fp16Sr => {
-                    self.pipes.dispatch(&mut pass, &bg_uni, "k9_state_f16", 1, 1);
+                    self.pipes
+                        .dispatch(&mut pass, &bg_uni, "k9_state_f16", 1, 1);
                 }
                 StateMatter::Int8Sr => {
                     self.pipes.dispatch(&mut pass, &bg_uni, "k9_state_i8", 1, 1);
                 }
             }
-            self.pipes.dispatch(&mut pass, &bg_uni, "k_cursor_log", 1, 1);
+            self.pipes
+                .dispatch(&mut pass, &bg_uni, "k_cursor_log", 1, 1);
         }
         self.gpu.queue.submit(Some(enc.finish()));
     }
@@ -754,9 +789,9 @@ impl GpuEngine {
         online_instruments: &mut dyn FnMut(usize, f32),
     ) -> Vec<[u32; LOG_ROW_WORDS]> {
         let words = rows * LOG_ROW_WORDS;
-        let flat = self
-            .gpu
-            .read_staging_words(&self.b_blog, (start_row * LOG_ROW_WORDS) as u64, words);
+        let flat =
+            self.gpu
+                .read_staging_words(&self.b_blog, (start_row * LOG_ROW_WORDS) as u64, words);
         let log: Vec<[u32; LOG_ROW_WORDS]> = (0..rows)
             .map(|i| {
                 let mut r = [0u32; LOG_ROW_WORDS];
@@ -768,7 +803,11 @@ impl GpuEngine {
         while k < rows {
             let row = &log[k];
             let estate = f32::from_bits(row[263]);
-            let rel = if self.state == StateMatter::Fp32 { 0.0 } else { estate };
+            let rel = if self.state == StateMatter::Fp32 {
+                0.0
+            } else {
+                estate
+            };
             let step_abs = first_abs + k as u64;
             self.e_state_ema = if step_abs == 0 || self.e_state_ema.is_nan() {
                 rel
@@ -820,7 +859,12 @@ impl GpuEngine {
         let sw = state_words_of(self.n, self.state);
         self.gpu.read_ranges(&mut [
             (&self.b_codes, 0, self.layout.codes_words, &mut codes_w),
-            (&self.b_alpha, 0, (self.layout.alpha_bytes + 3) / 4, &mut alpha_w),
+            (
+                &self.b_alpha,
+                0,
+                (self.layout.alpha_bytes + 3) / 4,
+                &mut alpha_w,
+            ),
             (&self.b_hq, 0, sw, &mut state_w),
         ]);
         (codes_w, alpha_w, state_w)
@@ -844,7 +888,8 @@ fn rehydrate_wtensor(
 ) {
     let rl = t.row_code_len();
     for r in 0..t.rows {
-        t.codes[r * rl..(r + 1) * rl].copy_from_slice(&codes_bytes[*codes_at + r * rl..*codes_at + (r + 1) * rl]);
+        t.codes[r * rl..(r + 1) * rl]
+            .copy_from_slice(&codes_bytes[*codes_at + r * rl..*codes_at + (r + 1) * rl]);
     }
     *codes_at += t.rows * rl;
     let nslab = t.nslab;
@@ -861,8 +906,8 @@ impl GpuEngine {
         let (m, v) = self.read_adam();
         adam.m = m;
         adam.v = v;
-        let (codes_w, alpha_w, state_w) =
-            pollster::block_on(self.read_packed_words());
+        adam.q8 = None;
+        let (codes_w, alpha_w, state_w) = pollster::block_on(self.read_packed_words());
         let (codes_bytes, alpha_bytes, state_bytes) = unpack_param_bytes(
             &self.layout,
             &codes_w,
@@ -874,11 +919,41 @@ impl GpuEngine {
         let mut params = self.make_params_shells();
         let mut ca = 0usize;
         let mut aa = 0usize;
-        rehydrate_wtensor(&mut params.w_hv, &codes_bytes, &alpha_bytes, &mut ca, &mut aa);
-        rehydrate_wtensor(&mut params.w_ina, &codes_bytes, &alpha_bytes, &mut ca, &mut aa);
-        rehydrate_wtensor(&mut params.w_hh, &codes_bytes, &alpha_bytes, &mut ca, &mut aa);
-        rehydrate_wtensor(&mut params.w_hha, &codes_bytes, &alpha_bytes, &mut ca, &mut aa);
-        rehydrate_wtensor(&mut params.w_out, &codes_bytes, &alpha_bytes, &mut ca, &mut aa);
+        rehydrate_wtensor(
+            &mut params.w_hv,
+            &codes_bytes,
+            &alpha_bytes,
+            &mut ca,
+            &mut aa,
+        );
+        rehydrate_wtensor(
+            &mut params.w_ina,
+            &codes_bytes,
+            &alpha_bytes,
+            &mut ca,
+            &mut aa,
+        );
+        rehydrate_wtensor(
+            &mut params.w_hh,
+            &codes_bytes,
+            &alpha_bytes,
+            &mut ca,
+            &mut aa,
+        );
+        rehydrate_wtensor(
+            &mut params.w_hha,
+            &codes_bytes,
+            &alpha_bytes,
+            &mut ca,
+            &mut aa,
+        );
+        rehydrate_wtensor(
+            &mut params.w_out,
+            &codes_bytes,
+            &alpha_bytes,
+            &mut ca,
+            &mut aa,
+        );
         let b_codes = &codes_bytes[ca..ca + self.n * 2];
         for (i, c) in b_codes.chunks(2).enumerate() {
             params.b[i] = u16::from_le_bytes([c[0], c[1]]);

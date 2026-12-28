@@ -1,9 +1,15 @@
-
+use crate::model::{AdamMoments, Q8AdamMoments, ADAM_Q8_BLOCK};
 use crate::u::fnv1a32;
 
 pub const MAGIC: &[u8; 8] = b"TEENVOPT";
 
 pub const SECTION_IDS: [u32; 4] = [1, 2, 3, 4];
+pub const SECTION_IDS_Q8: [u32; 4] = [1, 4, 5, 6];
+
+/// Section-1 `adam_format` tag for the block-scaled 8-bit Adam payload.
+pub const ADAM_FORMAT_Q8: u64 = 1;
+/// Section-1 `scale_format` tag: one plain f32 scale per block.
+pub const Q8_SCALE_FORMAT: u64 = 0;
 
 pub struct OptCkpt {
     pub t: u64,
@@ -12,6 +18,9 @@ pub struct OptCkpt {
     pub slab: usize,
     pub m: Vec<f32>,
     pub v: Vec<f32>,
+    /// `Some` for a v2 q8 sidecar (then `m`/`v` are empty); `None` for the
+    /// historical v1 fp32 sidecar.
+    pub q8: Option<Q8AdamMoments>,
     pub key: [u32; 8],
     pub stream_pos: u64,
 }
@@ -35,7 +44,10 @@ impl std::fmt::Display for OptError {
             OptError::Checksum => write!(f, "opt sidecar: section checksum mismatch"),
             OptError::RangeViolation => write!(f, "opt sidecar: range violation"),
             OptError::StatePayload => {
-                write!(f, "opt sidecar: state payload length wrong for the recorded header")
+                write!(
+                    f,
+                    "opt sidecar: state payload length wrong for the recorded header"
+                )
             }
         }
     }
@@ -64,6 +76,36 @@ fn section(out: &mut Vec<u8>, id: u32, body: &[u8]) {
 
 pub fn ckpt_len(pc: u64) -> u64 {
     8 + (20 + 40) + 2 * (20 + 8 + 4 * pc) + (20 + 8 + 32 + 8) + 4
+}
+
+/// Exact byte length of a v2 q8 sidecar for `pc` parameters.
+pub fn ckpt_len_q8(pc: u64) -> u64 {
+    let nb = pc.div_ceil(ADAM_Q8_BLOCK as u64);
+    220 + 136 * nb
+}
+
+fn rng_body(key: [u32; 8], stream_pos: u64) -> Vec<u8> {
+    let mut s4 = Vec::new();
+    put_u64(&mut s4, 32);
+    for k in key {
+        put_u32(&mut s4, k);
+    }
+    put_u64(&mut s4, stream_pos);
+    s4
+}
+
+fn q8_body(param_count: usize, scales: &[f32], codes: &[u8]) -> Vec<u8> {
+    let nb = Q8AdamMoments::nblocks(param_count);
+    let mut b = Vec::with_capacity(8 + nb * 4 + nb * ADAM_Q8_BLOCK);
+    put_u64(&mut b, param_count as u64);
+    for i in 0..nb {
+        let s = scales.get(i).copied().unwrap_or(0.0);
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    for i in 0..nb * ADAM_Q8_BLOCK {
+        b.push(codes.get(i).copied().unwrap_or(0));
+    }
+    b
 }
 
 pub fn save(
@@ -104,6 +146,65 @@ pub fn save(
     out
 }
 
+/// Write a v2 q8 sidecar (sections 1, 4, 5, 6).
+pub fn save_q8(
+    t: u64,
+    budget: u64,
+    nh: usize,
+    slab: usize,
+    q8: &Q8AdamMoments,
+    key: [u32; 8],
+    stream_pos: u64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.reserve_exact(ckpt_len_q8(q8.param_count as u64) as usize);
+    out.extend_from_slice(MAGIC);
+
+    let mut h1 = Vec::new();
+    put_u64(&mut h1, 2); // version
+    put_u64(&mut h1, t);
+    put_u64(&mut h1, budget);
+    put_u64(&mut h1, nh as u64);
+    put_u64(&mut h1, slab as u64);
+    put_u64(&mut h1, ADAM_FORMAT_Q8);
+    put_u64(&mut h1, ADAM_Q8_BLOCK as u64);
+    put_u64(&mut h1, Q8_SCALE_FORMAT);
+    section(&mut out, 1, &h1);
+
+    section(&mut out, 4, &rng_body(key, stream_pos));
+    section(
+        &mut out,
+        5,
+        &q8_body(q8.param_count, &q8.m_scales, &q8.m_codes),
+    );
+    section(
+        &mut out,
+        6,
+        &q8_body(q8.param_count, &q8.v_scales, &q8.v_codes),
+    );
+
+    let cs = fnv1a32(&out);
+    out.extend_from_slice(&cs.to_le_bytes());
+    out
+}
+
+/// Dispatch to the fp32 (`save`) or q8 (`save_q8`) writer based on the
+/// active representation in `adam`.
+pub fn save_moments(
+    t: u64,
+    budget: u64,
+    nh: usize,
+    slab: usize,
+    adam: &AdamMoments,
+    key: [u32; 8],
+    stream_pos: u64,
+) -> Vec<u8> {
+    match &adam.q8 {
+        Some(q8) => save_q8(t, budget, nh, slab, q8, key, stream_pos),
+        None => save(t, budget, nh, slab, &adam.m, &adam.v, key, stream_pos),
+    }
+}
+
 fn put_f32_vec_out(v: &[f32]) -> Vec<u8> {
     let mut b = Vec::new();
     put_f32_vec(&mut b, v);
@@ -116,6 +217,82 @@ fn rd_u64c(b: &[u8], o: usize) -> Result<u64, OptError> {
         return Err(OptError::Truncated);
     }
     Ok(u64::from_le_bytes(b[o..end].try_into().unwrap()))
+}
+
+fn check_section_set(
+    sections: &[(u32, std::ops::Range<usize>)],
+    expected: &[u32],
+) -> Result<(), OptError> {
+    let mut present = sections.iter().map(|(i, _)| *i).collect::<Vec<u32>>();
+    present.sort_unstable();
+    present.dedup();
+    if present.as_slice() != expected || present.len() != sections.len() {
+        return Err(OptError::BadVersion);
+    }
+    Ok(())
+}
+
+fn read_nh_slab(h1: &[u8]) -> Result<(usize, usize), OptError> {
+    let nh64 = rd_u64c(h1, 24)?;
+    let slab64 = rd_u64c(h1, 32)?;
+    if nh64 == 0 || nh64 > crate::savefile::MAX_LAWFUL_NH {
+        return Err(OptError::RangeViolation);
+    }
+    if slab64 == 0 || slab64 > u32::MAX as u64 {
+        return Err(OptError::RangeViolation);
+    }
+    Ok((nh64 as usize, slab64 as usize))
+}
+
+fn read_rng(s4: &[u8]) -> Result<([u32; 8], u64), OptError> {
+    if s4.len() != 48 {
+        return Err(OptError::StatePayload);
+    }
+    if rd_u64c(s4, 0)? != 32 {
+        return Err(OptError::RangeViolation);
+    }
+    let mut key = [0u32; 8];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u32::from_le_bytes(s4[8 + 4 * i..8 + 4 * i + 4].try_into().unwrap());
+    }
+    let stream_pos = rd_u64c(s4, 40)?;
+    if stream_pos >= 1u64 << 32 {
+        return Err(OptError::RangeViolation);
+    }
+    Ok((key, stream_pos))
+}
+
+fn read_q8_body(b: &[u8]) -> Result<(usize, Vec<f32>, Vec<u8>), OptError> {
+    if b.len() < 8 {
+        return Err(OptError::RangeViolation);
+    }
+    let count64 = rd_u64c(b, 0)?;
+    if count64 == 0 || count64 >= 1u64 << 32 {
+        return Err(OptError::RangeViolation);
+    }
+    let pc = usize::try_from(count64).map_err(|_| OptError::RangeViolation)?;
+    let nb = Q8AdamMoments::nblocks(pc);
+    let scales_len = nb.checked_mul(4).ok_or(OptError::RangeViolation)?;
+    let codes_len = nb
+        .checked_mul(ADAM_Q8_BLOCK)
+        .ok_or(OptError::RangeViolation)?;
+    let expected = 8usize
+        .checked_add(scales_len)
+        .and_then(|x| x.checked_add(codes_len))
+        .ok_or(OptError::RangeViolation)?;
+    if b.len() != expected {
+        return Err(OptError::RangeViolation);
+    }
+    let mut scales = Vec::with_capacity(nb);
+    for i in 0..nb {
+        let s = f32::from_le_bytes(b[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+        if !s.is_finite() || s < 0.0 {
+            return Err(OptError::RangeViolation);
+        }
+        scales.push(s);
+    }
+    let codes = b[8 + scales_len..].to_vec();
+    Ok((pc, scales, codes))
 }
 
 pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
@@ -155,33 +332,30 @@ pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
         sections.push((id, boff..bend));
         cur = bend;
     }
-    let mut present = sections.iter().map(|(i, _)| *i).collect::<Vec<u32>>();
-    present.sort_unstable();
-    present.dedup();
-    if present != SECTION_IDS || present.len() != sections.len() {
-        return Err(OptError::BadVersion);
-    }
 
+    // The section-1 version selects the sidecar generation. It must be read
+    // before the generation-specific section set / header length is enforced.
     let h1 = section_span(bytes, &sections, 1)?;
+    let version = rd_u64c(h1, 0)?;
+    match version {
+        1 => load_v1(bytes, &sections, h1),
+        2 => load_v2(bytes, &sections, h1),
+        _ => Err(OptError::BadVersion),
+    }
+}
+
+fn load_v1(
+    bytes: &[u8],
+    sections: &[(u32, std::ops::Range<usize>)],
+    h1: &[u8],
+) -> Result<OptCkpt, OptError> {
+    check_section_set(sections, &SECTION_IDS)?;
     if h1.len() != 40 {
         return Err(OptError::RangeViolation);
     }
-    let version = rd_u64c(h1, 0)?;
-    if version != 1 {
-        return Err(OptError::BadVersion);
-    }
     let t = rd_u64c(h1, 8)?;
     let budget = rd_u64c(h1, 16)?;
-    let nh64 = rd_u64c(h1, 24)?;
-    let slab64 = rd_u64c(h1, 32)?;
-    if nh64 == 0 || nh64 > crate::savefile::MAX_LAWFUL_NH {
-        return Err(OptError::RangeViolation);
-    }
-    if slab64 == 0 || slab64 > u32::MAX as u64 {
-        return Err(OptError::RangeViolation);
-    }
-    let _nh = nh64 as usize;
-    let _slab = slab64 as usize;
+    let (nh, slab) = read_nh_slab(h1)?;
 
     let read_vec = |b: &[u8]| -> Result<Vec<f32>, OptError> {
         if b.len() < 8 {
@@ -208,31 +382,76 @@ pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
         }
         Ok(vv)
     };
-    let m = read_vec(section_span(bytes, &sections, 2)?)?;
-    let v = read_vec(section_span(bytes, &sections, 3)?)?;
+    let m = read_vec(section_span(bytes, sections, 2)?)?;
+    let v = read_vec(section_span(bytes, sections, 3)?)?;
     if m.len() != v.len() {
         return Err(OptError::StatePayload);
     }
 
-    let s4 = section_span(bytes, &sections, 4)?;
-    if s4.len() != 48 {
-        return Err(OptError::StatePayload);
-    }
-    if rd_u64c(s4, 0)? != 32 {
+    let (key, stream_pos) = read_rng(section_span(bytes, sections, 4)?)?;
+
+    Ok(OptCkpt {
+        t,
+        budget,
+        nh,
+        slab,
+        m,
+        v,
+        q8: None,
+        key,
+        stream_pos,
+    })
+}
+
+fn load_v2(
+    bytes: &[u8],
+    sections: &[(u32, std::ops::Range<usize>)],
+    h1: &[u8],
+) -> Result<OptCkpt, OptError> {
+    check_section_set(sections, &SECTION_IDS_Q8)?;
+    if h1.len() != 64 {
         return Err(OptError::RangeViolation);
     }
-    let mut key = [0u32; 8];
-    for (i, k) in key.iter_mut().enumerate() {
-        *k = u32::from_le_bytes(
-            s4[8 + 4 * i..8 + 4 * i + 4].try_into().unwrap(),
-        );
-    }
-    let stream_pos = rd_u64c(s4, 40)?;
-    if stream_pos >= 1u64 << 32 {
-        return Err(OptError::RangeViolation);
+    let t = rd_u64c(h1, 8)?;
+    let budget = rd_u64c(h1, 16)?;
+    let (nh, slab) = read_nh_slab(h1)?;
+    let adam_format = rd_u64c(h1, 40)?;
+    let qblock = rd_u64c(h1, 48)?;
+    let scale_format = rd_u64c(h1, 56)?;
+    if adam_format != ADAM_FORMAT_Q8
+        || qblock != ADAM_Q8_BLOCK as u64
+        || scale_format != Q8_SCALE_FORMAT
+    {
+        return Err(OptError::BadVersion);
     }
 
-    Ok(OptCkpt { t, budget, nh: _nh, slab: _slab, m, v, key, stream_pos })
+    let (m_pc, m_scales, m_codes) = read_q8_body(section_span(bytes, sections, 5)?)?;
+    let (v_pc, v_scales, v_codes) = read_q8_body(section_span(bytes, sections, 6)?)?;
+    if m_pc != v_pc {
+        return Err(OptError::StatePayload);
+    }
+
+    let (key, stream_pos) = read_rng(section_span(bytes, sections, 4)?)?;
+
+    let q8 = Q8AdamMoments {
+        param_count: m_pc,
+        block: ADAM_Q8_BLOCK,
+        m_scales,
+        v_scales,
+        m_codes,
+        v_codes,
+    };
+    Ok(OptCkpt {
+        t,
+        budget,
+        nh,
+        slab,
+        m: Vec::new(),
+        v: Vec::new(),
+        q8: Some(q8),
+        key,
+        stream_pos,
+    })
 }
 
 fn section_span<'a>(

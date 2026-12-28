@@ -1,4 +1,5 @@
-use crate::matter::{WTensor, Rung, VOCAB};
+use crate::config::AdamFormat;
+use crate::matter::{Rung, WTensor, VOCAB};
 use crate::state_matter::StateMatter;
 use crate::u::SplitMix64;
 
@@ -7,14 +8,99 @@ pub fn param_count(nh: usize) -> u64 {
     3 * (256 * n) + 2 * n * n + n + 256
 }
 
+/// Block size (in parameters) of the optional 8-bit Adam moment encoding.
+pub const ADAM_Q8_BLOCK: usize = 64;
+
+/// Block-scaled 8-bit Adam moments. `m` is signed (two's-complement int8
+/// codes), `v` is unsigned (u8 codes); each 64-parameter block carries one
+/// f32 scale per moment. Padding codes in the final partial block are zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q8AdamMoments {
+    pub param_count: usize,
+    pub block: usize,
+    pub m_scales: Vec<f32>,
+    pub v_scales: Vec<f32>,
+    pub m_codes: Vec<u8>, // two's complement int8 bytes
+    pub v_codes: Vec<u8>, // unsigned bytes
+}
+
+impl Q8AdamMoments {
+    /// Zero-initialized q8 moments for `param_count` parameters (block 64).
+    pub fn zeros(param_count: usize) -> Self {
+        let nb = Self::nblocks(param_count);
+        Self {
+            param_count,
+            block: ADAM_Q8_BLOCK,
+            m_scales: vec![0.0; nb],
+            v_scales: vec![0.0; nb],
+            m_codes: vec![0; nb * ADAM_Q8_BLOCK],
+            v_codes: vec![0; nb * ADAM_Q8_BLOCK],
+        }
+    }
+
+    /// Number of 64-parameter blocks needed to cover `param_count`.
+    pub fn nblocks(param_count: usize) -> usize {
+        param_count.div_ceil(ADAM_Q8_BLOCK)
+    }
+
+    /// Dequantize to full fp32 `(m, v)` vectors of length `param_count`.
+    pub fn dequantize(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut m = vec![0.0f32; self.param_count];
+        let mut v = vec![0.0f32; self.param_count];
+        let block = self.block.max(1);
+        for i in 0..self.param_count {
+            let b = i / block;
+            let j = i % block;
+            let ms = self.m_scales.get(b).copied().unwrap_or(0.0);
+            let vs = self.v_scales.get(b).copied().unwrap_or(0.0);
+            let mc = self.m_codes.get(b * block + j).copied().unwrap_or(0);
+            let vc = self.v_codes.get(b * block + j).copied().unwrap_or(0);
+            m[i] = (mc as i8) as f32 * ms;
+            v[i] = vc as f32 * vs;
+        }
+        (m, v)
+    }
+}
+
 pub struct AdamMoments {
     pub m: Vec<f32>,
     pub v: Vec<f32>,
+    /// `Some` exactly when the moments live in the q8 representation; in that
+    /// mode `m`/`v` are empty. `None` is the fp32 mode with full `m`/`v`.
+    pub q8: Option<Q8AdamMoments>,
 }
 
 impl AdamMoments {
     pub fn new(param_count: u64) -> Self {
-        Self { m: vec![0.0; param_count as usize], v: vec![0.0; param_count as usize] }
+        Self {
+            m: vec![0.0; param_count as usize],
+            v: vec![0.0; param_count as usize],
+            q8: None,
+        }
+    }
+
+    /// Zero-initialized 8-bit Adam moments (empty fp32 vectors).
+    pub fn new_q8(param_count: u64) -> Self {
+        Self {
+            m: Vec::new(),
+            v: Vec::new(),
+            q8: Some(Q8AdamMoments::zeros(param_count as usize)),
+        }
+    }
+
+    pub fn format(&self) -> AdamFormat {
+        match self.q8 {
+            Some(_) => AdamFormat::Int8,
+            None => AdamFormat::Fp32,
+        }
+    }
+
+    /// Full fp32 `(m, v)` view of whichever representation is active.
+    pub fn dequantize(&self) -> (Vec<f32>, Vec<f32>) {
+        match &self.q8 {
+            Some(q8) => q8.dequantize(),
+            None => (self.m.clone(), self.v.clone()),
+        }
     }
 }
 
@@ -45,8 +131,14 @@ impl Params {
         let w_ina = WTensor::new(nh, VOCAB, slab, rung);
         let mut b_out = vec![0u16; VOCAB];
         for b in b_out.iter_mut() {
-            let mag = (crate::u::LN_1E3 + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3)).exp();
-            let v = if rng.next_f32_unit() < 0.5 { -(mag as f32) } else { mag as f32 };
+            let mag = (crate::u::LN_1E3
+                + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3))
+                .exp();
+            let v = if rng.next_f32_unit() < 0.5 {
+                -(mag as f32)
+            } else {
+                mag as f32
+            };
             *b = crate::matter::f16_code(v);
         }
         Self {
@@ -111,7 +203,11 @@ impl Params {
             // when the random draw for a tiny slab happened to land near zero.
             for s in 0..self.w_hh.nslab {
                 let j = s * self.slab;
-                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+                row[j] = if rng.next_f32_unit() < 0.5 {
+                    -sigma
+                } else {
+                    sigma
+                };
             }
             self.w_hh.quantize_row(r, &row);
 
@@ -120,7 +216,11 @@ impl Params {
             }
             for s in 0..self.w_hha.nslab {
                 let j = s * self.slab;
-                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+                row[j] = if rng.next_f32_unit() < 0.5 {
+                    -sigma
+                } else {
+                    sigma
+                };
             }
             self.w_hha.quantize_row(r, &row);
         }
@@ -163,6 +263,10 @@ pub struct DeepParams {
     pub slab: usize,
     pub layers: usize,
     pub mixed_rungs: bool,
+    /// Scan-compatible architecture: candidate/gate are input-only and the
+    /// recurrent matrices are zero-sized dummies. Exact parallel prefix scan
+    /// is possible only for this variant.
+    pub scan: bool,
     pub embed: WTensor,
     pub blocks: Vec<DeepLayer>,
     pub out_norm_g: Vec<u16>,
@@ -179,6 +283,16 @@ pub fn deep_param_count(nh: usize, layers: usize) -> u64 {
     u64::try_from(pc).unwrap_or(u64::MAX)
 }
 
+/// Exact parameter count of the scan-compatible deep stack (input-only
+/// candidate/gate): embed 256n + L·(2n² + 2n) + out_norm n + w_out 256n +
+/// b_out 256. The recurrent matrices are omitted entirely.
+pub fn deep_param_count_scan(nh: usize, layers: usize) -> u64 {
+    let n = nh as u128;
+    let l = layers as u128;
+    let pc = 256 * n + l * (2 * n * n + 2 * n) + n + 256 * n + 256;
+    u64::try_from(pc).unwrap_or(u64::MAX)
+}
+
 fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: bool) {
     let mut row = vec![0.0f32; t.cols];
     for r in 0..t.rows {
@@ -190,7 +304,11 @@ fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: 
             // anchor per slab keeps every R1 slab above the scale floor.
             for s in 0..t.nslab {
                 let j = s * t.slab;
-                row[j] = if rng.next_f32_unit() < 0.5 { -sigma } else { sigma };
+                row[j] = if rng.next_f32_unit() < 0.5 {
+                    -sigma
+                } else {
+                    sigma
+                };
             }
         }
         t.quantize_row(r, &row);
@@ -206,16 +324,26 @@ fn seed_for_rung(rung: Rung) -> (f32, bool) {
 }
 
 impl DeepLayer {
-    fn new(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+    fn new(nh: usize, slab: usize, rung: Rung, scan: bool, rng: &mut SplitMix64) -> Self {
         let (sigma, anchor) = seed_for_rung(rung);
         let mut w_in_c = WTensor::new(nh, nh, slab, rung);
         let mut w_in_g = WTensor::new(nh, nh, slab, rung);
-        let mut w_rec_c = WTensor::new(nh, nh, slab, rung);
-        let mut w_rec_g = WTensor::new(nh, nh, slab, rung);
         seed_tensor_fresh(&mut w_in_c, rng, sigma, anchor);
         seed_tensor_fresh(&mut w_in_g, rng, sigma, anchor);
-        seed_tensor_fresh(&mut w_rec_c, rng, sigma, anchor);
-        seed_tensor_fresh(&mut w_rec_g, rng, sigma, anchor);
+        // Scan mode omits the recurrent matrices entirely: zero-sized dummies
+        // keep the struct shape while contributing no parameters/RNG draws.
+        let (w_rec_c, w_rec_g) = if scan {
+            (
+                WTensor::new(0, 0, slab, rung),
+                WTensor::new(0, 0, slab, rung),
+            )
+        } else {
+            let mut w_rec_c = WTensor::new(nh, nh, slab, rung);
+            let mut w_rec_g = WTensor::new(nh, nh, slab, rung);
+            seed_tensor_fresh(&mut w_rec_c, rng, sigma, anchor);
+            seed_tensor_fresh(&mut w_rec_g, rng, sigma, anchor);
+            (w_rec_c, w_rec_g)
+        };
         Self {
             w_in_c,
             w_in_g,
@@ -236,6 +364,21 @@ impl DeepParams {
         mixed_rungs: bool,
         rng: &mut SplitMix64,
     ) -> Self {
+        Self::new_ex(nh, slab, layers, rung, mixed_rungs, false, rng)
+    }
+
+    /// Extended constructor: `scan=true` builds the input-only candidate/gate
+    /// variant (recurrent matrices are zero-sized dummies). `scan=false` is
+    /// byte-for-byte the historical `DeepParams::new` construction.
+    pub fn new_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        rng: &mut SplitMix64,
+    ) -> Self {
         // Mixed rungs (more_depth.md idea 3): embedding + output head + norms in
         // R0/fp16, the large middle matrices in R1/int8. Without the flag every
         // matrix uses the requested matter rung (the output head stays R0, the
@@ -247,14 +390,17 @@ impl DeepParams {
         seed_tensor_fresh(&mut embed, rng, embed_sigma, embed_anchor);
         let mut blocks = Vec::with_capacity(layers);
         for _ in 0..layers {
-            blocks.push(DeepLayer::new(nh, slab, mid_rung, rng));
+            blocks.push(DeepLayer::new(nh, slab, mid_rung, scan, rng));
         }
         let mut b_out = vec![0u16; VOCAB];
         for b in b_out.iter_mut() {
-            let mag = (crate::u::LN_1E3
-                + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3))
-                .exp();
-            let v = if rng.next_f32_unit() < 0.5 { -(mag as f32) } else { mag as f32 };
+            let mag =
+                (crate::u::LN_1E3 + rng.next_f01() * (crate::u::LN_8 - crate::u::LN_1E3)).exp();
+            let v = if rng.next_f32_unit() < 0.5 {
+                -(mag as f32)
+            } else {
+                mag as f32
+            };
             *b = crate::matter::f16_code(v);
         }
         Self {
@@ -262,6 +408,7 @@ impl DeepParams {
             slab,
             layers,
             mixed_rungs,
+            scan,
             embed,
             blocks,
             out_norm_g: vec![crate::matter::f16_code(1.0); nh],
@@ -271,7 +418,11 @@ impl DeepParams {
     }
 
     pub fn param_count(&self) -> u64 {
-        deep_param_count(self.nh, self.layers)
+        if self.scan {
+            deep_param_count_scan(self.nh, self.layers)
+        } else {
+            deep_param_count(self.nh, self.layers)
+        }
     }
 }
 
@@ -286,7 +437,22 @@ impl Params {
         mixed_rungs: bool,
         rng: &mut SplitMix64,
     ) -> Self {
-        let deep = DeepParams::new(nh, slab, layers, rung, mixed_rungs, rng);
+        Self::new_deep_ex(nh, slab, layers, rung, mixed_rungs, false, rng)
+    }
+
+    /// Extended deep constructor. `scan=true` selects the input-only
+    /// candidate/gate architecture; `scan=false` is the historical recurrent
+    /// minGRU (identical to `new_deep`).
+    pub fn new_deep_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        rng: &mut SplitMix64,
+    ) -> Self {
+        let deep = DeepParams::new_ex(nh, slab, layers, rung, mixed_rungs, scan, rng);
         let dummy = |r: Rung| WTensor::new(0, 0, slab, r);
         Self {
             nh,

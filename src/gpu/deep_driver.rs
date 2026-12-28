@@ -6,22 +6,39 @@
 //! semantic change the chunk idea requires: one Adam/SR update per BPTT chunk
 //! of `--chunk` bytes instead of one per byte.
 
-use crate::config::{DeepOptions, MatterRung, StateRung, TrainCfg, TrainReport, CE_DECAY};
+use crate::config::{
+    AdamFormat, DeepOptions, MatterRung, StateRung, TrainCfg, TrainReport, CE_DECAY,
+};
 use crate::gpu::deep_engine::DeepGpuEngine;
 use crate::gpu::driver::{
     progress_line, prune_snapshots, resume_stream_start, schedule_eta, write_atomic, TrainFail,
 };
 use crate::gpu::Gpu;
 use crate::matter::{Rung, VOCAB};
-use crate::model::{deep_param_count, AdamMoments, Exec, Params};
+use crate::model::{
+    deep_param_count, deep_param_count_scan, AdamMoments, Exec, Params, ADAM_Q8_BLOCK,
+};
 use crate::state_matter::StateMatter;
 use crate::u::{ChaCha8, SplitMix64};
+
+/// Per-buffer Adam-state bytes for the requested representation: fp32 stores
+/// one f32 per parameter per moment; q8 stores one f32 scale plus 64 code
+/// bytes per 64-parameter block per moment (17 u32 words = 68 bytes/block).
+#[doc(hidden)]
+pub fn adam_state_buffer_bytes(fmt: AdamFormat, pc: u64) -> u64 {
+    match fmt {
+        AdamFormat::Fp32 => pc.saturating_mul(4),
+        AdamFormat::Int8 => pc.div_ceil(ADAM_Q8_BLOCK as u64).saturating_mul(68),
+    }
+}
 
 fn deep_pregate(
     nh: usize,
     layers: usize,
     slab: usize,
     chunk: usize,
+    adam_format: AdamFormat,
+    scan: bool,
     max_buffer_size: u64,
 ) -> Result<(), TrainFail> {
     if nh == 0 || nh as u64 > crate::savefile::MAX_LAWFUL_NH {
@@ -35,17 +52,25 @@ fn deep_pregate(
             "train: --layers {layers} is outside the lawful range 1..=64"
         )));
     }
-    let pc = deep_param_count(nh, layers);
+    let pc = if scan {
+        deep_param_count_scan(nh, layers)
+    } else {
+        deep_param_count(nh, layers)
+    };
     let state = layers as u64 * nh as u64;
     if pc.checked_add(state).map_or(true, |v| v >= (1u64 << 32)) {
         return Err(TrainFail::Usage(format!(
             "train: --hidden {nh} --layers {layers} exceeds the u32 draw-stream ceiling (param_count + layers·n must stay < 2^32)"
         )));
     }
-    let adam_bytes = pc.checked_mul(4).unwrap_or(u64::MAX);
+    let adam_bytes = adam_state_buffer_bytes(adam_format, pc);
     if adam_bytes > max_buffer_size {
+        let what = match adam_format {
+            AdamFormat::Fp32 => format!("Adam m/v 4·pc({pc})"),
+            AdamFormat::Int8 => format!("q8 Adam state 68·ceil(pc({pc})/64)"),
+        };
         return Err(TrainFail::Usage(format!(
-            "train: --hidden {nh} --layers {layers} exceeds the device's lawful widths: Adam m/v 4·pc({pc}) = {adam_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden or --layers)"
+            "train: --hidden {nh} --layers {layers} exceeds the device's lawful widths: {what} = {adam_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden or --layers)"
         )));
     }
     let window_bytes = (pc + state).checked_mul(4).unwrap_or(u64::MAX);
@@ -72,6 +97,47 @@ fn deep_pregate(
         return Err(TrainFail::Usage(format!(
             "train: --chunk {chunk} --layers {layers} --hidden {nh} exceeds the device's lawful widths: BPTT activation cache {acts_bytes} B / {acts2_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers or --hidden)"
         )));
+    }
+    // The WGSL activation offsets are u32 word indices; keep the whole
+    // per-(byte,layer) cache addressable even on devices that report a
+    // max_buffer_size above 4 GiB.
+    let cln = (chunk as u64)
+        .checked_mul(layers as u64)
+        .and_then(|v| v.checked_mul(nh as u64))
+        .unwrap_or(u64::MAX);
+    let acts2_words = (chunk as u64).saturating_mul(layers as u64 + nh as u64 + 1 + VOCAB as u64);
+    if cln >= (1u64 << 32) || acts2_words >= (1u64 << 32) {
+        return Err(TrainFail::Usage(format!(
+            "train: --chunk {chunk} --layers {layers} --hidden {nh} exceeds the u32 activation-offset ceiling (lower --chunk, --layers or --hidden)"
+        )));
+    }
+    if scan {
+        // Scan workspace: two ping-pong affine-pair buffers of 2*C*n words
+        // each, plus the direct/logits scratch of C*(n+VOCAB) words. Each is
+        // its own wgpu buffer, so the per-buffer ceiling applies, and the
+        // WGSL indices are u32 word offsets.
+        let scan_words = 2u64
+            .checked_mul(chunk as u64)
+            .and_then(|v| v.checked_mul(nh as u64))
+            .unwrap_or(u64::MAX);
+        let aux_words = (chunk as u64).saturating_mul(nh as u64 + VOCAB as u64);
+        if scan_words >= (1u64 << 32) || aux_words >= (1u64 << 32) {
+            return Err(TrainFail::Usage(format!(
+                "train: --chunk {chunk} --hidden {nh} exceeds the u32 scan-workspace ceiling (lower --chunk or --hidden)"
+            )));
+        }
+        let scan_bytes = scan_words.saturating_mul(4);
+        let aux_bytes = aux_words.saturating_mul(4);
+        if scan_bytes > max_buffer_size || aux_bytes > max_buffer_size {
+            return Err(TrainFail::Usage(format!(
+                "train: --chunk {chunk} --hidden {nh} exceeds the device's lawful widths: scan workspace {scan_bytes} B / {aux_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk or --hidden)"
+            )));
+        }
+    }
+    if slab == 0 {
+        return Err(TrainFail::Usage(
+            "train: --slab 0 is outside the lawful range 1..=256".to_string(),
+        ));
     }
     if slab > 256 {
         return Err(TrainFail::Usage(format!(
@@ -103,10 +169,20 @@ pub fn train_stream_gpu_deep(
             deep.layers, deep.chunk
         )));
     }
+    if deep.adam_state == AdamFormat::Int8 && deep.layers == 1 {
+        return Err(TrainFail::Usage(
+            "--adam-state int8 requires --layers ≥ 2 (deep stack only)".to_string(),
+        ));
+    }
     if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
         return Err(TrainFail::Usage(
             "--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)"
                 .to_string(),
+        ));
+    }
+    if deep.scan && deep.layers == 1 {
+        return Err(TrainFail::Usage(
+            "--scan requires --layers ≥ 2 (the scan-compatible deep stack)".to_string(),
         ));
     }
     let nh = cfg.hidden;
@@ -151,7 +227,9 @@ pub fn train_stream_gpu_deep(
     let h2 = crate::vbytes::h2_bigram(held_slice);
     let mut saved_meta: Option<crate::savefile::EvalMeta> = None;
 
-    let (params, exec, mut adam, t0, budget_eff, resume_key) = if let Some(path) = cfg.resume.as_ref() {
+    let (params, exec, mut adam, t0, budget_eff, resume_key) = if let Some(path) =
+        cfg.resume.as_ref()
+    {
         let opt_bytes = match std::fs::read(format!("{path}.opt")) {
             Ok(b) => b,
             Err(e) => return Err(TrainFail::Io(e)),
@@ -181,6 +259,12 @@ pub fn train_stream_gpu_deep(
                     .to_string(),
             ));
         }
+        if r_params.deep.as_ref().map(|d| d.scan) != Some(deep.scan) {
+            return Err(TrainFail::Load(
+                "resume: sidecar/savefile mismatch: --scan vs savefile scan architecture"
+                    .to_string(),
+            ));
+        }
         if ckpt.nh != r_params.nh || ckpt.slab != r_params.slab {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: sidecar (nh {}, slab {}) vs savefile (nh {}, slab {})",
@@ -199,14 +283,22 @@ pub fn train_stream_gpu_deep(
                 r_params.slab
             )));
         }
-        let expected_mid = if r_params.mixed_rungs { Rung::R1 } else { matter_rung };
+        let expected_mid = if r_params.mixed_rungs {
+            Rung::R1
+        } else {
+            matter_rung
+        };
         if effective_mid_rung(&r_params) != expected_mid {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: --matter-rung {matter_rung:?} vs savefile middle rung {:?}",
                 effective_mid_rung(&r_params)
             )));
         }
-        let expected_embed = if r_params.mixed_rungs { Rung::R0 } else { matter_rung };
+        let expected_embed = if r_params.mixed_rungs {
+            Rung::R0
+        } else {
+            matter_rung
+        };
         if r_params.deep.as_ref().map(|d| d.embed.rung) != Some(expected_embed) {
             return Err(TrainFail::Load(
                 "resume: sidecar/savefile mismatch: --matter-rung vs savefile embedding rung"
@@ -230,15 +322,38 @@ pub fn train_stream_gpu_deep(
                 ckpt.t, r_exec.n_tokens
             )));
         }
-        let want_pc = r_params.param_count() as usize;
-        if ckpt.m.len() != want_pc || ckpt.v.len() != want_pc {
+        let ckpt_format = if ckpt.q8.is_some() {
+            AdamFormat::Int8
+        } else {
+            AdamFormat::Fp32
+        };
+        if ckpt_format != deep.adam_state {
             return Err(TrainFail::Load(format!(
-                "resume: sidecar/savefile mismatch: moments {}·{} words != param_count({}) = {}",
-                ckpt.m.len(),
-                ckpt.v.len(),
-                r_params.nh,
-                want_pc
+                "resume: sidecar/savefile mismatch: --adam-state {:?} vs sidecar {:?} (v1 fp32 vs v2 q8)",
+                deep.adam_state, ckpt_format
             )));
+        }
+        let want_pc = r_params.param_count() as usize;
+        match &ckpt.q8 {
+            Some(q8) => {
+                if q8.param_count != want_pc || q8.block != ADAM_Q8_BLOCK {
+                    return Err(TrainFail::Load(format!(
+                        "resume: sidecar/savefile mismatch: q8 moments param_count {} block {} != param_count({}) = {} block {}",
+                        q8.param_count, q8.block, r_params.nh, want_pc, ADAM_Q8_BLOCK
+                    )));
+                }
+            }
+            None => {
+                if ckpt.m.len() != want_pc || ckpt.v.len() != want_pc {
+                    return Err(TrainFail::Load(format!(
+                        "resume: sidecar/savefile mismatch: moments {}·{} words != param_count({}) = {}",
+                        ckpt.m.len(),
+                        ckpt.v.len(),
+                        r_params.nh,
+                        want_pc
+                    )));
+                }
+            }
         }
         if (corpus.len().saturating_sub(1) as u64) <= ckpt.t {
             return Err(TrainFail::Load(
@@ -246,20 +361,52 @@ pub fn train_stream_gpu_deep(
                     .to_string(),
             ));
         }
-        deep_pregate(r_params.nh, r_params.layers, r_params.slab, chunk, gpu.device.limits().max_buffer_size)?;
-        let budget_eff = if cfg.budget > 0 { cfg.budget } else { ckpt.budget };
+        deep_pregate(
+            r_params.nh,
+            r_params.layers,
+            r_params.slab,
+            chunk,
+            deep.adam_state,
+            deep.scan,
+            gpu.device.limits().max_buffer_size,
+        )?;
+        let budget_eff = if cfg.budget > 0 {
+            cfg.budget
+        } else {
+            ckpt.budget
+        };
         (
             r_params,
             r_exec,
-            AdamMoments { m: ckpt.m, v: ckpt.v },
+            AdamMoments {
+                m: ckpt.m,
+                v: ckpt.v,
+                q8: ckpt.q8,
+            },
             ckpt.t,
             budget_eff,
             Some((ckpt.key, ckpt.stream_pos)),
         )
     } else {
-        deep_pregate(nh, layers, slab, chunk, gpu.device.limits().max_buffer_size)?;
+        deep_pregate(
+            nh,
+            layers,
+            slab,
+            chunk,
+            deep.adam_state,
+            deep.scan,
+            gpu.device.limits().max_buffer_size,
+        )?;
         let mut sm = SplitMix64::new(seed);
-        let params = Params::new_deep(nh, slab, layers, matter_rung, deep.mixed_rungs, &mut sm);
+        let params = Params::new_deep_ex(
+            nh,
+            slab,
+            layers,
+            matter_rung,
+            deep.mixed_rungs,
+            deep.scan,
+            &mut sm,
+        );
         let mut exec = Exec::new(nh, 14);
         exec.state = state_rung;
         exec.h_layers = vec![vec![0.0; nh]; layers];
@@ -269,7 +416,11 @@ pub fn train_stream_gpu_deep(
             StateMatter::Int8Sr => nh + (nh + 63) / 64,
         };
         exec.h_q_layers = vec![vec![0u8; state_len]; layers];
-        let adam = AdamMoments::new(params.param_count());
+        let adam = if deep.adam_state == AdamFormat::Int8 {
+            AdamMoments::new_q8(params.param_count())
+        } else {
+            AdamMoments::new(params.param_count())
+        };
         (params, exec, adam, 0, cfg.budget, None)
     };
 
@@ -383,13 +534,12 @@ pub fn train_stream_gpu_deep(
                 match write_atomic(std::path::Path::new(&snap_path), &bytes) {
                     Ok(()) => {
                         let opt_path = format!("{snap_path}.opt");
-                        let opt_bytes = crate::opt_ckpt::save(
+                        let opt_bytes = crate::opt_ckpt::save_moments(
                             tokens_now,
                             budget_eff,
                             p_f.nh,
                             p_f.slab,
-                            &adam.m,
-                            &adam.v,
+                            &adam,
                             ge.key,
                             ge.stream_pos,
                         );
@@ -411,13 +561,12 @@ pub fn train_stream_gpu_deep(
         let bytes = crate::savefile::save(&params_f, &exec_f, &provenance);
         write_atomic(std::path::Path::new(path), &bytes).map_err(TrainFail::Io)?;
         let opt_path = format!("{path}.opt");
-        let opt_bytes = crate::opt_ckpt::save(
+        let opt_bytes = crate::opt_ckpt::save_moments(
             target,
             budget_eff,
             params_f.nh,
             params_f.slab,
-            &adam.m,
-            &adam.v,
+            &adam,
             ge.key,
             ge.stream_pos,
         );

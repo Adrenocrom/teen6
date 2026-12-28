@@ -60,10 +60,10 @@ struct Uni {
     desc_words: u32,
     one_m_b1: u32,
     one_m_b2: u32,
-    pad1: u32,
-    pad2: u32,
-    pad3: u32,
-    pad4: u32,
+    adam_fmt: u32,
+    adam_qblock: u32,
+    adam_nblocks: u32,
+    scan: u32,
     pad5: u32,
     pad6: u32,
     pad7: u32,
@@ -81,7 +81,7 @@ struct Uni {
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
-@group(0) @binding(1)  var<storage, read_write> alpha: array<u32>;
+@group(0) @binding(1)  var<storage, read_write> alpha: array<atomic<u32>>;
 @group(0) @binding(2)  var<storage, read_write> w: array<f32>;
 @group(0) @binding(3)  var<storage, read_write> g: array<f32>;
 @group(0) @binding(4)  var<storage, read_write> m_all: array<f32>;
@@ -101,11 +101,24 @@ struct Uni {
 @group(0) @binding(18) var<storage, read_write> misc: array<u32>;
 @group(0) @binding(19) var<storage, read_write> cur: array<u32>;
 @group(0) @binding(20) var<storage, read_write> step_info: array<u32>;
-@group(0) @binding(21) var<storage, read_write> hq: array<u32>;
+@group(0) @binding(21) var<storage, read_write> hq: array<atomic<u32>>;
 @group(0) @binding(22) var<storage, read_write> param_lr: array<u32>;
-@group(0) @binding(23) var<uniform> uni: Uni;
+@group(0) @binding(23) var<storage, read_write> q8_m: array<u32>;
+@group(0) @binding(24) var<storage, read_write> q8_v: array<u32>;
+@group(0) @binding(25) var<storage, read_write> scan_src: array<f32>;
+@group(0) @binding(26) var<storage, read_write> scan_dst: array<f32>;
+@group(0) @binding(27) var<storage, read_write> aux: array<f32>;
+@group(0) @binding(28) var<uniform> uni: Uni;
 
 const VOCAB: u32 = 256u;
+// DeepPipelines::dispatch uses a 2-D grid when a kernel needs more than
+// 65535 workgroups: x is clamped to 65535 and y carries the overflow. Every
+// deep kernel is workgroup_size(64) except the single-lane cursor kernels, so
+// the linear lane id is gid.x + gid.y * 65535 * 64 (gid.y == 0 for the
+// single-lane dispatches and for all grids that fit in one dimension).
+fn lid(gid: vec3<u32>) -> u32 {
+    return gid.x + gid.y * 4194240u;
+}
 const D_CODE_OFF: u32 = 0u;
 const D_ALPHA_OFF: u32 = 1u;
 const D_SCRATCH_OFF: u32 = 2u;
@@ -147,7 +160,7 @@ fn code_at(tid: u32, r: u32, byteidx: u32) -> u32 {
 
 fn code_alpha(tid: u32, r: u32, s: u32) -> u32 {
     let bytepos = du(tid, D_ALPHA_OFF) + r * du(tid, D_NSLAB) + s;
-    return word_byte(alpha[bytepos / 4u], bytepos & 3u);
+    return word_byte(atomicLoad(&alpha[bytepos / 4u]), bytepos & 3u);
 }
 
 fn dequant_one(tid: u32, r: u32, j: u32) -> f32 {
@@ -228,9 +241,12 @@ fn set_code_i8_trit(tid: u32, r: u32, j: u32, c: i32) {
 
 fn store_alpha_byte(tid: u32, r: u32, s: u32, b: u32) {
     let idx = du(tid, D_ALPHA_OFF) + r * du(tid, D_NSLAB) + s;
-    let w = alpha[idx / 4u];
-    let lane = idx & 3u;
-    alpha[idx / 4u] = (w & ~(0xFFu << (lane * 8u))) | (b << (lane * 8u));
+    let widx = idx / 4u;
+    let shift = (idx & 3u) * 8u;
+    // Rows are byte-packed, so adjacent rows can share a u32 word. Atomic
+    // byte replacement keeps one row's write from clobbering another's.
+    atomicAnd(&alpha[widx], ~(0xFFu << shift));
+    atomicOr(&alpha[widx], b << shift);
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +256,7 @@ fn store_alpha_byte(tid: u32, r: u32, s: u32, b: u32) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
 fn k_init_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     cur[0] = 0u;
     cur[10] = 0u;
     cur[11] = 0u;
@@ -248,7 +264,7 @@ fn k_init_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_init_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     cur[0] = uni.chunk - 1u;
     cur[10] = uni.layers - 1u;
     cur[11] = uni.chunk - 1u;
@@ -256,7 +272,7 @@ fn k_init_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_set_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let t = cur[0];
     let base = t * uni.step_words;
     for (var i: u32 = 0u; i < 8u; i++) {
@@ -269,7 +285,7 @@ fn k_set_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_set_step_back(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let t = cur[0];
     let base = t * uni.step_words;
     for (var i: u32 = 0u; i < 8u; i++) {
@@ -282,14 +298,14 @@ fn k_set_step_back(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_set_layer_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     cur[1] = cur[10];
     cur[10] = cur[10] + 1u;
 }
 
 @compute @workgroup_size(1)
 fn k_set_layer_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     cur[1] = cur[10];
     cur[10] = cur[10] - 1u;
 }
@@ -299,7 +315,7 @@ fn k_set_layer_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i < uni.param_count {
         g[i] = 0.0;
     }
@@ -313,7 +329,7 @@ fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
+    let row = lid(gid);
     let total_rows = arrayLength(&row_map) / 2u;
     if row >= total_rows { return; }
     let tid = row_map[2u * row];
@@ -330,7 +346,7 @@ fn k_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i >= uni.n { return; }
     let tid = misc[0];
     let base = du(tid, D_SCRATCH_OFF);
@@ -341,7 +357,7 @@ fn k_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let l = cur_layer();
     let t = cur_t();
     var ss: f32 = 0.0;
@@ -359,12 +375,16 @@ fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
         scratch[uni.off_normed + i] = nv;
         acts[uni.off_a_normed + act_off(t, l, i)] = nv;
         acts[uni.off_a_in + act_off(t, l, i)] = scratch[uni.off_stream + i];
+        // Snapshot the layer's recurrent state BEFORE k_cell_fwd writes the
+        // new cells. k_cell_fwd lanes read every h_prev[j], so reading the
+        // live h_state there would race the per-lane h_state writes.
+        acts[uni.off_a_hprev + act_off(t, l, i)] = h_state[l * uni.n + i];
     }
 }
 
 @compute @workgroup_size(64)
 fn k_cell_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
@@ -386,13 +406,13 @@ fn k_cell_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
         ga = ga + w[ig + i * uni.n + j] * nv;
     }
     for (var j: u32 = 0u; j < uni.n; j++) {
-        let hv = h_state[l * uni.n + j];
+        let hv = acts[uni.off_a_hprev + act_off(t, l, j)];
         s = s + w[rc + i * uni.n + j] * hv;
         ga = ga + w[rg + i * uni.n + j] * hv;
     }
     let cand = parity_tanh_one(bitcast<f32>(uni.gamma) * s);
     let gate = sigmoid_one(ga);
-    let hp = h_state[l * uni.n + i];
+    let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
     let cell = (1.0 - gate) * hp + gate * cand;
     h_state[l * uni.n + i] = cell;
     scratch[uni.off_stream + i] = scratch[uni.off_stream + i] + cell;
@@ -404,7 +424,7 @@ fn k_cell_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let t = cur_t();
     var ss: f32 = 0.0;
     for (var i: u32 = 0u; i < uni.n; i++) {
@@ -424,7 +444,7 @@ fn k_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+    let k = lid(gid);
     if k >= VOCAB { return; }
     let wo = misc[2];
     let bo = misc[3];
@@ -441,7 +461,7 @@ fn k_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let t = cur_t();
     var mx: f32 = out_buf[uni.off_logits];
     for (var k: u32 = 1u; k < VOCAB; k++) {
@@ -480,7 +500,7 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_load_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+    let k = lid(gid);
     let t = cur_t();
     if k < VOCAB {
         out_buf[uni.off_resid + k] = acts2[uni.off_a_resid + t * VOCAB + k];
@@ -492,7 +512,7 @@ fn k_load_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_bwd_out(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+    let k = lid(gid);
     let wo = misc[2];
     let bo = misc[3];
     let wo_base = du(wo, D_SCRATCH_OFF);
@@ -515,7 +535,7 @@ fn k_bwd_out(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_bwd_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let t = cur_t();
     let l = uni.layers - 1u;
     let inv = acts2[uni.off_a_final_inv + t];
@@ -538,7 +558,7 @@ fn k_bwd_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_bwd_cell(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
@@ -559,7 +579,7 @@ fn k_bwd_cell(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_bwd_grads(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
@@ -587,7 +607,7 @@ fn k_bwd_grads(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_bwd_dnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let j = gid.x;
+    let j = lid(gid);
     if j >= uni.n { return; }
     let l = cur_layer();
     let in_c = layer_tid(l, 0u);
@@ -604,7 +624,7 @@ fn k_bwd_dnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_bwd_hstate(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let j = gid.x;
+    let j = lid(gid);
     if j >= uni.n { return; }
     let l = cur_layer();
     let rec_c = layer_tid(l, 2u);
@@ -621,7 +641,7 @@ fn k_bwd_hstate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(1)
 fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x != 0u { return; }
+    if lid(gid) != 0u { return; }
     let l = cur_layer();
     let t = cur_t();
     let inv = acts2[uni.off_a_inv + t * uni.layers + l];
@@ -654,7 +674,7 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_adam(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    let i = lid(gid);
     if i >= uni.param_count { return; }
     let bc1 = bitcast<f32>(uni.bc1);
     let bc2 = bitcast<f32>(uni.bc2);
@@ -670,8 +690,188 @@ fn k_adam(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
+fn k_adam_q8(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    // One workgroup per 64-parameter block. The host dispatches a 2-D grid
+    // (x <= 65535, y = ceil(blocks / 65535)); reconstruct the linear block.
+    let block = wgid.x + wgid.y * 65535u;
+    if block >= uni.adam_nblocks { return; }
+    let lane = lid3.x;
+    let i = block * 64u + lane;
+    let lane_active = i < uni.param_count;
+    let nb = uni.adam_nblocks;
+
+    // Dequantize the previous moments. A zero scale means the whole block is
+    // exactly zero regardless of its codes.
+    let sm_old = bitcast<f32>(q8_m[block]);
+    let sv_old = bitcast<f32>(q8_v[block]);
+    let m_word = q8_m[nb + block * 16u + lane / 4u];
+    let v_word = q8_v[nb + block * 16u + lane / 4u];
+    let m_byte = (m_word >> ((lane & 3u) * 8u)) & 0xFFu;
+    let v_byte = (v_word >> ((lane & 3u) * 8u)) & 0xFFu;
+    var m_old = 0.0;
+    var v_old = 0.0;
+    if sm_old != 0.0 {
+        m_old = f32(f32_from_i8(m_byte)) * sm_old;
+    }
+    if sv_old != 0.0 {
+        v_old = f32(v_byte) * sv_old;
+    }
+
+    let bc1 = bitcast<f32>(uni.bc1);
+    let bc2 = bitcast<f32>(uni.bc2);
+    var mm = 0.0;
+    var vv = 0.0;
+    if lane_active {
+        let grad = g[i] / f32(uni.chunk);
+        mm = 0.9 * m_old + bitcast<f32>(uni.one_m_b1) * grad;
+        vv = 0.999 * v_old + bitcast<f32>(uni.one_m_b2) * grad * grad;
+    }
+
+    // Workgroup max-reduction of |mm| and vv. Tail lanes contribute zero.
+    red_m[lane] = abs(mm);
+    red_v[lane] = vv;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            red_m[lane] = max(red_m[lane], red_m[lane + stride]);
+            red_v[lane] = max(red_v[lane], red_v[lane + stride]);
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u {
+        let sm = q8_scale_of(red_m[0], 127.0);
+        let sv = q8_scale_of(red_v[0], 255.0);
+        q8_scale_m = sm;
+        q8_scale_v = sv;
+        q8_m[block] = bitcast<u32>(sm);
+        q8_v[block] = bitcast<u32>(sv);
+    }
+    workgroupBarrier();
+
+    // Stochastic-round the new moments into int8/u8 codes. The rounding draws
+    // are domain-separated bijective mixes of the same rngd[i] word the fp32
+    // writeback uses, so m and v never share a rounding decision.
+    let sm = q8_scale_m;
+    let sv = q8_scale_v;
+    var cm: i32 = 0;
+    var cv: i32 = 0;
+    if lane_active && sm != 0.0 && q8_finite(mm) {
+        let qm = mm / sm;
+        if q8_finite(qm) {
+            let u = q8_sr_uniform(rngd[i], Q8_DOMAIN_M);
+            cm = q8_sr_code(qm, u, -127, 127);
+        }
+    }
+    if lane_active && sv != 0.0 && q8_finite(vv) {
+        let qv = vv / sv;
+        if q8_finite(qv) {
+            let u = q8_sr_uniform(rngd[i], Q8_DOMAIN_V);
+            cv = q8_sr_code(qv, u, 0, 255);
+            // Zero-curvature guard: a nonzero second moment must not collapse
+            // to code 0, or the Adam denominator would be only 1e-8 while a
+            // nonzero m code could still drive a huge update.
+            if cv == 0 && vv > 0.0 {
+                cv = 1;
+            }
+        }
+    }
+    stage_m[lane] = u32(cm) & 0xFFu;
+    stage_v[lane] = u32(cv);
+    workgroupBarrier();
+    if lane < 16u {
+        let base = lane * 4u;
+        let mw = stage_m[base]
+            | (stage_m[base + 1u] << 8u)
+            | (stage_m[base + 2u] << 16u)
+            | (stage_m[base + 3u] << 24u);
+        let vw = stage_v[base]
+            | (stage_v[base + 1u] << 8u)
+            | (stage_v[base + 2u] << 16u)
+            | (stage_v[base + 3u] << 24u);
+        q8_m[nb + block * 16u + lane] = mw;
+        q8_v[nb + block * 16u + lane] = vw;
+    }
+
+    // CRITICAL: the parameter update uses the DEQUANTIZED JUST-WRITTEN
+    // quantized moments, not mm/vv. Resume therefore continues from exactly
+    // the state the sidecar stores (no fp32-only drift).
+    if lane_active {
+        let m_hat = f32(cm) * sm;
+        let v_hat = f32(cv) * sv;
+        let mh = m_hat / bc1;
+        let vh = v_hat / bc2;
+        // Safety guard for a degenerate stored state (v code 0 with a nonzero
+        // m code): the bare formula would divide by 1e-8 and amplify the m
+        // code into a huge step. Self-produced q8 states never reach this
+        // (the code guard above keeps v nonzero whenever vv is nonzero), but
+        // a sidecar is external input.
+        if v_hat > 0.0 {
+            let lr = select(bitcast<f32>(uni.eta_core), bitcast<f32>(uni.eta_out), param_lr[i] == 1u);
+            w[i] = w[i] - lr * mh / (sqrt(vh) + 1e-8);
+        }
+    }
+}
+
+var<workgroup> red_m: array<f32, 64>;
+var<workgroup> red_v: array<f32, 64>;
+var<workgroup> q8_scale_m: f32;
+var<workgroup> q8_scale_v: f32;
+var<workgroup> stage_m: array<u32, 64>;
+var<workgroup> stage_v: array<u32, 64>;
+
+const Q8_DOMAIN_M: u32 = 0x4D3C2B1Au;
+const Q8_DOMAIN_V: u32 = 0xA1B2C3D4u;
+
+/// Bijective 32-bit mix (odd multipliers + xor-shifts are invertible mod
+/// 2^32), domain-separated so the m and v rounding streams are independent.
+fn q8_mix32(x: u32, domain: u32) -> u32 {
+    var h = x ^ domain;
+    h = h * 0x9E3779B1u;
+    h = h ^ (h >> 16u);
+    h = h * 0x85EBCA6Bu;
+    h = h ^ (h >> 13u);
+    h = h * 0xC2B2AE35u;
+    h = h ^ (h >> 16u);
+    return h;
+}
+
+/// Uniform in [0, 1) from the mixed draw (24 random bits, 2^-24 resolution).
+fn q8_sr_uniform(x: u32, domain: u32) -> f32 {
+    return f32(q8_mix32(x, domain) >> 8u) * 5.960464477539063e-08;
+}
+
+fn q8_scale_of(maxv: f32, divisor: f32) -> f32 {
+    if !(maxv > 0.0) || !q8_finite(maxv) {
+        return 0.0;
+    }
+    return maxv / divisor;
+}
+
+fn q8_finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+/// Stochastic round `q` to an integer in [lo, hi]: floor plus one with
+/// probability equal to the fractional part.
+fn q8_sr_code(q: f32, u: f32, lo: i32, hi: i32) -> i32 {
+    let nn = floor(q);
+    var frac = q - nn;
+    if frac < 0.0 { frac = 0.0; }
+    if frac > 0.9999999 { frac = 0.9999999; }
+    var c = i32(nn);
+    if u < frac { c = c + 1; }
+    return clamp(c, lo, hi);
+}
+
+@compute @workgroup_size(64)
 fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
+    let row = lid(gid);
     let total_rows = arrayLength(&row_map) / 2u;
     if row >= total_rows { return; }
     let tid = row_map[2u * row];
@@ -774,7 +974,7 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let l = gid.x;
+    let l = lid(gid);
     if l >= uni.layers { return; }
     if uni.state_rung == 0u { return; }
     let n = uni.n;
@@ -790,12 +990,10 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
             let code = sr_decompose_f32(bits, draw) & 0xFFFFu;
             let byteoff = l * uni.hq_stride + 2u * i;
             let widx = byteoff / 4u;
-            let word = hq[widx];
-            if ((byteoff / 2u) & 1u) == 0u {
-                hq[widx] = (word & 0xFFFF0000u) | code;
-            } else {
-                hq[widx] = (word & 0xFFFFu) | (code << 16u);
-            }
+            let shift = (byteoff & 2u) * 8u;
+            // Layers are byte-packed; adjacent layers can share a word.
+            atomicAnd(&hq[widx], ~(0xFFFFu << shift));
+            atomicOr(&hq[widx], code << shift);
         }
         return;
     }
@@ -814,9 +1012,10 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let af = bitcast<f32>(e4m3_decode_byte(a_enc));
         let ab = l * uni.hq_stride + n + s;
-        let aw = hq[ab / 4u];
+        let awidx = ab / 4u;
         let ash = (ab & 3u) * 8u;
-        hq[ab / 4u] = (aw & ~(0xFFu << ash)) | (a_enc << ash);
+        atomicAnd(&hq[awidx], ~(0xFFu << ash));
+        atomicOr(&hq[awidx], a_enc << ash);
         for (var k = lo; k < hi; k++) {
             var c: i32 = 0;
             if af != 0.0 {
@@ -835,9 +1034,482 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if c < -127 { c = -127; }
             }
             let cb = l * uni.hq_stride + k;
-            let cw = hq[cb / 4u];
+            let cwidx = cb / 4u;
             let csh = (cb & 3u) * 8u;
-            hq[cb / 4u] = (cw & ~(0xFFu << csh)) | ((u32(c) & 0xFFu) << csh);
+            atomicAnd(&hq[cwidx], ~(0xFFu << csh));
+            atomicOr(&hq[cwidx], (u32(c) & 0xFFu) << csh);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan-compatible forward/backward (input-only candidate/gate).
+//
+// The recurrence h_t = a_t h_{t-1} + b_t is an affine map, so a whole chunk is
+// evaluated with a Hillis-Steele inclusive prefix scan over (A,B) pairs:
+//   (A_t,B_t) = (a_t A_{t-1}, a_t B_{t-1} + b_t),  h_t = A_t h_init + B_t.
+// scan_src/scan_dst hold interleaved pairs: idx = 2*(t*n+i), [idx]=A/a/c,
+// [idx+1]=B/b/d. aux holds the direct stream [0,C*n) and logits
+// [C*n, C*n+C*VOCAB).
+//
+// Layer index ping-pong (race-free, no host writes inside the pass):
+//   forward: k_scan_embed sets cur[10]=0; k_scan_norm/k_scan_coeffs read
+//   cur[10]; k_scan_coeffs lane 0 publishes cur[1]=cur[10]; k_scan_emit reads
+//   cur[1] and lane 0 advances cur[10]=cur[1]+1.
+//   backward: k_scan_bwd_out sets cur[10]=L-1; k_scan_bwd_init reads cur[10]
+//   and lane 0 publishes cur[1]=cur[10]; the remaining backward kernels read
+//   cur[1]; k_scan_grad_norm lane 0 advances cur[10]=cur[1]-1.
+// Each writer touches the register the other lanes are NOT reading.
+// ---------------------------------------------------------------------------
+fn scan_ds_dq(r: f32, cand: f32, gate: f32, hp: f32) -> vec2<f32> {
+    let dc = r * gate;
+    let dg = r * (cand - hp);
+    let ds = dc * bitcast<f32>(uni.gamma) * (1.0 - cand * cand);
+    let dq = dg * gate * (1.0 - gate);
+    return vec2<f32>(ds, dq);
+}
+
+@compute @workgroup_size(64)
+fn k_scan_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let x_t = step_info[t * uni.step_words];
+    let emb = misc[0];
+    let base = du(emb, D_SCRATCH_OFF);
+    acts[uni.off_a_in + act_off(t, 0u, i)] = w[base + i * VOCAB + x_t];
+    if lane == 0u {
+        cur[10] = 0u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = lid(gid);
+    if t >= uni.chunk { return; }
+    let l = cur[10];
+    var ss: f32 = 0.0;
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = acts[uni.off_a_in + act_off(t, l, i)];
+        ss = ss + x * x;
+    }
+    let inv = 1.0 / sqrt(ss / f32(uni.n) + bitcast<f32>(uni.eps));
+    acts2[uni.off_a_inv + t * uni.layers + l] = inv;
+    let ng = layer_tid(l, 5u);
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = acts[uni.off_a_in + act_off(t, l, i)];
+        acts[uni.off_a_normed + act_off(t, l, i)] = x * inv * w[ng_base + i];
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_coeffs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[10];
+    let in_c = layer_tid(l, 0u);
+    let in_g = layer_tid(l, 1u);
+    let bt = layer_tid(l, 4u);
+    let b = w[du(bt, D_SCRATCH_OFF) + i];
+    var s: f32 = b;
+    var q: f32 = b;
+    let ic = du(in_c, D_SCRATCH_OFF);
+    let ig = du(in_g, D_SCRATCH_OFF);
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        let nv = acts[uni.off_a_normed + act_off(t, l, j)];
+        s = s + w[ic + i * uni.n + j] * nv;
+        q = q + w[ig + i * uni.n + j] * nv;
+    }
+    let cand = parity_tanh_one(bitcast<f32>(uni.gamma) * s);
+    let gate = sigmoid_one(q);
+    acts[uni.off_a_cand + act_off(t, l, i)] = cand;
+    acts[uni.off_a_gate + act_off(t, l, i)] = gate;
+    let idx = 2u * (t * uni.n + i);
+    scan_src[idx] = 1.0 - gate;
+    scan_src[idx + 1u] = gate * cand;
+    if lane == 0u {
+        cur[14] = 1u;
+        cur[1] = cur[10];
+    }
+}
+
+@compute @workgroup_size(1)
+fn k_scan_set_d(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if lid(gid) != 0u { return; }
+    cur[15] = cur[14];
+    cur[14] = cur[14] * 2u;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let d = cur[15];
+    let idx = 2u * (t * uni.n + i);
+    let a = scan_src[idx];
+    let b = scan_src[idx + 1u];
+    if t >= d {
+        let pidx = 2u * ((t - d) * uni.n + i);
+        let ap = scan_src[pidx];
+        let bp = scan_src[pidx + 1u];
+        scan_dst[idx] = a * ap;
+        scan_dst[idx + 1u] = a * bp + b;
+    } else {
+        scan_dst[idx] = a;
+        scan_dst[idx + 1u] = b;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[1];
+    let idx = 2u * (t * uni.n + i);
+    let a = scan_src[idx];
+    let b = scan_src[idx + 1u];
+    let h_init = h_state[l * uni.n + i];
+    let h = a * h_init + b;
+    var hp: f32 = h_init;
+    if t > 0u {
+        let pidx = 2u * ((t - 1u) * uni.n + i);
+        hp = scan_src[pidx] * h_init + scan_src[pidx + 1u];
+    }
+    acts[uni.off_a_cell + act_off(t, l, i)] = h;
+    acts[uni.off_a_hprev + act_off(t, l, i)] = hp;
+    let x = acts[uni.off_a_in + act_off(t, l, i)];
+    let y = x + h;
+    aux[t * uni.n + i] = y;
+    if l + 1u < uni.layers {
+        acts[uni.off_a_in + act_off(t, l + 1u, i)] = y;
+    }
+    if lane == 0u {
+        cur[10] = cur[1] + 1u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_commit_state(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.layers * uni.n { return; }
+    let l = lane / uni.n;
+    let i = lane % uni.n;
+    h_state[l * uni.n + i] = acts[uni.off_a_cell + act_off(uni.chunk - 1u, l, i)];
+}
+
+@compute @workgroup_size(64)
+fn k_scan_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = lid(gid);
+    if t >= uni.chunk { return; }
+    var ss: f32 = 0.0;
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = aux[t * uni.n + i];
+        ss = ss + x * x;
+    }
+    let inv = 1.0 / sqrt(ss / f32(uni.n) + bitcast<f32>(uni.eps));
+    acts2[uni.off_a_final_inv + t] = inv;
+    let ng = misc[1];
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = aux[t * uni.n + i];
+        acts2[uni.off_a_final_normed + t * uni.n + i] = x * inv * w[ng_base + i];
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * VOCAB { return; }
+    let t = lane / VOCAB;
+    let k = lane % VOCAB;
+    let wo = misc[2];
+    let bo = misc[3];
+    var s: f32 = w[du(bo, D_SCRATCH_OFF) + k];
+    let base = du(wo, D_SCRATCH_OFF) + k * uni.n;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        s = s + w[base + j] * acts2[uni.off_a_final_normed + t * uni.n + j];
+    }
+    if uni.softcap == 1u {
+        s = parity_tanh_one(s / 30.0) * 30.0;
+    }
+    aux[uni.chunk * uni.n + t * VOCAB + k] = s;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = lid(gid);
+    if t >= uni.chunk { return; }
+    let base = uni.chunk * uni.n + t * VOCAB;
+    var mx: f32 = aux[base];
+    for (var k: u32 = 1u; k < VOCAB; k++) {
+        mx = max(mx, aux[base + k]);
+    }
+    var z: f32 = 0.0;
+    for (var k: u32 = 0u; k < VOCAB; k++) {
+        z = z + exp(aux[base + k] - mx);
+    }
+    let y = step_info[t * uni.step_words + 1u];
+    var ce: f32 = 0.0;
+    for (var k: u32 = 0u; k < VOCAB; k++) {
+        let pk = exp(aux[base + k] - mx) / z;
+        var jac: f32 = 1.0;
+        if uni.softcap == 1u {
+            let zz = aux[base + k] / 30.0;
+            jac = 1.0 - zz * zz;
+        }
+        var yv: f32 = 0.0;
+        if k == y { yv = 1.0; }
+        let r = (pk - yv) * jac;
+        acts2[uni.off_a_resid + t * VOCAB + k] = r;
+        if k == y {
+            ce = -log(max(pk, 1.17549435e-38));
+        }
+    }
+    out_buf[uni.off_ce + t] = ce;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_bwd_out(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let wo = misc[2];
+    let wo_base = du(wo, D_SCRATCH_OFF);
+    var d: f32 = 0.0;
+    for (var k: u32 = 0u; k < VOCAB; k++) {
+        d = d + w[wo_base + k * uni.n + i] * acts2[uni.off_a_resid + t * VOCAB + k];
+    }
+    scan_src[2u * (t * uni.n + i)] = d;
+    if lane == 0u {
+        cur[10] = uni.layers - 1u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_bwd_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = lid(gid);
+    if t >= uni.chunk { return; }
+    let inv = acts2[uni.off_a_final_inv + t];
+    let ng = misc[1];
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    var ssum: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        let x = aux[t * uni.n + j];
+        let dz = scan_src[2u * (t * uni.n + j)];
+        ssum = ssum + dz * x * w[ng_base + j];
+    }
+    let inv3 = inv * inv * inv;
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = aux[t * uni.n + i];
+        let dz = scan_src[2u * (t * uni.n + i)];
+        let d_y = inv * w[ng_base + i] * dz - inv3 * x / f32(uni.n) * ssum;
+        aux[t * uni.n + i] = d_y;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_out_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = lid(gid);
+    if i >= uni.n { return; }
+    let l = uni.layers - 1u;
+    let ng = misc[1];
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        let x = acts[uni.off_a_in + act_off(t, l, i)] + acts[uni.off_a_cell + act_off(t, l, i)];
+        let inv = acts2[uni.off_a_final_inv + t];
+        let dz = scan_src[2u * (t * uni.n + i)];
+        acc = acc + dz * x * inv;
+    }
+    g[ng_base + i] = g[ng_base + i] + acc;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_wout(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= VOCAB * uni.n { return; }
+    let k = lane / uni.n;
+    let i = lane % uni.n;
+    let wo = misc[2];
+    let base = du(wo, D_SCRATCH_OFF) + k * uni.n + i;
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        acc = acc + acts2[uni.off_a_resid + t * VOCAB + k]
+            * acts2[uni.off_a_final_normed + t * uni.n + i];
+    }
+    g[base] = g[base] + acc;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_bout(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = lid(gid);
+    if k >= VOCAB { return; }
+    let bo = misc[3];
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        acc = acc + acts2[uni.off_a_resid + t * VOCAB + k];
+    }
+    g[du(bo, D_SCRATCH_OFF) + k] = g[du(bo, D_SCRATCH_OFF) + k] + acc;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_bwd_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[10];
+    let k = uni.chunk - 1u - t;
+    var c: f32 = 1.0;
+    if k != 0u {
+        c = 1.0 - acts[uni.off_a_gate + act_off(t + 1u, l, i)];
+    }
+    let d = aux[t * uni.n + i];
+    let idx = 2u * (k * uni.n + i);
+    scan_src[idx] = c;
+    scan_src[idx + 1u] = d;
+    if lane == 0u {
+        cur[14] = 1u;
+        cur[1] = cur[10];
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_bwd_dnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[1];
+    let k = uni.chunk - 1u - t;
+    let r = scan_src[2u * (k * uni.n + i) + 1u];
+    let in_c = layer_tid(l, 0u);
+    let in_g = layer_tid(l, 1u);
+    let ic = du(in_c, D_SCRATCH_OFF);
+    let ig = du(in_g, D_SCRATCH_OFF);
+    var du_i: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        let rj = scan_src[2u * (k * uni.n + j) + 1u];
+        let cj = acts[uni.off_a_cand + act_off(t, l, j)];
+        let gj = acts[uni.off_a_gate + act_off(t, l, j)];
+        let hpj = acts[uni.off_a_hprev + act_off(t, l, j)];
+        let djdq = scan_ds_dq(rj, cj, gj, hpj);
+        du_i = du_i + w[ic + j * uni.n + i] * djdq.x + w[ig + j * uni.n + i] * djdq.y;
+    }
+    scan_dst[2u * (t * uni.n + i)] = du_i;
+    if t == 0u {
+        let gate = acts[uni.off_a_gate + act_off(t, l, i)];
+        d_hstate[l * uni.n + i] = r * (1.0 - gate);
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = lid(gid);
+    if t >= uni.chunk { return; }
+    let l = cur[1];
+    let inv = acts2[uni.off_a_inv + t * uni.layers + l];
+    let ng = layer_tid(l, 5u);
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    var ssum: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        let x = acts[uni.off_a_in + act_off(t, l, j)];
+        let du_j = scan_dst[2u * (t * uni.n + j)];
+        ssum = ssum + du_j * x * w[ng_base + j];
+    }
+    let inv3 = inv * inv * inv;
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        let x = acts[uni.off_a_in + act_off(t, l, i)];
+        let du_i = scan_dst[2u * (t * uni.n + i)];
+        let dx = inv * w[ng_base + i] * du_i - inv3 * x / f32(uni.n) * ssum;
+        aux[t * uni.n + i] = aux[t * uni.n + i] + dx;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grads(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.n * uni.n { return; }
+    let i = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[1];
+    let in_c = layer_tid(l, 0u);
+    let in_g = layer_tid(l, 1u);
+    let ic = du(in_c, D_SCRATCH_OFF);
+    let ig = du(in_g, D_SCRATCH_OFF);
+    var acc_c: f32 = 0.0;
+    var acc_g: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        let k = uni.chunk - 1u - t;
+        let r = scan_src[2u * (k * uni.n + i) + 1u];
+        let cand = acts[uni.off_a_cand + act_off(t, l, i)];
+        let gate = acts[uni.off_a_gate + act_off(t, l, i)];
+        let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
+        let dsdq = scan_ds_dq(r, cand, gate, hp);
+        let nv = acts[uni.off_a_normed + act_off(t, l, j)];
+        acc_c = acc_c + dsdq.x * nv;
+        acc_g = acc_g + dsdq.y * nv;
+    }
+    g[ic + i * uni.n + j] = g[ic + i * uni.n + j] + acc_c;
+    g[ig + i * uni.n + j] = g[ig + i * uni.n + j] + acc_g;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = lid(gid);
+    if i >= uni.n { return; }
+    let l = cur[1];
+    let bt = layer_tid(l, 4u);
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        let k = uni.chunk - 1u - t;
+        let r = scan_src[2u * (k * uni.n + i) + 1u];
+        let cand = acts[uni.off_a_cand + act_off(t, l, i)];
+        let gate = acts[uni.off_a_gate + act_off(t, l, i)];
+        let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
+        let dsdq = scan_ds_dq(r, cand, gate, hp);
+        acc = acc + dsdq.x + dsdq.y;
+    }
+    g[du(bt, D_SCRATCH_OFF) + i] = g[du(bt, D_SCRATCH_OFF) + i] + acc;
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = lid(gid);
+    if i >= uni.n { return; }
+    let l = cur[1];
+    let ng = layer_tid(l, 5u);
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        let du_i = scan_dst[2u * (t * uni.n + i)];
+        let x = acts[uni.off_a_in + act_off(t, l, i)];
+        let inv = acts2[uni.off_a_inv + t * uni.layers + l];
+        acc = acc + du_i * x * inv;
+    }
+    g[ng_base + i] = g[ng_base + i] + acc;
+    if i == 0u {
+        cur[10] = cur[1] - 1u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_scan_grad_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = lid(gid);
+    if i >= uni.n { return; }
+    let emb = misc[0];
+    let base = du(emb, D_SCRATCH_OFF);
+    for (var t: u32 = 0u; t < uni.chunk; t++) {
+        let x_t = step_info[t * uni.step_words];
+        g[base + i * VOCAB + x_t] = g[base + i * VOCAB + x_t] + aux[t * uni.n + i];
     }
 }

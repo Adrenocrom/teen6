@@ -35,4 +35,3 @@ pub fn h2_bigram(data: &[u8]) -> f64 {
     }
     h
 }
-

@@ -1,8 +1,8 @@
-use crate::config::CE_DECAY;
+use crate::config::{AdamFormat, CE_DECAY};
 use crate::gpu::engine::GpuEngine;
 use crate::gpu::Gpu;
 use crate::matter::Rung;
-use crate::model::{AdamMoments, Exec, Params, param_count};
+use crate::model::{param_count, AdamMoments, Exec, Params};
 use crate::state_matter::StateMatter;
 use crate::u::{ChaCha8, SplitMix64};
 
@@ -35,7 +35,14 @@ pub enum TrainFail {
 /// host_progress_line_format, so the wire format is a law, not an accident). The ETA is
 /// NAN when the measured rate is ≤ 0 or non-finite (the driver passes NAN then; the line
 /// renders `--:--:--`) — never a fake countdown.
-pub fn progress_line(t: u64, target: u64, ce: f32, ce_ema: f32, rate: f64, eta_secs: f64) -> String {
+pub fn progress_line(
+    t: u64,
+    target: u64,
+    ce: f32,
+    ce_ema: f32,
+    rate: f64,
+    eta_secs: f64,
+) -> String {
     // percentage = trained/total · 100 — the driver's t/target law; f64 (f32 would lose
     // precision past 2^24 tokens).
     let pct = t as f64 * 100.0 / target as f64;
@@ -54,7 +61,9 @@ pub fn progress_line(t: u64, target: u64, ce: f32, ce_ema: f32, rate: f64, eta_s
     )
 }
 
-pub fn train_stream_gpu(cfg: crate::config::TrainCfg) -> Result<crate::config::TrainReport, TrainFail> {
+pub fn train_stream_gpu(
+    cfg: crate::config::TrainCfg,
+) -> Result<crate::config::TrainReport, TrainFail> {
     train_stream_gpu_ex(cfg, crate::config::DeepOptions::default())
 }
 
@@ -76,10 +85,20 @@ pub fn train_stream_gpu_ex(
             deep.chunk
         )));
     }
+    if deep.adam_state == AdamFormat::Int8 && deep.layers == 1 {
+        return Err(TrainFail::Usage(
+            "--adam-state int8 requires --layers ≥ 2 (deep stack only)".to_string(),
+        ));
+    }
     if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
         return Err(TrainFail::Usage(
             "--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)"
                 .to_string(),
+        ));
+    }
+    if deep.scan && deep.layers == 1 {
+        return Err(TrainFail::Usage(
+            "--scan requires --layers ≥ 2 (the scan-compatible deep stack)".to_string(),
         ));
     }
     let Some(gpu) = pollster::block_on(Gpu::try_new()) else {
@@ -189,12 +208,16 @@ pub(crate) fn prune_snapshots(base: &str, keep: usize) {
     let mut snaps: Vec<(Option<u64>, String)> = Vec::new();
     let mut opts: Vec<(u64, String)> = Vec::new();
     for entry in rd.flatten() {
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         if !name.starts_with(file_name) {
             continue;
         }
         let tail = &name[file_name.len()..];
-        let Some(rest) = tail.strip_prefix(SUFFIX) else { continue };
+        let Some(rest) = tail.strip_prefix(SUFFIX) else {
+            continue;
+        };
         // W6: a `.opt` tail names the sidecar of a SAME-RANK snapshot — strip it
         // FIRST; the remainder parses exactly like the pre-W6 walk.
         let (sidecar, rest) = match rest.strip_suffix(".opt") {
@@ -412,7 +435,10 @@ pub fn resume_stream_start(stream_pos: u64, cap: u64) -> u64 {
 }
 
 pub(crate) fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
-    debug_assert!(t_abs >= 1, "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)");
+    debug_assert!(
+        t_abs >= 1,
+        "schedule_eta: the driver's step_index is 1-indexed (t0 + 1 + i)"
+    );
     if budget == 0 {
         // schedule off: constant — the pure-function arm the bit-identity law points at.
         return eta_peak;
@@ -503,7 +529,8 @@ fn train_run(
             "empty corpus: there is nothing to train on".to_string(),
         ));
     }
-    let cut: usize = ((corpus.len().max(2) as f64) * (1.0 - heldout_frac.clamp(0.0, 0.999999))) as usize;
+    let cut: usize =
+        ((corpus.len().max(2) as f64) * (1.0 - heldout_frac.clamp(0.0, 0.999999))) as usize;
     let cut = cut.min(corpus.len().saturating_sub(1)).max(1);
     let held_slice = &corpus[cut..];
     let h1 = crate::vbytes::h1_unigram(held_slice);
@@ -597,6 +624,12 @@ fn train_run(
             )));
         }
         let want_pc = param_count(r_params.nh) as usize;
+        if ckpt.q8.is_some() {
+            return Err(TrainFail::Load(
+                "resume: q8 Adam sidecar requires the deep stack (--layers ≥ 2 --adam-state int8)"
+                    .to_string(),
+            ));
+        }
         if ckpt.m.len() != want_pc || ckpt.v.len() != want_pc {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: moments {}·{} words != param_count({}) = {}",
@@ -625,13 +658,25 @@ fn train_run(
         }
         // the F-20 pre-gate on the EFFECTIVE (loaded) width — after the parse, before
         // any engine allocation at this width.
-        device_pregate(r_params.nh, r_params.slab, gpu.device.limits().max_buffer_size)?;
+        device_pregate(
+            r_params.nh,
+            r_params.slab,
+            gpu.device.limits().max_buffer_size,
+        )?;
         // F-A2 precedence: cfg.budget wins when set (> 0), else the stored B.
-        let budget_eff = if fresh_budget_cfg > 0 { fresh_budget_cfg } else { ckpt.budget };
+        let budget_eff = if fresh_budget_cfg > 0 {
+            fresh_budget_cfg
+        } else {
+            ckpt.budget
+        };
         (
             r_params,
             r_exec,
-            AdamMoments { m: ckpt.m, v: ckpt.v },
+            AdamMoments {
+                m: ckpt.m,
+                v: ckpt.v,
+                q8: None,
+            },
             ckpt.t,
             budget_eff,
             Some((ckpt.key, ckpt.stream_pos)),
@@ -676,7 +721,8 @@ fn train_run(
     // THE TOKEN-TARGET LAW: fresh → cap = corpus; resume → t0 + ADDITIONAL tokens
     // (the --max-tokens flag RESTARTS the count on resume, documented in the README:
     // the schedule (t, B) pair is absolute and unaffected by the additive budget).
-    let target: u64 = t0.checked_add((train_len.saturating_sub(t0 as usize) as u64).min(max_tokens))
+    let target: u64 = t0
+        .checked_add((train_len.saturating_sub(t0 as usize) as u64).min(max_tokens))
         .expect("teen6 train: resume target t0 + max_tokens overflows u64");
 
     // PROVENANCE CARRY-THROUGH law (E.3): on a resumed run, the artifact's s7
@@ -749,15 +795,21 @@ fn train_run(
     // draws. Beyond n ≈ 8.2k the flush shrinks (the ONLY way a flush stays inside one
     // u32 cycle) and cycles reseat more often; the per-row engine math is
     // flush-size-independent (the deferred log holds up to 128 rows ≥ any flush).
-    let cycle_flush: usize =
-        (((1u64 << 32) - 1) / (ge.params_count + ge.n as u64)).min(32).max(1) as usize;
+    let cycle_flush: usize = (((1u64 << 32) - 1) / (ge.params_count + ge.n as u64))
+        .min(32)
+        .max(1) as usize;
 
     while t < target {
         let flush = cycle_flush;
         let want = flush.min((target - t) as usize);
         let rows: u32 = want as u32;
         let xys: Vec<(u8, u8)> = (0..want)
-            .map(|i| (corpus[(t + i as u64) as usize], corpus[(t + i as u64 + 1) as usize]))
+            .map(|i| {
+                (
+                    corpus[(t + i as u64) as usize],
+                    corpus[(t + i as u64 + 1) as usize],
+                )
+            })
             .collect();
 
         // A1 STREAM-WINDOW LAW: the rngd buffer is `cap = param_count + n` words (the
@@ -822,7 +874,11 @@ fn train_run(
                 // (bootstrap bias ~1/(1−CE_DECAY) ≈ 200 rows, invisible at the
                 // 128-token tick cadence, and the progress line reports a real
                 // EMA instead of NaN for the whole run).
-                ce_ema = if ce_ema.is_nan() { ce } else { CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce };
+                ce_ema = if ce_ema.is_nan() {
+                    ce
+                } else {
+                    CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce
+                };
                 last_ce = ce;
                 let _ = i;
             };
@@ -859,14 +915,10 @@ fn train_run(
             } else {
                 f64::NAN
             };
-            eprint!("\r{}", progress_line(
-                tokens_now,
-                target,
-                last_ce,
-                ce_ema,
-                last_rate,
-                eta_secs,
-            ));
+            eprint!(
+                "\r{}",
+                progress_line(tokens_now, target, last_ce, ce_ema, last_rate, eta_secs,)
+            );
             last_tick_instant = std::time::Instant::now();
             last_tick_tokens = tokens_now;
         }
@@ -918,9 +970,9 @@ fn train_run(
                             ge.stream_pos,
                         );
                         match write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
-                            Err(e) => eprintln!(
-                                "snapshot sidecar write failed at {tokens_now}: {e}"
-                            ),
+                            Err(e) => {
+                                eprintln!("snapshot sidecar write failed at {tokens_now}: {e}")
+                            }
                             Ok(()) => {}
                         }
                         // F-15: the prune runs only AFTER a successful write — a failed
@@ -989,7 +1041,11 @@ fn train_run(
     // so dividing it by this session's wall time reports the prior session's work
     // as this session's throughput (the progress line already solved this with its
     // t0-seed law). Fresh runs have t0 = 0 and keep their exact value.
-    let tok_per_sec = if wall_secs > 0.0 { (target - t0) as f64 / wall_secs } else { 0.0 };
+    let tok_per_sec = if wall_secs > 0.0 {
+        (target - t0) as f64 / wall_secs
+    } else {
+        0.0
+    };
 
     Ok(crate::config::TrainReport {
         tokens: target,

@@ -42,6 +42,9 @@ pub struct DeepLayout {
     pub nh: usize,
     pub layers: usize,
     pub slab: usize,
+    /// Scan-compatible layout: recurrent slots are `usize::MAX` sentinels and
+    /// no recurrent tensor payloads are packed.
+    pub scan: bool,
     pub tensors: Vec<TensorDesc>,
     pub codes_words: usize,
     pub alpha_bytes: usize,
@@ -115,22 +118,127 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
     let mut alpha_bytes = 0usize;
     let mut scratch_off = 0usize;
     let embed_tid = push_tensor(
-        &mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off,
-        nh, VOCAB, slab, p.embed.rung, false,
+        &mut tensors,
+        &mut codes_words,
+        &mut alpha_bytes,
+        &mut scratch_off,
+        nh,
+        VOCAB,
+        slab,
+        p.embed.rung,
+        false,
     );
     let mut layer_tensors = Vec::with_capacity(p.layers);
     for blk in &p.blocks {
-        let in_c = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, nh, nh, slab, blk.w_in_c.rung, false);
-        let in_g = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, nh, nh, slab, blk.w_in_g.rung, false);
-        let rec_c = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, nh, nh, slab, blk.w_rec_c.rung, false);
-        let rec_g = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, nh, nh, slab, blk.w_rec_g.rung, false);
-        let b = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, 1, nh, slab, Rung::R0, false);
-        let ng = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, 1, nh, slab, Rung::R0, false);
+        let in_c = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            nh,
+            nh,
+            slab,
+            blk.w_in_c.rung,
+            false,
+        );
+        let in_g = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            nh,
+            nh,
+            slab,
+            blk.w_in_g.rung,
+            false,
+        );
+        // Scan mode omits the recurrent matrices; keep the six-slot layout
+        // with usize::MAX sentinels so the GPU side can detect absence.
+        let (rec_c, rec_g) = if p.scan {
+            (usize::MAX, usize::MAX)
+        } else {
+            (
+                push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    nh,
+                    nh,
+                    slab,
+                    blk.w_rec_c.rung,
+                    false,
+                ),
+                push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    nh,
+                    nh,
+                    slab,
+                    blk.w_rec_g.rung,
+                    false,
+                ),
+            )
+        };
+        let b = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            1,
+            nh,
+            slab,
+            Rung::R0,
+            false,
+        );
+        let ng = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            1,
+            nh,
+            slab,
+            Rung::R0,
+            false,
+        );
         layer_tensors.push([in_c, in_g, rec_c, rec_g, b, ng]);
     }
-    let out_norm_tid = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, 1, nh, slab, Rung::R0, false);
-    let w_out_tid = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, VOCAB, nh, slab, Rung::R0, true);
-    let b_out_tid = push_tensor(&mut tensors, &mut codes_words, &mut alpha_bytes, &mut scratch_off, 1, VOCAB, slab, Rung::R0, true);
+    let out_norm_tid = push_tensor(
+        &mut tensors,
+        &mut codes_words,
+        &mut alpha_bytes,
+        &mut scratch_off,
+        1,
+        nh,
+        slab,
+        Rung::R0,
+        false,
+    );
+    let w_out_tid = push_tensor(
+        &mut tensors,
+        &mut codes_words,
+        &mut alpha_bytes,
+        &mut scratch_off,
+        VOCAB,
+        nh,
+        slab,
+        Rung::R0,
+        true,
+    );
+    let b_out_tid = push_tensor(
+        &mut tensors,
+        &mut codes_words,
+        &mut alpha_bytes,
+        &mut scratch_off,
+        1,
+        VOCAB,
+        slab,
+        Rung::R0,
+        true,
+    );
     let mut row_map = Vec::new();
     for (tid, t) in tensors.iter().enumerate() {
         for r in 0..t.rows {
@@ -142,6 +250,7 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
         nh,
         layers: p.layers,
         slab,
+        scan: p.scan,
         tensors,
         codes_words,
         alpha_bytes,
@@ -177,12 +286,7 @@ pub fn desc_words(layout: &DeepLayout) -> Vec<u32> {
     out
 }
 
-fn pack_tensor_into(
-    t: &WTensor,
-    d: &TensorDesc,
-    codes: &mut [u32],
-    alpha: &mut [u8],
-) {
+fn pack_tensor_into(t: &WTensor, d: &TensorDesc, codes: &mut [u32], alpha: &mut [u8]) {
     let rl = row_len(t.rung, t.cols);
     let pad = rl & 1;
     for r in 0..t.rows {
@@ -200,27 +304,63 @@ fn pack_tensor_into(
     }
 }
 
-pub fn pack_params(p: &DeepParams, state: StateMatter, h_q_layers: &[Vec<u8>]) -> (PackedDeep, DeepLayout) {
+pub fn pack_params(
+    p: &DeepParams,
+    state: StateMatter,
+    h_q_layers: &[Vec<u8>],
+) -> (PackedDeep, DeepLayout) {
     let layout = build_layout(p);
     let mut codes = vec![0u32; layout.codes_words];
     let mut alpha = vec![0u8; layout.alpha_bytes];
-    pack_tensor_into(&p.embed, &layout.tensors[layout.embed_tid], &mut codes, &mut alpha);
+    pack_tensor_into(
+        &p.embed,
+        &layout.tensors[layout.embed_tid],
+        &mut codes,
+        &mut alpha,
+    );
     for (l, blk) in p.blocks.iter().enumerate() {
         let ids = layout.layer_tensors[l];
         pack_tensor_into(&blk.w_in_c, &layout.tensors[ids[0]], &mut codes, &mut alpha);
         pack_tensor_into(&blk.w_in_g, &layout.tensors[ids[1]], &mut codes, &mut alpha);
-        pack_tensor_into(&blk.w_rec_c, &layout.tensors[ids[2]], &mut codes, &mut alpha);
-        pack_tensor_into(&blk.w_rec_g, &layout.tensors[ids[3]], &mut codes, &mut alpha);
+        if !layout.scan {
+            pack_tensor_into(
+                &blk.w_rec_c,
+                &layout.tensors[ids[2]],
+                &mut codes,
+                &mut alpha,
+            );
+            pack_tensor_into(
+                &blk.w_rec_g,
+                &layout.tensors[ids[3]],
+                &mut codes,
+                &mut alpha,
+            );
+        }
         let bt = u16_tensor(p.nh, p.slab, &blk.b);
         pack_tensor_into(&bt, &layout.tensors[ids[4]], &mut codes, &mut alpha);
         let nt = u16_tensor(p.nh, p.slab, &blk.norm_g);
         pack_tensor_into(&nt, &layout.tensors[ids[5]], &mut codes, &mut alpha);
     }
     let ot = u16_tensor(p.nh, p.slab, &p.out_norm_g);
-    pack_tensor_into(&ot, &layout.tensors[layout.out_norm_tid], &mut codes, &mut alpha);
-    pack_tensor_into(&p.w_out, &layout.tensors[layout.w_out_tid], &mut codes, &mut alpha);
+    pack_tensor_into(
+        &ot,
+        &layout.tensors[layout.out_norm_tid],
+        &mut codes,
+        &mut alpha,
+    );
+    pack_tensor_into(
+        &p.w_out,
+        &layout.tensors[layout.w_out_tid],
+        &mut codes,
+        &mut alpha,
+    );
     let bot = u16_tensor(VOCAB, p.slab, &p.b_out);
-    pack_tensor_into(&bot, &layout.tensors[layout.b_out_tid], &mut codes, &mut alpha);
+    pack_tensor_into(
+        &bot,
+        &layout.tensors[layout.b_out_tid],
+        &mut codes,
+        &mut alpha,
+    );
     let mut state_bytes = Vec::new();
     if state != StateMatter::Fp32 {
         for hq in h_q_layers {
@@ -241,7 +381,8 @@ pub fn pack_params(p: &DeepParams, state: StateMatter, h_q_layers: &[Vec<u8>]) -
 fn unpack_tensor(t: &mut WTensor, d: &TensorDesc, codes: &[u32], alpha: &[u8]) {
     let rl = row_len(t.rung, t.cols);
     for r in 0..t.rows {
-        let src_words = &codes[d.code_word_off + r * d.row_words..d.code_word_off + (r + 1) * d.row_words];
+        let src_words =
+            &codes[d.code_word_off + r * d.row_words..d.code_word_off + (r + 1) * d.row_words];
         let bytes = super::pack::bytes_word::unpack_bytes_le(src_words, rl);
         t.codes[r * rl..(r + 1) * rl].copy_from_slice(&bytes);
         let a_base = d.alpha_byte_off + r * t.nslab;
@@ -267,13 +408,20 @@ pub fn unpack_params(
 ) -> (DeepParams, Vec<Vec<u8>>) {
     let alpha = super::pack::bytes_word::unpack_bytes_le(alpha_words, layout.alpha_bytes);
     let mut p = template.clone();
-    unpack_tensor(&mut p.embed, &layout.tensors[layout.embed_tid], codes, &alpha);
+    unpack_tensor(
+        &mut p.embed,
+        &layout.tensors[layout.embed_tid],
+        codes,
+        &alpha,
+    );
     for (l, blk) in p.blocks.iter_mut().enumerate() {
         let ids = layout.layer_tensors[l];
         unpack_tensor(&mut blk.w_in_c, &layout.tensors[ids[0]], codes, &alpha);
         unpack_tensor(&mut blk.w_in_g, &layout.tensors[ids[1]], codes, &alpha);
-        unpack_tensor(&mut blk.w_rec_c, &layout.tensors[ids[2]], codes, &alpha);
-        unpack_tensor(&mut blk.w_rec_g, &layout.tensors[ids[3]], codes, &alpha);
+        if !layout.scan {
+            unpack_tensor(&mut blk.w_rec_c, &layout.tensors[ids[2]], codes, &alpha);
+            unpack_tensor(&mut blk.w_rec_g, &layout.tensors[ids[3]], codes, &alpha);
+        }
         let mut bt = WTensor::new(1, p.nh, p.slab, Rung::R0);
         unpack_tensor(&mut bt, &layout.tensors[ids[4]], codes, &alpha);
         blk.b = read_u16_tensor(&bt);
@@ -284,14 +432,21 @@ pub fn unpack_params(
     let mut ot = WTensor::new(1, p.nh, p.slab, Rung::R0);
     unpack_tensor(&mut ot, &layout.tensors[layout.out_norm_tid], codes, &alpha);
     p.out_norm_g = read_u16_tensor(&ot);
-    unpack_tensor(&mut p.w_out, &layout.tensors[layout.w_out_tid], codes, &alpha);
+    unpack_tensor(
+        &mut p.w_out,
+        &layout.tensors[layout.w_out_tid],
+        codes,
+        &alpha,
+    );
     let mut bot = WTensor::new(1, VOCAB, p.slab, Rung::R0);
     unpack_tensor(&mut bot, &layout.tensors[layout.b_out_tid], codes, &alpha);
     p.b_out = read_u16_tensor(&bot);
     let state_len = match state {
         StateMatter::Fp32 => 0,
         StateMatter::Fp16Sr => 2 * p.nh,
-        StateMatter::Int8Sr => p.nh + (p.nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB,
+        StateMatter::Int8Sr => {
+            p.nh + (p.nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
+        }
     };
     let state_bytes = super::pack::bytes_word::unpack_bytes_le(state_words, state_len * p.layers);
     let mut h_q_layers = Vec::with_capacity(p.layers);

@@ -44,7 +44,12 @@ pub fn bootstrap(params: &Params, prompt: &[u8], warm_h: Option<Vec<f32>>) -> Ve
     h
 }
 
-fn sample_logits(logits: &mut [f32], temp: Option<f32>, gen_rng: &mut ChaCha8, mask: &Utf8Mask) -> u8 {
+fn sample_logits(
+    logits: &mut [f32],
+    temp: Option<f32>,
+    gen_rng: &mut ChaCha8,
+    mask: &Utf8Mask,
+) -> u8 {
     mask.apply(logits);
     if let Some(t) = temp {
         let inv = 1.0 / t;
@@ -81,7 +86,14 @@ fn sample_logits(logits: &mut [f32], temp: Option<f32>, gen_rng: &mut ChaCha8, m
     }
 }
 
-pub fn sample_byte(params: &Params, h: &[f32], gen_softcap: bool, temp: Option<f32>, gen_rng: &mut ChaCha8, mask: &Utf8Mask) -> u8 {
+pub fn sample_byte(
+    params: &Params,
+    h: &[f32],
+    gen_softcap: bool,
+    temp: Option<f32>,
+    gen_rng: &mut ChaCha8,
+    mask: &Utf8Mask,
+) -> u8 {
     let n = params.nh;
     let mut logits = vec![0.0f32; 256];
     for r in 0..256 {
@@ -173,7 +185,14 @@ pub fn deep_generate_warm(
     deep_generate_inner(p, Some(warm_states), prompt, n, gen_softcap, temp, gen_seed)
 }
 
-pub fn generate(params: &Params, prompt: &[u8], n: usize, gen_softcap: bool, temp: Option<f32>, gen_seed: u64) -> Vec<u8> {
+pub fn generate(
+    params: &Params,
+    prompt: &[u8],
+    n: usize,
+    gen_softcap: bool,
+    temp: Option<f32>,
+    gen_seed: u64,
+) -> Vec<u8> {
     let mut h = bootstrap(params, prompt, None);
     let mut mask = Utf8Mask::new();
     for &b in prompt {
@@ -190,7 +209,15 @@ pub fn generate(params: &Params, prompt: &[u8], n: usize, gen_softcap: bool, tem
     out
 }
 
-pub fn generate_warm(params: &Params, warm_h: Vec<f32>, prompt: &[u8], n: usize, gen_softcap: bool, temp: Option<f32>, gen_seed: u64) -> Vec<u8> {
+pub fn generate_warm(
+    params: &Params,
+    warm_h: Vec<f32>,
+    prompt: &[u8],
+    n: usize,
+    gen_softcap: bool,
+    temp: Option<f32>,
+    gen_seed: u64,
+) -> Vec<u8> {
     let mut h = bootstrap(params, prompt, Some(warm_h));
     let mut mask = Utf8Mask::new();
     for &b in prompt {

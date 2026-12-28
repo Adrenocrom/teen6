@@ -1,9 +1,9 @@
-pub mod pack;
-pub mod deep_pack;
-pub mod engine;
-pub mod deep_engine;
 pub mod deep_driver;
+pub mod deep_engine;
+pub mod deep_pack;
 pub mod driver;
+pub mod engine;
+pub mod pack;
 
 pub use pack::{build_layout, unpack_param_bytes, Layout, Packed};
 
@@ -12,10 +12,14 @@ pub mod shaders {
     pub const CODEC_LIB_WGSL: &str = include_str!("shaders/codec_lib.wgsl");
     pub const ENGINE_WGSL: &str = include_str!("shaders/engine.wgsl");
     pub const DEEP_WGSL: &str = include_str!("shaders/deep.wgsl");
-    pub const ENGINE_MODULE_WGSL: &str =
-        concat!(include_str!("shaders/codec_lib.wgsl"), include_str!("shaders/engine.wgsl"));
-    pub const DEEP_MODULE_WGSL: &str =
-        concat!(include_str!("shaders/codec_lib.wgsl"), include_str!("shaders/deep.wgsl"));
+    pub const ENGINE_MODULE_WGSL: &str = concat!(
+        include_str!("shaders/codec_lib.wgsl"),
+        include_str!("shaders/engine.wgsl")
+    );
+    pub const DEEP_MODULE_WGSL: &str = concat!(
+        include_str!("shaders/codec_lib.wgsl"),
+        include_str!("shaders/deep.wgsl")
+    );
 }
 
 use wgpu::util::DeviceExt;
@@ -63,8 +67,9 @@ impl Gpu {
             return None;
         }
         let mut limits = adapter_limits;
-        limits.max_storage_buffers_per_shader_stage =
-            limits.max_storage_buffers_per_shader_stage.max(ENGINE_STORAGE_BUFFERS);
+        limits.max_storage_buffers_per_shader_stage = limits
+            .max_storage_buffers_per_shader_stage
+            .max(ENGINE_STORAGE_BUFFERS);
         let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("teen6-gpu"),
@@ -85,7 +90,12 @@ impl Gpu {
         device.on_uncaptured_error(std::sync::Arc::new(|e| {
             panic!("gpu: uncaptured wgpu error (fail-fast, G-T1): {e}");
         }));
-        Some(Gpu { device, queue, info, staging: std::sync::Mutex::new(None) })
+        Some(Gpu {
+            device,
+            queue,
+            info,
+            staging: std::sync::Mutex::new(None),
+        })
     }
 
     /// Little-endian u32 byte encoding, shared by both buffer builders (F-25): the
@@ -227,9 +237,11 @@ impl Gpu {
             }
             let pass_bytes = (slots.iter().map(|&(_, _, cw)| cw).sum::<usize>() * 4) as u64;
             // ONE encoder per pass; ALL chunk copies enqueued; ONE submit.
-            let mut enc = self.device.create_command_encoder(
-                &wgpu::CommandEncoderDescriptor { label: Some("readback.f4") },
-            );
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("readback.f4"),
+                });
             let mut slot_word_base: usize = 0;
             for &(r, start, cw) in slots.iter() {
                 let src = ranges[r].0;
@@ -260,8 +272,7 @@ impl Gpu {
             for &(r, start, cw) in slots.iter() {
                 let out = &mut *ranges[r].3;
                 for j in 0..cw {
-                    let b = &view
-                        [(slot_word_base + j) * 4..(slot_word_base + j) * 4 + 4];
+                    let b = &view[(slot_word_base + j) * 4..(slot_word_base + j) * 4 + 4];
                     out[start + j] = u32::from_le_bytes(b.try_into().unwrap());
                 }
                 slot_word_base += cw;
@@ -380,7 +391,14 @@ impl RngPipeline {
         RngPipeline { pipeline, bgl }
     }
 
-    pub fn dispatch(&self, gpu: &Gpu, key: &[u32; 8], draw_start: u64, count: u32, out_buf: &wgpu::Buffer) {
+    pub fn dispatch(
+        &self,
+        gpu: &Gpu,
+        key: &[u32; 8],
+        draw_start: u64,
+        count: u32,
+        out_buf: &wgpu::Buffer,
+    ) {
         // S-8.3 THE EMPTY-WINDOW NO-OP: count == 0 has no in-window draw, and the
         // last_block arithmetic below would underflow at draw_start == 0. The WGSL
         // side already carries the matching guard; keep the host mirror total.
@@ -400,9 +418,7 @@ impl RngPipeline {
         // slice loop in rng.wgsl main covers the remaining blocks in chunk-passes of
         // S·16 blocks (the loop's `my_first_draw ≥ win_end` return IS the exit).
         let m = gpu.device.limits().max_compute_workgroups_per_dimension as u64;
-        let s: u32 = m
-            .min(u64::from(n_blocks).div_ceil(16))
-            .max(1) as u32;
+        let s: u32 = m.min(u64::from(n_blocks).div_ceil(16)).max(1) as u32;
         let ub = [draw_start as u32, count, s, 0]; // uni.w2 = s (the SLICE-SPAN law)
         let uni_buf = gpu.uniform_words_buffer(&ub, "k_rng.uni");
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -425,7 +441,9 @@ impl RngPipeline {
         });
         let mut enc = gpu
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("k_rng.enc") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("k_rng.enc"),
+            });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("k_rng.pass"),
@@ -500,7 +518,9 @@ impl EnginePipelines {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("engine.module (codec_lib + engine.wgsl)"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::ENGINE_MODULE_WGSL)),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                    shaders::ENGINE_MODULE_WGSL,
+                )),
             });
         let mut entries = Vec::with_capacity(ENGINE_STORAGE_BUFFERS as usize + 1);
         for b in 0..30u32 {
@@ -586,7 +606,10 @@ impl EnginePipelines {
             // silently shadow its slot; the old HashMap built would have been
             // overwritten. Fail fast at construction instead.
             let prev = index.insert(entry, slot);
-            assert!(prev.is_none(), "engine: duplicate ENTRY_POINTS entry {entry}");
+            assert!(
+                prev.is_none(),
+                "engine: duplicate ENTRY_POINTS entry {entry}"
+            );
             pipes.push(pipe);
         }
         EnginePipelines { pipes, index, bgl }

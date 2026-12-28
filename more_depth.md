@@ -102,3 +102,10 @@ Um das teen6-Prinzip (keine fp32-Mastergewichte, WGSL, Byte-Ebene) auf große Mo
 Fazit
 
 Auf Byte-für-Byte-Basis skaliert teen6 nicht über kleine bis mittlere Modelle hinaus, weil die Speicherbandbreite der GPU jedes einzelne Byte ausbremst. Als Chunked-minGRU mit Stochastic Rounding (Updates alle 64–512 Bytes) skaliert das Konzept jedoch hervorragend bis in den Bereich von mehreren hundert Millionen Parametern – bei einem Bruchteil des VRAM-Verbrauchs klassischer PyTorch/CUDA-Setups.
+
+---
+
+**Implementierungsstand (2026-12-28):** Zwei der oben genannten Skalierungspunkte sind umgesetzt:
+
+- **Exakter paralleler Präfix-Scan pro Chunk** über `--scan` (Deep-Stack, `--layers ≥ 2`). Caveat: Exakt ist der Scan nur für die input-only-Variante, bei der Kandidat und Gate keine rekurrenten Matrizen besitzen; der historische rekurrente minGRU bleibt der Default (`--scan` aus).
+- **8-Bit-Adam** über `--adam-state int8` (nur Deep-Stack): block-skaliert mit 64 Parametern pro Block, einer f32-Skala je Moment und Block, signed int8 `m` / unsigned u8 `v` und stochastischem Runden; Sidecar v2. `--adam-state fp32` bleibt der Default.

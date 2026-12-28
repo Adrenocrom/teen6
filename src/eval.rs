@@ -37,9 +37,13 @@ pub fn deep_forward(p: &DeepParams, states: &[Vec<f32>], x_t: u8) -> (Vec<Vec<f3
                 s += blk.w_in_c.dequant(i, j) * normed[j];
                 ga += blk.w_in_g.dequant(i, j) * normed[j];
             }
-            for j in 0..n {
-                s += blk.w_rec_c.dequant(i, j) * h_prev[j];
-                ga += blk.w_rec_g.dequant(i, j) * h_prev[j];
+            // Scan-compatible variant: candidate and gate are input-only, so
+            // the recurrent matmuls are omitted (exact parallel prefix scan).
+            if !p.scan {
+                for (j, &hp) in h_prev.iter().enumerate().take(n) {
+                    s += blk.w_rec_c.dequant(i, j) * hp;
+                    ga += blk.w_rec_g.dequant(i, j) * hp;
+                }
             }
             let cand = (crate::config::GAMMA_CAND * s).tanh();
             let gate = crate::u::sigmoid(ga);
@@ -76,7 +80,7 @@ pub fn ce_from_logits(logits: &[f32], y: u8) -> f32 {
     for &v in &e {
         z += v;
     }
-    -((e[y as usize] / z)).max(f32::EPSILON).ln()
+    -(e[y as usize] / z).max(f32::EPSILON).ln()
 }
 
 pub fn deep_forward_ce(p: &DeepParams, states: &[Vec<f32>], x_t: u8, x_t1: u8) -> f32 {
@@ -107,8 +111,19 @@ pub fn deep_eval_slice_tick(
             ce_n += 1;
         }
     }
-    let ce = if ce_n > 0 { (ce_sum / ce_n as f64) as f32 } else { f32::NAN };
-    (EvalTick { tick: 0, ce, delta1: ce - h1 as f32 }, states)
+    let ce = if ce_n > 0 {
+        (ce_sum / ce_n as f64) as f32
+    } else {
+        f32::NAN
+    };
+    (
+        EvalTick {
+            tick: 0,
+            ce,
+            delta1: ce - h1 as f32,
+        },
+        states,
+    )
 }
 
 pub fn deep_heldout_protocol(
@@ -131,7 +146,6 @@ pub fn deep_heldout_protocol(
     }
     out
 }
-
 
 #[derive(Clone, Copy)]
 pub struct EvalTick {
@@ -187,7 +201,7 @@ pub fn forward_ce(params: &Params, h: &[f32], x_t: u8, x_t1: u8) -> f32 {
     for &v in &e {
         z += v;
     }
-    -((e[x_t1 as usize] / z)).max(f32::EPSILON).ln()
+    -(e[x_t1 as usize] / z).max(f32::EPSILON).ln()
 }
 
 pub fn next_state(params: &Params, h: &[f32], x_t: u8) -> Vec<f32> {
@@ -220,25 +234,53 @@ fn onehot_of(x: u8, oh: &mut [f32]) {
     oh[x as usize] = 1.0;
 }
 
-pub fn eval_slice_tick(params: &Params, held_out: &[u8], start: usize, weval: usize, h_in: &[f32], h1: f64) -> (EvalTick, Vec<f32>) {
+pub fn eval_slice_tick(
+    params: &Params,
+    held_out: &[u8],
+    start: usize,
+    weval: usize,
+    h_in: &[f32],
+    h1: f64,
+) -> (EvalTick, Vec<f32>) {
     let burn = 1usize << 12;
     let end = (start + weval).min(held_out.len());
     let mut h = h_in.to_vec();
     let mut ce_sum = 0.0f64;
     let mut ce_n = 0usize;
     for k in start..end {
-        let ce = forward_ce(params, &h, held_out[k], held_out.get(k + 1).copied().unwrap_or(held_out[k]));
+        let ce = forward_ce(
+            params,
+            &h,
+            held_out[k],
+            held_out.get(k + 1).copied().unwrap_or(held_out[k]),
+        );
         h = next_state(params, &h, held_out[k]);
         if k >= burn {
             ce_sum += ce as f64;
             ce_n += 1;
         }
     }
-    let ce = if ce_n > 0 { (ce_sum / ce_n as f64) as f32 } else { f32::NAN };
-    (EvalTick { tick: 0, ce, delta1: ce - h1 as f32 }, h)
+    let ce = if ce_n > 0 {
+        (ce_sum / ce_n as f64) as f32
+    } else {
+        f32::NAN
+    };
+    (
+        EvalTick {
+            tick: 0,
+            ce,
+            delta1: ce - h1 as f32,
+        },
+        h,
+    )
 }
 
-pub fn heldout_protocol(params: &Params, held_out: &[u8], eval_shift: u32, h1: f64) -> Vec<EvalTick> {
+pub fn heldout_protocol(
+    params: &Params,
+    held_out: &[u8],
+    eval_shift: u32,
+    h1: f64,
+) -> Vec<EvalTick> {
     let weval = 1usize << eval_shift;
     let mut h = vec![0.0f32; params.nh];
     let mut out = Vec::new();

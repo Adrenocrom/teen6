@@ -1,4 +1,4 @@
-use crate::u::{f16_to_f32, ChaCha8, fp8_e4m3_decode, fp8_e4m3_encode};
+use crate::u::{f16_to_f32, fp8_e4m3_decode, fp8_e4m3_encode, ChaCha8};
 
 pub const STATE_SLAB: usize = 64;
 
@@ -23,7 +23,11 @@ pub fn state_writeback(h: &[f32], matter: StateMatter, rng: &mut ChaCha8) -> (Ve
                 err2 += ((v - d) * (v - d)) as f64;
                 norm2 += (v * v) as f64;
             }
-            let rel = if norm2 > 0.0 { (err2.sqrt() / norm2.sqrt()) as f32 } else { 0.0 };
+            let rel = if norm2 > 0.0 {
+                (err2.sqrt() / norm2.sqrt()) as f32
+            } else {
+                0.0
+            };
             (bytes, rel)
         }
         StateMatter::Int8Sr => {
@@ -67,7 +71,11 @@ pub fn state_writeback(h: &[f32], matter: StateMatter, rng: &mut ChaCha8) -> (Ve
                 bytes.push(c as u8);
             }
             bytes.extend_from_slice(&alphas);
-            let rel = if norm2 > 0.0 { (err2.sqrt() / norm2.sqrt()) as f32 } else { 0.0 };
+            let rel = if norm2 > 0.0 {
+                (err2.sqrt() / norm2.sqrt()) as f32
+            } else {
+                0.0
+            };
             (bytes, rel)
         }
     }

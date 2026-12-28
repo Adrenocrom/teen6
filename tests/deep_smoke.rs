@@ -26,7 +26,8 @@ fn deep_host_forward_and_save_roundtrip() {
     exec.h_layers = vec![vec![0.0; nh]; layers];
     exec.h_q_layers = vec![Vec::new(); layers];
     let states = vec![vec![0.0f32; nh]; layers];
-    let (new_states, logits) = teen6::eval::deep_forward(params.deep.as_ref().unwrap(), &states, b'a');
+    let (new_states, logits) =
+        teen6::eval::deep_forward(params.deep.as_ref().unwrap(), &states, b'a');
     assert_eq!(new_states.len(), layers);
     assert_eq!(logits.len(), 256);
     assert!(logits.iter().all(|v| v.is_finite()));
@@ -80,7 +81,8 @@ fn deep_gpu_forward_matches_host() {
         ces[0]
     );
     let mut h_w = Vec::new();
-    eng.gpu.read_ranges(&mut [(&eng.b_h_state, 0, layers * nh, &mut h_w)]);
+    eng.gpu
+        .read_ranges(&mut [(&eng.b_h_state, 0, layers * nh, &mut h_w)]);
     let mut max_dh: f32 = 0.0;
     for l in 0..layers {
         for i in 0..nh {
@@ -104,7 +106,14 @@ fn tmp_path(tag: &str) -> std::path::PathBuf {
     p
 }
 
-fn train_cfg(source: &std::path::Path, save: &std::path::Path, layers: usize, chunk: usize, mixed: bool, max_tokens: u64) -> (teen6::config::TrainCfg, teen6::config::DeepOptions) {
+fn train_cfg(
+    source: &std::path::Path,
+    save: &std::path::Path,
+    layers: usize,
+    chunk: usize,
+    mixed: bool,
+    max_tokens: u64,
+) -> (teen6::config::TrainCfg, teen6::config::DeepOptions) {
     (
         teen6::config::TrainCfg {
             source: source.to_string_lossy().into_owned(),
@@ -131,6 +140,8 @@ fn train_cfg(source: &std::path::Path, save: &std::path::Path, layers: usize, ch
             layers,
             chunk,
             mixed_rungs: mixed,
+            adam_state: teen6::config::AdamFormat::Fp32,
+            scan: false,
         },
     )
 }
@@ -204,13 +215,20 @@ fn deep_gpu_learning_reduces_ce() {
     let mut eng = DeepGpuEngine::new(gpu, &params, &exec, &adam, &mut rng, 1);
     let mut ces = Vec::new();
     for step in 0..200u64 {
-        let (x, y) = if step % 2 == 0 { (b'a', b'b') } else { (b'b', b'a') };
+        let (x, y) = if step % 2 == 0 {
+            (b'a', b'b')
+        } else {
+            (b'b', b'a')
+        };
         ces.push(eng.step_chunk(&[(x, y)], 1e-2, 10.0, true, step + 1)[0]);
     }
     let first: f32 = ces[..20].iter().sum::<f32>() / 20.0;
     let last: f32 = ces[180..].iter().sum::<f32>() / 20.0;
     eprintln!("online CE first {first} last {last}");
-    assert!(last < first * 0.9, "online CE did not fall: {first} -> {last}");
+    assert!(
+        last < first * 0.9,
+        "online CE did not fall: {first} -> {last}"
+    );
 }
 
 #[test]
@@ -235,14 +253,21 @@ fn deep_gpu_chunked_learning_reduces_ce() {
         let mut xys = Vec::new();
         for k in 0..4u64 {
             let step = c * 4 + k;
-            xys.push(if step % 2 == 0 { (b'a', b'b') } else { (b'b', b'a') });
+            xys.push(if step % 2 == 0 {
+                (b'a', b'b')
+            } else {
+                (b'b', b'a')
+            });
         }
         ces.extend(eng.step_chunk(&xys, 1e-2, 10.0, true, c * 4 + 4));
     }
     let first: f32 = ces[..20].iter().sum::<f32>() / 20.0;
     let last: f32 = ces[ces.len() - 20..].iter().sum::<f32>() / 20.0;
     eprintln!("chunked CE first {first} last {last}");
-    assert!(last < first * 0.9, "chunked CE did not fall: {first} -> {last}");
+    assert!(
+        last < first * 0.9,
+        "chunked CE did not fall: {first} -> {last}"
+    );
 }
 
 fn state_len_of(state: teen6::state_matter::StateMatter, nh: usize) -> usize {
@@ -397,7 +422,10 @@ fn legacy_still_roundtrips() {
     let (params, exec, meta) = savefile::load(&bytes).unwrap();
     assert_eq!(params.layers, 1);
     assert!(params.deep.is_none());
-    assert_eq!(bytes.len() as u64, savefile::model_len(&params, &exec, &meta));
+    assert_eq!(
+        bytes.len() as u64,
+        savefile::model_len(&params, &exec, &meta)
+    );
     let bytes2 = savefile::save(&params, &exec, &meta);
     assert_eq!(bytes, bytes2, "legacy save/load/save is not byte-identical");
     let _ = std::fs::remove_file(&src);
@@ -424,7 +452,10 @@ fn deep_gpu_smoke() {
     let mut eng = DeepGpuEngine::new(gpu, &params, &exec, &adam, &mut rng, 2);
     let ces = eng.step_chunk(&[(b'a', b'b'), (b'b', b'c')], 1e-3, 100.0, true, 1);
     assert_eq!(ces.len(), 2);
-    assert!(ces.iter().all(|c| c.is_finite() && *c > 0.0), "ces = {ces:?}");
+    assert!(
+        ces.iter().all(|c| c.is_finite() && *c > 0.0),
+        "ces = {ces:?}"
+    );
     let mut adam2 = AdamMoments::new(params.param_count());
     let (p2, e2) = eng.sync_to_host(&mut adam2);
     assert_eq!(p2.layers, layers);
