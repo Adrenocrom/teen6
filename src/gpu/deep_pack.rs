@@ -1,11 +1,3 @@
-//! Deep-stack parameter packing (more_depth.md).
-//!
-//! The deep model owns a flat list of tensors: the byte embedding, then per
-//! block {w_in_c, w_in_g, w_rec_c, w_rec_g, b, norm_g}, then the final norm,
-//! output head and output bias. Every tensor has its own rung (the mixed-rung
-//! law), so the layout is descriptor-driven rather than the legacy fixed
-//! 7-family shape. `desc` is uploaded verbatim to the device; `row_map` gives
-//! one (tensor, row) pair per global row for the row-parallel kernels.
 
 use crate::matter::{row_len, Rung, WTensor, VOCAB};
 use crate::model::{DeepParams, Params};
@@ -42,8 +34,6 @@ pub struct DeepLayout {
     pub nh: usize,
     pub layers: usize,
     pub slab: usize,
-    /// Scan-compatible layout: recurrent slots are `usize::MAX` sentinels and
-    /// no recurrent tensor payloads are packed.
     pub scan: bool,
     pub tensors: Vec<TensorDesc>,
     pub codes_words: usize,
@@ -152,8 +142,6 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
             blk.w_in_g.rung,
             false,
         );
-        // Scan mode omits the recurrent matrices; keep the six-slot layout
-        // with usize::MAX sentinels so the GPU side can detect absence.
         let (rec_c, rec_g) = if p.scan {
             (usize::MAX, usize::MAX)
         } else {
@@ -456,7 +444,6 @@ pub fn unpack_params(
     (p, h_q_layers)
 }
 
-/// Convenience for the driver's pre-gate: the deep parameter count.
 pub fn deep_param_count_of(params: &Params) -> u64 {
     match &params.deep {
         Some(d) => d.param_count(),

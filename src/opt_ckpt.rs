@@ -6,9 +6,7 @@ pub const MAGIC: &[u8; 8] = b"TEENVOPT";
 pub const SECTION_IDS: [u32; 4] = [1, 2, 3, 4];
 pub const SECTION_IDS_Q8: [u32; 4] = [1, 4, 5, 6];
 
-/// Section-1 `adam_format` tag for the block-scaled 8-bit Adam payload.
 pub const ADAM_FORMAT_Q8: u64 = 1;
-/// Section-1 `scale_format` tag: one plain f32 scale per block.
 pub const Q8_SCALE_FORMAT: u64 = 0;
 
 pub struct OptCkpt {
@@ -18,8 +16,6 @@ pub struct OptCkpt {
     pub slab: usize,
     pub m: Vec<f32>,
     pub v: Vec<f32>,
-    /// `Some` for a v2 q8 sidecar (then `m`/`v` are empty); `None` for the
-    /// historical v1 fp32 sidecar.
     pub q8: Option<Q8AdamMoments>,
     pub key: [u32; 8],
     pub stream_pos: u64,
@@ -78,7 +74,6 @@ pub fn ckpt_len(pc: u64) -> u64 {
     8 + (20 + 40) + 2 * (20 + 8 + 4 * pc) + (20 + 8 + 32 + 8) + 4
 }
 
-/// Exact byte length of a v2 q8 sidecar for `pc` parameters.
 pub fn ckpt_len_q8(pc: u64) -> u64 {
     let nb = pc.div_ceil(ADAM_Q8_BLOCK as u64);
     220 + 136 * nb
@@ -146,7 +141,6 @@ pub fn save(
     out
 }
 
-/// Write a v2 q8 sidecar (sections 1, 4, 5, 6).
 pub fn save_q8(
     t: u64,
     budget: u64,
@@ -188,8 +182,6 @@ pub fn save_q8(
     out
 }
 
-/// Dispatch to the fp32 (`save`) or q8 (`save_q8`) writer based on the
-/// active representation in `adam`.
 pub fn save_moments(
     t: u64,
     budget: u64,
@@ -333,8 +325,6 @@ pub fn load(bytes: &[u8]) -> Result<OptCkpt, OptError> {
         cur = bend;
     }
 
-    // The section-1 version selects the sidecar generation. It must be read
-    // before the generation-specific section set / header length is enforced.
     let h1 = section_span(bytes, &sections, 1)?;
     let version = rd_u64c(h1, 0)?;
     match version {

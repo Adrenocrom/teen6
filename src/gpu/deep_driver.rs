@@ -1,10 +1,3 @@
-//! Deep-stack training driver (more_depth.md).
-//!
-//! Selected by `train_stream_gpu` when the model has more than one minGRU
-//! block. The legacy one-layer driver is untouched; this file mirrors its
-//! run-length/carve/snapshot/resume laws for the deep engine, with the one
-//! semantic change the chunk idea requires: one Adam/SR update per BPTT chunk
-//! of `--chunk` bytes instead of one per byte.
 
 use crate::config::{
     AdamFormat, DeepOptions, MatterRung, StateRung, TrainCfg, TrainReport, CE_DECAY,
@@ -21,9 +14,6 @@ use crate::model::{
 use crate::state_matter::StateMatter;
 use crate::u::{ChaCha8, SplitMix64};
 
-/// Per-buffer Adam-state bytes for the requested representation: fp32 stores
-/// one f32 per parameter per moment; q8 stores one f32 scale plus 64 code
-/// bytes per 64-parameter block per moment (17 u32 words = 68 bytes/block).
 #[doc(hidden)]
 pub fn adam_state_buffer_bytes(fmt: AdamFormat, pc: u64) -> u64 {
     match fmt {
@@ -79,10 +69,6 @@ fn deep_pregate(
             "train: --hidden {nh} --layers {layers} exceeds the device's lawful widths: rng window (pc + layers·n)·4 = {window_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden or --layers)"
         )));
     }
-    // The chunked-BPTT activation cache is the deep stack's VRAM cost
-    // (more_depth.md idea 1): 6 fp32 vectors per (byte, layer) plus the
-    // per-byte readout/residual slabs. Each is its own wgpu buffer, so the
-    // device's per-buffer ceiling applies.
     let acts_bytes = 6u64
         .checked_mul(chunk as u64)
         .and_then(|v| v.checked_mul(layers as u64))
@@ -98,9 +84,6 @@ fn deep_pregate(
             "train: --chunk {chunk} --layers {layers} --hidden {nh} exceeds the device's lawful widths: BPTT activation cache {acts_bytes} B / {acts2_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers or --hidden)"
         )));
     }
-    // The WGSL activation offsets are u32 word indices; keep the whole
-    // per-(byte,layer) cache addressable even on devices that report a
-    // max_buffer_size above 4 GiB.
     let cln = (chunk as u64)
         .checked_mul(layers as u64)
         .and_then(|v| v.checked_mul(nh as u64))
@@ -112,10 +95,6 @@ fn deep_pregate(
         )));
     }
     if scan {
-        // Scan workspace: two ping-pong affine-pair buffers of 2*C*n words
-        // each, plus the direct/logits scratch of C*(n+VOCAB) words. Each is
-        // its own wgpu buffer, so the per-buffer ceiling applies, and the
-        // WGSL indices are u32 word offsets.
         let scan_words = 2u64
             .checked_mul(chunk as u64)
             .and_then(|v| v.checked_mul(nh as u64))
@@ -478,9 +457,6 @@ pub fn train_stream_gpu_deep(
         } else {
             schedule_eta(t + want as u64, budget_eff, eta_core as f64) as f32
         };
-        // A1 STREAM-CYCLE LAW (deep): reseat the u32-addressable draw stream at
-        // 0 with the same key before a chunk whose worst-case window would
-        // cross 2^32 — the same remedy as the legacy driver's per-flush reseat.
         let cap = ge.param_count + (ge.layers * ge.n) as u64;
         if ge.rng_true_draws() + cap >= (1u64 << 32) {
             let key = ge.key;

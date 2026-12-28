@@ -8,12 +8,8 @@ pub fn param_count(nh: usize) -> u64 {
     3 * (256 * n) + 2 * n * n + n + 256
 }
 
-/// Block size (in parameters) of the optional 8-bit Adam moment encoding.
 pub const ADAM_Q8_BLOCK: usize = 64;
 
-/// Block-scaled 8-bit Adam moments. `m` is signed (two's-complement int8
-/// codes), `v` is unsigned (u8 codes); each 64-parameter block carries one
-/// f32 scale per moment. Padding codes in the final partial block are zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q8AdamMoments {
     pub param_count: usize,
@@ -25,7 +21,6 @@ pub struct Q8AdamMoments {
 }
 
 impl Q8AdamMoments {
-    /// Zero-initialized q8 moments for `param_count` parameters (block 64).
     pub fn zeros(param_count: usize) -> Self {
         let nb = Self::nblocks(param_count);
         Self {
@@ -38,12 +33,10 @@ impl Q8AdamMoments {
         }
     }
 
-    /// Number of 64-parameter blocks needed to cover `param_count`.
     pub fn nblocks(param_count: usize) -> usize {
         param_count.div_ceil(ADAM_Q8_BLOCK)
     }
 
-    /// Dequantize to full fp32 `(m, v)` vectors of length `param_count`.
     pub fn dequantize(&self) -> (Vec<f32>, Vec<f32>) {
         let mut m = vec![0.0f32; self.param_count];
         let mut v = vec![0.0f32; self.param_count];
@@ -65,8 +58,6 @@ impl Q8AdamMoments {
 pub struct AdamMoments {
     pub m: Vec<f32>,
     pub v: Vec<f32>,
-    /// `Some` exactly when the moments live in the q8 representation; in that
-    /// mode `m`/`v` are empty. `None` is the fp32 mode with full `m`/`v`.
     pub q8: Option<Q8AdamMoments>,
 }
 
@@ -79,7 +70,6 @@ impl AdamMoments {
         }
     }
 
-    /// Zero-initialized 8-bit Adam moments (empty fp32 vectors).
     pub fn new_q8(param_count: u64) -> Self {
         Self {
             m: Vec::new(),
@@ -95,7 +85,6 @@ impl AdamMoments {
         }
     }
 
-    /// Full fp32 `(m, v)` view of whichever representation is active.
     pub fn dequantize(&self) -> (Vec<f32>, Vec<f32>) {
         match &self.q8 {
             Some(q8) => q8.dequantize(),
@@ -108,13 +97,8 @@ impl AdamMoments {
 pub struct Params {
     pub nh: usize,
     pub slab: usize,
-    /// Number of minGRU blocks. 1 = the legacy single-layer model (the fields
-    /// below); >= 2 = the deep pre-RMSNorm residual stack in `deep`.
     pub layers: usize,
-    /// Mixed-rung law (more_depth.md idea 3): embedding, output head and norm
-    /// parameters stay R0/fp16 while the large middle matrices run R1/int8.
     pub mixed_rungs: bool,
-    /// The deep stack. `None` for the legacy one-layer model.
     pub deep: Option<DeepParams>,
     pub w_hv: WTensor,
     pub w_hh: WTensor,
@@ -169,19 +153,6 @@ impl Params {
         }
     }
 
-    /// Fresh-run initialization for the CLI/driver path.
-    ///
-    /// R0 keeps the historical input-only σ=0.05 law byte-for-byte. The quantized
-    /// rungs additionally seed the recurrent core: their e4m3 slab scales underflow
-    /// to zero for Adam-sized fresh weights, so a zero-initialized recurrent slab can
-    /// never ignite. R1 also needs a wider input σ because its scale is
-    /// e4m3(max|w|/127), whose positive floor is max|w| > 127·2⁻¹⁰ ≈ 0.124.
-    ///
-    /// One anchor per recurrent slab is forced to ±σ. That makes every recurrent R1
-    /// slab clear the e4m3 floor for every lawful `--slab` (including slab=1), while
-    /// the remaining values keep the uniform distribution. `w_out` and `b` stay zero:
-    /// once the seeded core produces a nonzero state, the readout gradient is nonzero
-    /// and learns normally.
     pub fn seed_fresh(&mut self, rng: &mut SplitMix64) {
         let (sigma, seed_core) = match self.w_hv.rung {
             Rung::R0 => (0.05, false),
@@ -199,8 +170,6 @@ impl Params {
             for j in 0..n {
                 row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
             }
-            // Anchor each slab so R1's max|w|/127 scale cannot underflow, even
-            // when the random draw for a tiny slab happened to land near zero.
             for s in 0..self.w_hh.nslab {
                 let j = s * self.slab;
                 row[j] = if rng.next_f32_unit() < 0.5 {
@@ -240,9 +209,6 @@ impl Params {
     }
 }
 
-/// One pre-RMSNorm residual minGRU block of the deep stack (more_depth.md idea 1).
-/// All four matrices are n×n: the block input is the previous block's residual
-/// stream (an n-vector), so there is no byte-column special case here.
 #[derive(Clone)]
 pub struct DeepLayer {
     pub w_in_c: WTensor,
@@ -253,19 +219,12 @@ pub struct DeepLayer {
     pub norm_g: Vec<u16>,
 }
 
-/// The deep model: byte embedding -> L pre-RMSNorm residual minGRU blocks ->
-/// final RMSNorm -> output head. `embed` is the n×256 input embedding (R0 under
-/// the mixed-rung law); `w_out` is the 256×n output head (always R0, like the
-/// legacy readout).
 #[derive(Clone)]
 pub struct DeepParams {
     pub nh: usize,
     pub slab: usize,
     pub layers: usize,
     pub mixed_rungs: bool,
-    /// Scan-compatible architecture: candidate/gate are input-only and the
-    /// recurrent matrices are zero-sized dummies. Exact parallel prefix scan
-    /// is possible only for this variant.
     pub scan: bool,
     pub embed: WTensor,
     pub blocks: Vec<DeepLayer>,
@@ -274,8 +233,6 @@ pub struct DeepParams {
     pub b_out: Vec<u16>,
 }
 
-/// Exact parameter count of the deep stack:
-/// embed 256n + L·(4n² + 2n) + out_norm n + w_out 256n + b_out 256.
 pub fn deep_param_count(nh: usize, layers: usize) -> u64 {
     let n = nh as u128;
     let l = layers as u128;
@@ -283,9 +240,6 @@ pub fn deep_param_count(nh: usize, layers: usize) -> u64 {
     u64::try_from(pc).unwrap_or(u64::MAX)
 }
 
-/// Exact parameter count of the scan-compatible deep stack (input-only
-/// candidate/gate): embed 256n + L·(2n² + 2n) + out_norm n + w_out 256n +
-/// b_out 256. The recurrent matrices are omitted entirely.
 pub fn deep_param_count_scan(nh: usize, layers: usize) -> u64 {
     let n = nh as u128;
     let l = layers as u128;
@@ -300,8 +254,6 @@ fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: 
             row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
         }
         if anchor {
-            // Same e4m3-underflow anchor law as Params::seed_fresh: one ±σ
-            // anchor per slab keeps every R1 slab above the scale floor.
             for s in 0..t.nslab {
                 let j = s * t.slab;
                 row[j] = if rng.next_f32_unit() < 0.5 {
@@ -330,8 +282,6 @@ impl DeepLayer {
         let mut w_in_g = WTensor::new(nh, nh, slab, rung);
         seed_tensor_fresh(&mut w_in_c, rng, sigma, anchor);
         seed_tensor_fresh(&mut w_in_g, rng, sigma, anchor);
-        // Scan mode omits the recurrent matrices entirely: zero-sized dummies
-        // keep the struct shape while contributing no parameters/RNG draws.
         let (w_rec_c, w_rec_g) = if scan {
             (
                 WTensor::new(0, 0, slab, rung),
@@ -367,9 +317,6 @@ impl DeepParams {
         Self::new_ex(nh, slab, layers, rung, mixed_rungs, false, rng)
     }
 
-    /// Extended constructor: `scan=true` builds the input-only candidate/gate
-    /// variant (recurrent matrices are zero-sized dummies). `scan=false` is
-    /// byte-for-byte the historical `DeepParams::new` construction.
     pub fn new_ex(
         nh: usize,
         slab: usize,
@@ -379,10 +326,6 @@ impl DeepParams {
         scan: bool,
         rng: &mut SplitMix64,
     ) -> Self {
-        // Mixed rungs (more_depth.md idea 3): embedding + output head + norms in
-        // R0/fp16, the large middle matrices in R1/int8. Without the flag every
-        // matrix uses the requested matter rung (the output head stays R0, the
-        // legacy readout law).
         let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
         let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
         let (embed_sigma, embed_anchor) = seed_for_rung(embed_rung);
@@ -427,8 +370,6 @@ impl DeepParams {
 }
 
 impl Params {
-    /// Construct a deep model. The legacy tensor fields are zero-sized shells:
-    /// the deep stack owns every parameter (savefile section 26).
     pub fn new_deep(
         nh: usize,
         slab: usize,
@@ -440,9 +381,6 @@ impl Params {
         Self::new_deep_ex(nh, slab, layers, rung, mixed_rungs, false, rng)
     }
 
-    /// Extended deep constructor. `scan=true` selects the input-only
-    /// candidate/gate architecture; `scan=false` is the historical recurrent
-    /// minGRU (identical to `new_deep`).
     pub fn new_deep_ex(
         nh: usize,
         slab: usize,
@@ -470,7 +408,6 @@ impl Params {
         }
     }
 
-    /// The parameter count the optimizer/RNG window must cover.
     pub fn param_count(&self) -> u64 {
         match &self.deep {
             Some(d) => d.param_count(),
@@ -483,10 +420,7 @@ impl Params {
 pub struct Exec {
     pub h: Vec<f32>,
     pub h_q: Vec<u8>,
-    /// Per-layer recurrent states for the deep stack (empty for legacy).
     pub h_layers: Vec<Vec<f32>>,
-    /// Per-layer quantized state payloads for the deep stack (empty for legacy
-    /// or fp32 state).
     pub h_q_layers: Vec<Vec<u8>>,
     pub state: StateMatter,
     pub m_freq: Vec<i32>,

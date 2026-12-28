@@ -2,7 +2,6 @@ use crate::model::{DeepParams, Params};
 
 pub const DEEP_RMS_EPS: f32 = 1e-5;
 
-/// RMSNorm with an fp16 scale vector (more_depth.md idea 1: pre-RMSNorm).
 pub fn rmsnorm(x: &[f32], g: &[u16], eps: f32) -> Vec<f32> {
     let n = x.len();
     let mut ss = 0.0f32;
@@ -16,9 +15,6 @@ pub fn rmsnorm(x: &[f32], g: &[u16], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-/// One deep step: embedding -> L pre-RMSNorm residual minGRU blocks -> final
-/// RMSNorm -> readout. Returns the new per-layer recurrent states and the
-/// logits that predict the byte after `x_t`.
 pub fn deep_forward(p: &DeepParams, states: &[Vec<f32>], x_t: u8) -> (Vec<Vec<f32>>, Vec<f32>) {
     let n = p.nh;
     let mut stream = vec![0.0f32; n];
@@ -37,8 +33,6 @@ pub fn deep_forward(p: &DeepParams, states: &[Vec<f32>], x_t: u8) -> (Vec<Vec<f3
                 s += blk.w_in_c.dequant(i, j) * normed[j];
                 ga += blk.w_in_g.dequant(i, j) * normed[j];
             }
-            // Scan-compatible variant: candidate and gate are input-only, so
-            // the recurrent matmuls are omitted (exact parallel prefix scan).
             if !p.scan {
                 for (j, &hp) in h_prev.iter().enumerate().take(n) {
                     s += blk.w_rec_c.dequant(i, j) * hp;

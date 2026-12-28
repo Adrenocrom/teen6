@@ -9,20 +9,13 @@ pub const MAGIC: &[u8; 8] = b"TEENV600";
 
 pub const CORE_SECTION_IDS: [u32; 14] = [1, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26, 27];
 
-/// Section 26 carries the deep pre-RMSNorm residual stack (more_depth.md).
-/// Its presence is the deep-model discriminator; legacy savefiles never have it.
 pub const DEEP_SECTION_ID: u32 = 26;
 
-/// Section 27 carries the scan-compatible deep stack: same payload as 26 but
-/// with the recurrent matrices omitted (input-only candidate/gate). A file
-/// must never contain both 26 and 27.
 pub const SCAN_SECTION_ID: u32 = 27;
 
 pub const MAX_LAWFUL_NH: u64 = 46148;
 
-/// Decoded deep payload: parameters plus per-layer fp32 and quantized states.
 type DeepPayload = (crate::model::DeepParams, Vec<Vec<f32>>, Vec<Vec<u8>>);
-/// Per-layer recurrent states carried out of a deep payload.
 type DeepStates = (Vec<Vec<f32>>, Vec<Vec<u8>>);
 
 #[derive(Debug, PartialEq)]
@@ -116,8 +109,6 @@ fn read_tensor(
     let clen = rd_u64c(b, *o + 40)?;
     let alen = rd_u64c(b, *o + 48)?;
     *o = o.checked_add(56).ok_or(SaveError::RangeViolation)?;
-    // Validate the geometry BEFORE allocating: a malformed section must not be
-    // able to request an arbitrary rows×cols allocation.
     if rows != exp_rows as u64 || cols != exp_cols as u64 || slab != exp_slab as u64 {
         return Err(SaveError::RangeViolation);
     }
@@ -374,8 +365,6 @@ fn read_deep_payload(
     Ok((d, h_layers, h_q_layers))
 }
 
-/// Section-27 payload length: identical to section 26 minus the two recurrent
-/// tensor blobs per layer (scan-compatible input-only candidate/gate).
 fn scan_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 4 * 8; // layers, mixed, nh, slab
     let state_wire_len = match exec.state {
@@ -482,8 +471,6 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
         if h.len() != nh || hq.len() != state_wire_len {
             return Err(SaveError::StatePayload);
         }
-        // Scan mode has no recurrent matrices on disk; reconstruct the
-        // zero-sized dummies with the input matrices' rung.
         let rec_rung = w_in_c.rung;
         blocks.push(crate::model::DeepLayer {
             w_in_c,
@@ -691,7 +678,6 @@ pub fn model_len(params: &Params, exec: &Exec, _eval_meta: &EvalMeta) -> u64 {
         + 8
         + 8;
     if let Some(d) = &params.deep {
-        // 7 sections: 1, 5, 6, 7, 8, 9, 26.
         let mut len: u64 = 8 + 7 * 20 + 4;
         len += 32; // s1
         let state_wire_len = match exec.state {
@@ -778,9 +764,6 @@ fn span_of<'a>(
         .ok_or(SaveError::BadVersion)
 }
 
-/// Cheap discriminator for the driver: `Some(layers)` when section 26 or 27 is
-/// present, `None` for a legacy savefile. Parses section framing only (no
-/// payload decode). A file carrying both deep sections is rejected.
 pub fn peek_layers(bytes: &[u8]) -> Result<Option<usize>, SaveError> {
     if bytes.len() < 8 + 8 + 4 || &bytes[0..8] != MAGIC {
         return Err(SaveError::BadMagic);
@@ -804,7 +787,6 @@ pub fn peek_layers(bytes: &[u8]) -> Result<Option<usize>, SaveError> {
         if id == DEEP_SECTION_ID || id == SCAN_SECTION_ID {
             if let Some(prev) = found_id {
                 if prev != id {
-                    // Both 26 and 27: ambiguous architecture — reject.
                     return Err(SaveError::RangeViolation);
                 }
             } else {

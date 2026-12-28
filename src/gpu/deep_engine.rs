@@ -1,9 +1,3 @@
-//! Deep-stack GPU training engine (more_depth.md).
-//!
-//! One descriptor-driven WGSL module (deep.wgsl) implements the whole stack:
-//! pre-RMSNorm residual minGRU blocks, chunked BPTT, mixed rungs and one
-//! Adam/SR-writeback per chunk. The legacy one-layer engine is untouched; the
-//! driver selects this engine when `params.layers > 1`.
 
 use crate::config::{AdamFormat, ADAM_B1, ADAM_B2, GAMMA_CAND};
 use crate::gpu::deep_pack::{self, DeepLayout, DESC_WORDS};
@@ -180,19 +174,11 @@ impl DeepPipelines {
         pass.set_pipeline(&self.pipes[idx]);
         pass.set_bind_group(0, bg, &[]);
         let wgs = lanes.div_ceil(wg.max(1)).max(1);
-        // WebGPU guarantees at least 65535 workgroups per dimension. Large
-        // parameter tensors (k_zero/k_adam) can need more, so fold the overflow
-        // into y; deep.wgsl's lid() reconstructs the linear lane id.
         let x = wgs.min(65535);
         let y = wgs.div_ceil(65535);
         pass.dispatch_workgroups(x, y, 1);
     }
 
-    /// Direct workgroup-count dispatch for kernels whose grid is already a
-    /// block count (one workgroup per 64-parameter q8 block). The 2-D fold
-    /// mirrors `dispatch`: x is clamped to the WebGPU 65535 minimum and y
-    /// carries the overflow; the kernel reconstructs the linear block id as
-    /// `wgid.x + wgid.y * 65535`.
     pub fn dispatch_blocks(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
@@ -242,31 +228,20 @@ pub struct DeepGpuEngine {
     pub b_hq: wgpu::Buffer,
     pub b_param_lr: wgpu::Buffer,
     pub b_uni: wgpu::Buffer,
-    /// Scan-mode ping-pong prefix buffers (2*chunk*n f32 words each) and the
-    /// direct/logits scratch (chunk*n + chunk*VOCAB words). In non-scan mode
-    /// these are 1-word dummies so the bind group stays valid.
     pub b_scan0: wgpu::Buffer,
     pub b_scan1: wgpu::Buffer,
     pub b_aux: wgpu::Buffer,
     pub n: usize,
     pub layers: usize,
     pub chunk: usize,
-    /// Opt-in scan-compatible architecture (input-only candidate/gate).
     pub scan: bool,
     pub param_count: u64,
-    /// Active Adam moment representation. `Fp32` uses b_m/b_v; `Int8` uses
-    /// the block-scaled q8 buffers b_q8_m/b_q8_v (b_m/b_v are 1-word dummies).
     pub adam_format: AdamFormat,
-    /// Number of 64-parameter q8 blocks covering `param_count`.
     pub q8_nblocks: usize,
     pub state: StateMatter,
     pub key: [u32; 8],
     pub stream_pos: u64,
     pub rng: ChaCha8,
-    /// Number of Adam updates already performed. Bias correction is a function
-    /// of the update count, not the token position: with chunked BPTT one
-    /// update covers `chunk` bytes, so token-based correction would make the
-    /// effective learning rate chunk-size dependent.
     pub updates: u64,
     pub h_host: Vec<Vec<f32>>,
     pub hq_host: Vec<Vec<u8>>,
@@ -305,8 +280,6 @@ fn bytewise(words: &[u32]) -> Vec<u8> {
     b
 }
 
-/// Pack one q8 moment into the device layout: `nb` f32 scale words followed by
-/// `nb * 16` code words (4 bytes per word, 16 words per 64-code block).
 fn q8_moment_words(scales: &[f32], codes: &[u8], nb: usize) -> Vec<u32> {
     let mut out = vec![0u32; nb * 17];
     for (b, slot) in out.iter_mut().enumerate().take(nb) {
@@ -357,7 +330,6 @@ impl DeepGpuEngine {
         u[9] = bc2.to_bits();
         u[10] = eta_core.to_bits();
         u[11] = eta_out.to_bits();
-        // scratch offsets (8n)
         u[12] = 0;
         u[13] = n;
         u[14] = 2 * n;
@@ -366,26 +338,22 @@ impl DeepGpuEngine {
         u[17] = 5 * n;
         u[18] = 6 * n;
         u[19] = 7 * n;
-        // dacts offsets
         u[20] = 0;
         u[21] = l * n;
         u[22] = (l + 1) * n;
         u[23] = (l + 2) * n;
         u[24] = (l + 3) * n;
         u[25] = (l + 4) * n;
-        // acts offsets
         u[26] = 0;
         u[27] = cln;
         u[28] = 2 * cln;
         u[29] = 3 * cln;
         u[30] = 4 * cln;
         u[31] = 5 * cln;
-        // acts2 offsets
         u[32] = 0;
         u[33] = c * l;
         u[34] = c * l + c * n;
         u[35] = c * l + c * n + c;
-        // out offsets
         u[36] = 0;
         u[37] = 256;
         u[38] = 512;
@@ -429,9 +397,6 @@ impl DeepGpuEngine {
         let state_words = state_words_of(n, exec.state);
         let adam_format = adam.format();
         let q8_nblocks = Q8AdamMoments::nblocks(pc);
-        // Exactly one representation is resident: fp32 m/v OR the q8 pair.
-        // The inactive buffers are 1-word dummies so the bind group stays
-        // valid without allocating both full copies.
         let (m_words, v_words, q8_m_words, q8_v_words) = match adam_format {
             AdamFormat::Fp32 => {
                 let mut m_words = vec![0u32; pc];
@@ -526,9 +491,6 @@ impl DeepGpuEngine {
         );
         let b_param_lr = gpu.words_buffer(&param_lr, "d.param_lr");
         let b_uni = gpu.uniform_words_buffer(&vec![0u32; UNI_WORDS], "d.uni");
-        // Scan workspace: two ping-pong affine-pair buffers and the direct /
-        // logits scratch. Non-scan runs keep 1-word dummies so the bind group
-        // layout stays valid without paying for the scan workspace.
         let (scan_words, aux_words) = if scan {
             (2 * chunk * n, chunk * n + chunk * VOCAB)
         } else {
@@ -568,7 +530,6 @@ impl DeepGpuEngine {
             &b_aux,
         ];
         let bind_group = pipes.bind_group(&gpu, &bufs, &b_uni);
-        // Swapped ping-pong view: scan1 is scan_src, scan0 is scan_dst.
         let bufs_swap: [&wgpu::Buffer; DEEP_STORAGE_BUFFERS as usize] = [
             &b_codes,
             &b_alpha,
@@ -644,9 +605,6 @@ impl DeepGpuEngine {
             key: [0; 8],
             stream_pos: 0,
             rng: ChaCha8::new([0u32; 8], 0),
-            // Adam bias correction counts updates, not bytes. A checkpoint written
-            // by the same chunk geometry has performed ceil(n_tokens / chunk)
-            // updates; restore that counter so resume continues the same curve.
             updates: exec.n_tokens.div_ceil(chunk as u64),
             h_host: exec.h_layers.clone(),
             hq_host: exec.h_q_layers.clone(),
@@ -689,8 +647,6 @@ impl DeepGpuEngine {
         self.rng.true_draws()
     }
 
-    /// Run one BPTT chunk. `xys` holds the (input, target) byte pairs; the
-    /// returned vector is the per-byte cross-entropy in chunk order.
     pub fn step_chunk(
         &mut self,
         xys: &[(u8, u8)],
@@ -704,14 +660,10 @@ impl DeepGpuEngine {
         }
         let c = xys.len();
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
-        // Adam bias correction counts UPDATES, not bytes. One chunk is one
-        // update, so the token position would make the effective LR depend on
-        // the chunk size (the deep contract's chunk-size-independent LR law).
         self.updates += 1;
         let update_index = self.updates;
         let cap = self.param_count + (self.layers * self.n) as u64;
         crate::gpu::engine::ensure_stream_window(self.rng.true_draws(), cap);
-        // The window is regenerated from the current stream position each chunk.
         self.sync_rng_mirror();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
@@ -811,11 +763,6 @@ impl DeepGpuEngine {
         ce_w.iter().map(|&w| f32::from_bits(w)).collect()
     }
 
-    /// Scan-mode chunk: exact parallel prefix scan over the input-only
-    /// candidate/gate recurrence. Forward and reverse scans ping-pong between
-    /// scan0/scan1 via the two bind groups; the layer index rides the cur[1] /
-    /// cur[10] ping-pong (see deep.wgsl) so no host writes are needed inside the
-    /// single compute pass.
     fn step_chunk_scan(
         &mut self,
         xys: &[(u8, u8)],
@@ -846,7 +793,6 @@ impl DeepGpuEngine {
         self.gpu.queue.write_buffer(&self.b_uni, 0, &bytewise(&uni));
         let bg0 = &self.bind_group;
         let bg1 = &self.bind_group_swap;
-        // Hillis-Steele needs ceil(log2(c)) doubling steps.
         let mut steps = 0u32;
         while (1usize << steps) < c {
             steps += 1;
@@ -963,9 +909,6 @@ impl DeepGpuEngine {
         ce_w.iter().map(|&w| f32::from_bits(w)).collect()
     }
 
-    /// Read the exact q8 representation (scales + packed codes) from the device.
-    /// The returned vectors cover all `q8_nblocks * 64` code slots, including
-    /// the zero-padded tail of the final partial block.
     pub fn read_adam_q8(&self) -> Q8AdamMoments {
         let nb = self.q8_nblocks;
         let words = nb * 17;

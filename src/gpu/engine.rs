@@ -29,11 +29,6 @@ pub fn ensure_stream_window(draw_start: u64, want: u64) {
     }
 }
 
-/// m.1 THE BIAS-CORRECTION SATURATION: `powi` takes an i32 exponent, and a lawful
-/// run's step index is unbounded (resume restores t; only the DRAW stream reseats
-/// at 2^32). Past 2^31 the bare `as i32` cast wrapped negative and flipped
-/// bc1/bc2's sign. Saturating is bit-exact: 0.9^k / 0.999^k underflow to 0.0 in
-/// f32 long before i32::MAX, so every lawful value is unchanged.
 #[doc(hidden)]
 pub fn adam_bias_corrections(step_index: u64) -> (f32, f32) {
     let bc_step = step_index.min(i32::MAX as u64) as i32;
@@ -367,19 +362,6 @@ impl GpuEngine {
         k0_load: u32,
         g13: Option<(u32, [u32; 8], u32)>,
     ) -> [u32; UNI_WORDS] {
-        // SLICE-SPAN LAW (device-derived, host-checked): per-dispatch workgroups-per-slice
-        // S ≤ M where M = the DEVICE's max_compute_workgroups_per_dimension (65 535 on
-        // every conformant backend — the CORE-V minimum; no adapter may exceed it). The
-        // kernels loop over p1·64 lanes (k7_adam_out/core) / p3·16 blocks (k_rng_folded)
-        // per chunk-pass, so n is UNBOUNDED by the dispatch count. S ≤ M+M is lawfully
-        // unreachable (M ≥ 65 535). The u32 fit is NOT an `n ≤ 2^29` claim (n = 2^29
-        // would make CORE_LEN ≈ 2^59): it rests on the WIDTH GATES (CLI, pre-gate and
-        // loader all refuse n > MAX_LAWFUL_NH = 46148) plus the per-pass span bound
-        // p1 ≤ M, i.e. span_lanes = p1·64 ≤ 4,194,240. At the frontier
-        // n_core = CORE_LEN(46148) = 4,282,949,732, so the loop's first
-        // out-of-range u32 index stays below n_core + span_lanes = 4,287,143,972 <
-        // 2^32 (a 7,823,324-word margin). At the reviewed scales (n ≤ 1024) the
-        // spans equal the old full-width counts — BIT-IDENTICAL lane→scalar mappings.
         let m = self
             .gpu
             .device
@@ -389,7 +371,6 @@ impl GpuEngine {
         let s_adam: u32 = m.min(n_len.div_ceil(64)).max(1) as u32;
         let rng_count = u64::from(g13.map_or(0, |(c, _k, _r)| c));
         let cap_words = self.params_count + self.n as u64;
-        // The window's block count: ceil(min(rng_count, cap)/16) — windows ≤ cap (§2 law).
         let window_words = rng_count.min(cap_words);
         let s_rng: u32 = m.min(window_words.div_ceil(16)).max(1) as u32;
         let n = self.n as u32;
@@ -453,9 +434,6 @@ impl GpuEngine {
         u[U_O4] = o4;
         u[U_D_WB_SLOT] = 0;
         u[U_P0] = 0;
-        // SLICE-SPAN LAW: p1 = workgroups-per-slice for k7_adam_out/k7_adam_core
-        // (span p1·64 LANES — lanes, not workgroups); p3 = the same for k_rng_folded
-        // (span p3·16 BLOCKS); p2 stays the retired 0.
         u[U_P1] = s_adam;
         u[U_P2] = 0;
         u[U_P3] = s_rng;
@@ -601,10 +579,6 @@ impl GpuEngine {
     }
 
     fn sync_host_scratch(&mut self) {
-        // F-4 batch: 5 sequential readback submit+poll(Wait) round trips → ONE
-        // `read_ranges` call (1 encoder/1 submit/1 poll). The vecs are resized
-        // and word-filled by the callee; the f32::from_bits / i32 casts after are
-        // exactly the old host math (bit-identity).
         let mut h_w: Vec<u32> = Vec::new();
         let mut dact_w: Vec<u32> = Vec::new();
         let mut dgate_w: Vec<u32> = Vec::new();
@@ -647,9 +621,6 @@ impl GpuEngine {
             _ if self.state_valid => 1,
             _ => 0,
         };
-        // m.1 THE BIAS-CORRECTION SATURATION (see adam_bias_corrections): the exponent
-        // is clamped before the i32 cast, so a lawful run past 2^31 steps cannot
-        // flip bc1/bc2's sign.
         let (bc1, bc2) = adam_bias_corrections(step_index);
         let uni = self.uni_words(
             softcap,
@@ -678,9 +649,6 @@ impl GpuEngine {
                 timestamp_writes: None,
             });
             self.pipes.dispatch(&mut pass, &bg_uni, "k_zero", 1, 1);
-            // SLICE-SPAN LAW: the fold's dispatch IS the kernel's own loop — exactly
-            // s_rng workgroups × 16 lanes (workgroup_size(16) as today); the window's
-            // block count spans chunk-passes INSIDE the kernel (unbounded n).
             let nblocks = u32::try_from(u64::from(rng_count).div_ceil(16)).unwrap_or(1);
             let s_rng = uni[U_P3];
             debug_assert_eq!(
@@ -735,11 +703,6 @@ impl GpuEngine {
                 (uni[U_P1] as u32) * 64,
                 64,
             );
-            // SLICE-SPAN LAW (the k7 kernels loop over chunk-passes of S_adam·64 lanes;
-            // exactly S_adam = uni.p1 workgroups are dispatched — UNBOUNDED n, wgs = p1
-            // ≤ M always). The m/v slot uni.n_out + i is derived from each kernel lane's
-            // own i (F1 law holds); at the reviewed scales the first pass covers
-            // everything — the OLD dispatch width == S_adam exactly (bit-identity).
             self.pipes.dispatch(
                 &mut pass,
                 &bg_uni,
@@ -747,11 +710,6 @@ impl GpuEngine {
                 (uni[U_P1] as u32) * 64,
                 64,
             );
-            // F-1 SPLIT (W5): k7c_counts runs ONE lane per pref slot (4n + 258 lanes, 64-wide
-            // workgroups) — the per-row count math goes parallel; k7c_prefix keeps the single
-            // lane for the law-order inclusive prefix (the pinned serialization). Cross-dispatch
-            // storage visibility inside the pass is the established wgpu guarantee this chain
-            // already relies on (k7's fresh f_out/f_* writes are read by K7c/K1 next).
             self.pipes.dispatch(
                 &mut pass,
                 &bg_uni,
@@ -830,11 +788,6 @@ impl GpuEngine {
     }
 
     pub fn read_adam(&self) -> (Vec<f32>, Vec<f32>) {
-        // F-8 chunked batch: m and v (2×mv_words today ≈ 2.2 GiB staging peak
-        // next to the resident engine at the frontier) read through ONE
-        // `read_ranges` call — internally ≤64 MiB passes over the persistent
-        // staging (first-save OOM coin-flip removed); then the identical
-        // f32::from_bits host math.
         let mut m_w: Vec<u32> = Vec::new();
         let mut v_w: Vec<u32> = Vec::new();
         self.gpu.read_ranges(&mut [
@@ -847,10 +800,6 @@ impl GpuEngine {
         )
     }
 
-    /// F-4/F-9 — public-API readback for the save path; the async signature is
-    /// kept (callers `pollster::block_on` it), the body never awaits: all three
-    /// sections ride ONE sync `read_ranges` call (1 encoder/1 submit/1 poll per
-    /// pass), identical LE words. `unused_async` pins the now-synchronous body.
     #[allow(clippy::unused_async)]
     pub async fn read_packed_words(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let mut codes_w: Vec<u32> = Vec::new();

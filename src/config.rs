@@ -21,9 +21,6 @@ pub enum StateRung {
     Int8,
 }
 
-/// Optimizer-state (Adam moments) storage format for the deep stack.
-/// `Fp32` is the historical full-precision sidecar; `Int8` is the optional
-/// block-scaled 8-bit Adam representation (q8 sidecar v2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AdamFormat {
     Fp32,
@@ -53,22 +50,12 @@ pub struct TrainCfg {
     pub gen_seed: Option<u64>,
 }
 
-/// Deep-stack options (more_depth.md), kept OUT of `TrainCfg` so the legacy
-/// configuration struct stays source-compatible for existing callers.
 #[derive(Clone, Copy, Debug)]
 pub struct DeepOptions {
-    /// Number of stacked minGRU blocks. 1 = legacy single-layer model.
     pub layers: usize,
-    /// Bytes per BPTT chunk / optimizer update (deep only). 1 = online.
     pub chunk: usize,
-    /// Mixed rungs: embedding/head/norms R0, middle matrices R1 (deep only).
     pub mixed_rungs: bool,
-    /// Adam moment storage format (deep only). Fp32 = legacy full-precision
-    /// sidecar; Int8 = optional block-scaled 8-bit Adam (q8 sidecar v2).
     pub adam_state: AdamFormat,
-    /// Opt-in scan-compatible architecture: candidate and gate are input-only
-    /// (recurrent matrices omitted), so the deep stack is an exact parallel
-    /// prefix scan. Default false keeps the historical recurrent minGRU.
     pub scan: bool,
 }
 

@@ -31,12 +31,6 @@ pub struct Gpu {
     staging: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
-/// M.4(b) THE STORAGE-BINDING FLOOR: the engine bind group layout declares 33
-/// storage buffers (bindings 0..31 and 33; binding 32 is the Uni uniform), so a
-/// conformant adapter reporting only the Vulkan per-stage minimum (16) cannot
-/// construct it. The old `.max(16)` floor was a stale constant from a smaller
-/// binding set; request the real requirement and refuse narrower adapters with
-/// the documented one-line exit-2 path instead of a fail-fast validation panic.
 pub const ENGINE_STORAGE_BUFFERS: u32 = 33;
 
 impl Gpu {
@@ -55,10 +49,6 @@ impl Gpu {
         let info = adapter.get_info();
         let info = format!("{} ({:?})", info.name, info.backend);
         let adapter_limits = adapter.limits();
-        // M.4(b) GRACEFUL REFUSAL: an adapter below the engine's 33-storage-buffer
-        // requirement cannot build the bind group layout; return None (the
-        // documented exit-2 line) instead of letting request_device/validation
-        // fail into the fail-fast panic hook.
         if adapter_limits.max_storage_buffers_per_shader_stage < ENGINE_STORAGE_BUFFERS {
             eprintln!(
                 "gpu: adapter supports {} storage buffers per shader stage, teen6 needs {ENGINE_STORAGE_BUFFERS}; skipping GPU path",
@@ -98,8 +88,6 @@ impl Gpu {
         })
     }
 
-    /// Little-endian u32 byte encoding, shared by both buffer builders (F-25): the
-    /// device-side word layout is LE on every host, so one helper owns the loop.
     fn le_words_bytes(words: &[u32]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(words.len() * 4);
         for w in words {
@@ -132,75 +120,14 @@ impl Gpu {
             })
     }
 
-    // ---------- F-8/F-9/F-4/F-10 readback constants ----------
-    /// F-8/F-10 chunk size AND staging cap: 16 Mi words = 64 MiB per chunk/pass.
     const READBACK_CHUNK_WORDS: usize = 16_777_216;
-    /// F-10 staging cap: the persistent staging buffer is created ONCE at EXACTLY
-    /// this size and never grown or shrunk (the old `next_power_of_two()` growth
-    /// had no upper bound).
     const STAGING_CAP_WORDS: usize = Self::READBACK_CHUNK_WORDS;
-    /// Staging cap in bytes (word counts are whole words, so ×4 is exact).
     const STAGING_CAP_BYTES: u64 = (Self::STAGING_CAP_WORDS * 4) as u64;
 
-    /// F-8/F-9/F-4/F-10 — THE one readback path (batched, chunked, persistent
-    /// staging). Every GPU→host readback routes through this method with ONE
-    /// policy; the fresh-MAP_READ-buffer-per-call `read_words` path is deleted
-    /// (F-9: one policy, −40 LOC).
-    ///
-    /// LAW (BATCHED READBACK, F-4): all logical `ranges` are packed into the
-    /// fewest passes; each pass is ONE encoder → all chunk copies → ONE submit →
-    /// ONE `map_async` over the staging window → ONE `poll(Wait)` → LE decode →
-    /// `unmap`. The old `sync_to_host` did 8 sequential submit+poll(Wait) round
-    /// trips with a fresh staging buffer per call (ideas.md F-4); `sync_host_scratch`
-    /// alone collapsed from 5 map+poll drains to 1. Pure transport, bit-identical.
-    ///
-    /// LAW (64 MiB CHUNKING + STAGING CAP, F-8/F-10): the pass packer walks the
-    /// ranges in order, splitting each into chunks of at most
-    /// [`Gpu::READBACK_CHUNK_WORDS`] (16 Mi words = 64 MiB) and appending them
-    /// back-to-back at a running staging offset until the pass budget (one
-    /// cap) is consumed; the remainder rides the next pass. Requests larger
-    /// than the cap run as several sequential passes (encoder+submit+poll per
-    /// pass, each ≤ 64 MiB of staging EXACTLY — no chunk can start at or cross
-    /// the cap); NO per-iteration buffer recreation, so `read_adam`'s 2.2 GiB
-    /// m/v staging peaks next to the resident engine become ≤ 64 MiB passes
-    /// (the frontier first-save OOM). The staging buffer is created once at
-    /// [`Gpu::STAGING_CAP_WORDS`] and reused for every pass and every call.
-    ///
-    /// LAW (COPY-BUFFER ALIGNMENT): buffer→buffer copies require offsets AND
-    /// sizes aligned to `wgpu::COPY_BUFFER_ALIGNMENT` = 4 bytes (verified:
-    /// wgpu-types 30.x; `MAP_ALIGNMENT` = 8). Every offset/size here is derived
-    /// from whole words (×4 ⇒ multiple of 4) and every size is a positive or
-    /// zero word count × 4, so the law holds by construction; every staging
-    /// slot base is additionally a running sum of whole word counts (a multiple
-    /// of 4 bytes), so even stricter host alignment demands (512 B) are covered
-    /// at the chunk-quantum scale — WITHOUT staging slack: the cap is exact and
-    /// every chunk copy size divides `STAGING_CAP_BYTES`.
-    ///
-    /// LAW (LE WORD TRANSPORT): the mapped window is decoded strictly as
-    /// little-endian u32s (`u32::from_le_bytes`), the identical decode the
-    /// deleted `read_words` performed — bit-identity of all returned words.
-    ///
-    /// Signature note: the slice borrow is EXCLUSIVE (`&mut […]`, one `mut` on
-    /// the slice — the element tuples are exactly the pinned
-    /// `(&Buffer, u64, usize, &mut Vec<u32>)`); a shared `&[…]` cannot re-borrow
-    /// the `&mut Vec` elements for the callee-side resize/fill (E0596). Callers
-    /// build the tuple array at the call site; lifetimes stay local.
-    ///
-    /// Semantics: `ranges[i]` = `(src_gpu_buffer, src_word_offset, word_count,
-    /// out_vec)`. The callee RESIZES each out vec to the exact word count and
-    /// fills `out_vec[0..word_count]` from the mapped view; zero-word ranges
-    /// contribute nothing (their vec is resized to empty). `Gpu` stays `&self`;
-    /// the staging mutex is the only interior state (no new Gpu fields — F-10
-    /// documents the cap as consts).
     pub fn read_ranges(&self, ranges: &mut [(&wgpu::Buffer, u64, usize, &mut Vec<u32>)]) {
-        // Phase A — size every out vec to the exact word count (callee owns
-        // sizing; callers get freshly-filled words regardless of prior content).
         for r in ranges.iter_mut() {
             r.3.resize(r.2, 0);
         }
-        // Zero-work early-out: never create the staging buffer for an empty
-        // request (e.g. read_packed_words with state_words_of == 0 and no
-        // sections) — the degenerate path must not allocate 64 MiB.
         let total_words: usize = ranges.iter().map(|r| r.2).sum();
         if total_words == 0 {
             return;
@@ -212,12 +139,6 @@ impl Gpu {
 
         let mut cursors: Vec<usize> = vec![0; ranges.len()];
         loop {
-            // Pack ONE pass greedily: chunks are appended back-to-back at a
-            // running staging offset until the cap budget
-            // (READBACK_CHUNK_WORDS words) is consumed — a pass whose budget is
-            // exhausted stops enqueueing (the remainder rides the next pass).
-            // Every pass hence covers ≤ 64 MiB of staging EXACTLY (no chunk can
-            // start at or cross the cap — see the resume-gen overrun pin).
             let mut slots: Vec<(usize, usize, usize)> = Vec::new(); // (range, start_word, chunk_words)
             let mut budget: usize = Self::READBACK_CHUNK_WORDS;
             for i in 0..ranges.len() {
@@ -236,7 +157,6 @@ impl Gpu {
                 break;
             }
             let pass_bytes = (slots.iter().map(|&(_, _, cw)| cw).sum::<usize>() * 4) as u64;
-            // ONE encoder per pass; ALL chunk copies enqueued; ONE submit.
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -251,8 +171,6 @@ impl Gpu {
                 slot_word_base += cw;
             }
             self.queue.submit(Some(enc.finish()));
-            // ONE map over the staging span [0, pass_bytes) + ONE poll(Wait) per
-            // pass (the F-4 batch: per-call map+poll drains were the save wall).
             let (tx, rx) = std::sync::mpsc::channel();
             staging.map_async(wgpu::MapMode::Read, 0..pass_bytes, move |res| {
                 tx.send(res).expect("map callback channel");
@@ -267,7 +185,6 @@ impl Gpu {
             let view = staging
                 .get_mapped_range(0..pass_bytes)
                 .expect("mapped readback view");
-            // Split the mapped view into the caller vecs, LE, in order.
             let mut slot_word_base: usize = 0;
             for &(r, start, cw) in slots.iter() {
                 let out = &mut *ranges[r].3;
@@ -282,10 +199,6 @@ impl Gpu {
         }
     }
 
-    /// F-10 — create-once staging at EXACTLY the cap (64 MiB): reused for every
-    /// pass/call; only a foreign-sized buffer (impossible after this wave) is
-    /// replaced. No growth, no shrink, no cap-exceeded path (chunking handles
-    /// oversized requests instead — the F-8 law).
     fn ensure_staging<'a>(&self, cache: &'a mut Option<wgpu::Buffer>) -> &'a wgpu::Buffer {
         let need = match cache {
             Some(buf) => buf.size() != Self::STAGING_CAP_BYTES,
@@ -302,12 +215,6 @@ impl Gpu {
         cache.as_ref().unwrap()
     }
 
-    /// LAW (WORD-OFFSET WRAPPER) — `read_staging_words` survives ONLY as this
-    /// thin wrapper over `read_ranges` (F-9: one policy). The WORD-offset
-    /// semantics are preserved exactly for `replay_deferred_rows` (which passes
-    /// `(start_row * LOG_ROW_WORDS) as u64`): the byte source offset remains
-    /// `src_word_offset * 4`, the byte size `words * 4` — identical behavior,
-    /// now riding the chunked/64-MiB-capped staging machinery.
     pub(crate) fn read_staging_words(
         &self,
         src: &wgpu::Buffer,
@@ -399,9 +306,6 @@ impl RngPipeline {
         count: u32,
         out_buf: &wgpu::Buffer,
     ) {
-        // S-8.3 THE EMPTY-WINDOW NO-OP: count == 0 has no in-window draw, and the
-        // last_block arithmetic below would underflow at draw_start == 0. The WGSL
-        // side already carries the matching guard; keep the host mirror total.
         if count == 0 {
             return;
         }
@@ -412,11 +316,6 @@ impl RngPipeline {
         let first_block = draw_start / 16;
         let last_block = (draw_start + count as u64 - 1) / 16;
         let n_blocks = (last_block - first_block + 1) as u32;
-        // SLICE-SPAN LAW (init/mirror path): S_rng = the DEVICE's workgroup ceiling M
-        // clamped to the window's block count — at n ≤ M·16 (n ≤ ~1.05 M at M = 65 535)
-        // this equals the OLD ceil(nblocks/16) exactly (bit-identity); beyond it, the
-        // slice loop in rng.wgsl main covers the remaining blocks in chunk-passes of
-        // S·16 blocks (the loop's `my_first_draw ≥ win_end` return IS the exit).
         let m = gpu.device.limits().max_compute_workgroups_per_dimension as u64;
         let s: u32 = m.min(u64::from(n_blocks).div_ceil(16)).max(1) as u32;
         let ub = [draw_start as u32, count, s, 0]; // uni.w2 = s (the SLICE-SPAN law)
@@ -451,8 +350,6 @@ impl RngPipeline {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            // SLICE-SPAN LAW: dispatch exactly s workgroups (≤ M — never n-bound); at
-            // the reviewed scales s == the OLD ceil(nblocks/16) (bit-identity).
             pass.dispatch_workgroups(s, 1, 1);
         }
         gpu.queue.submit(Some(enc.finish()));
@@ -460,9 +357,6 @@ impl RngPipeline {
 }
 
 pub struct EnginePipelines {
-    /// F-5 indexed dispatch: pipelines in ENTRY_POINTS order — `dispatch` resolves a
-    /// kernel name to a slot through `index` (no per-call HashMap lookup on the
-    /// pipeline object); unknown names keep the exact panic message.
     pub pipes: Vec<wgpu::ComputePipeline>,
     index: std::collections::HashMap<&'static str, usize>,
     pub bgl: wgpu::BindGroupLayout,
@@ -602,9 +496,6 @@ impl EnginePipelines {
                     compilation_options: Default::default(),
                     cache: None,
                 });
-            // Duplicate-entry guard: a name in ENTRY_POINTS twice would otherwise
-            // silently shadow its slot; the old HashMap built would have been
-            // overwritten. Fail fast at construction instead.
             let prev = index.insert(entry, slot);
             assert!(
                 prev.is_none(),
@@ -636,11 +527,6 @@ impl EnginePipelines {
         let blog_ref = match blog {
             Some(b) => b,
             None => {
-                // n.4 THE DUMMY-LOG LAW: k_cursor_log writes a full 272-word row at
-                // `uni.p16` (up to LOG_ROWS_CAP rows), so a 4-word dummy is a
-                // one-dispatch-away OOB trap for any future caller that passes
-                // None. Size it to the whole log slab; no in-tree caller passes
-                // None today, so this is construction-only.
                 let dummy_words =
                     crate::gpu::engine::LOG_ROWS_CAP * crate::gpu::engine::LOG_ROW_WORDS;
                 _blog_keep = Some(gpu.words_buffer(&vec![0u32; dummy_words], "g13.blog.dummy"));

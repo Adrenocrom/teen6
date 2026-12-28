@@ -111,9 +111,6 @@ pub fn sample_byte(
     sample_logits(&mut logits, temp, gen_rng, mask)
 }
 
-/// Deep generation: the readout is the final residual stream produced while
-/// consuming the previous byte, so each step samples from the logits returned
-/// by `deep_forward` and then advances the stack with the sampled byte.
 pub fn deep_bootstrap(
     p: &DeepParams,
     prompt: &[u8],

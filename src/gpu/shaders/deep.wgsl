@@ -1,16 +1,3 @@
-// deep.wgsl — the deep pre-RMSNorm residual minGRU stack (more_depth.md).
-//
-// Concatenated AFTER codec_lib.wgsl. One module, descriptor-driven tensors:
-// every parameter tensor (embedding, per-block matrices/bias/norm, final norm,
-// output head/bias) has a 16-word descriptor in `desc`; `row_map` maps a global
-// row lane to (tensor, row). The same kernels serve every rung, which is what
-// makes the mixed-rung law (embedding/head/norms R0, middle R1) a layout
-// property rather than a separate code path.
-//
-// Training is chunked BPTT: `chunk` bytes are forwarded with activations saved
-// per (t, layer), then backpropagated in reverse with the recurrent-state
-// gradient carried across the chunk, then ONE Adam update + SR writeback runs.
-// chunk == 1 is the online limit.
 
 struct Uni {
     n: u32,
@@ -111,11 +98,6 @@ struct Uni {
 @group(0) @binding(28) var<uniform> uni: Uni;
 
 const VOCAB: u32 = 256u;
-// DeepPipelines::dispatch uses a 2-D grid when a kernel needs more than
-// 65535 workgroups: x is clamped to 65535 and y carries the overflow. Every
-// deep kernel is workgroup_size(64) except the single-lane cursor kernels, so
-// the linear lane id is gid.x + gid.y * 65535 * 64 (gid.y == 0 for the
-// single-lane dispatches and for all grids that fit in one dimension).
 fn lid(gid: vec3<u32>) -> u32 {
     return gid.x + gid.y * 4194240u;
 }
@@ -243,17 +225,10 @@ fn store_alpha_byte(tid: u32, r: u32, s: u32, b: u32) {
     let idx = du(tid, D_ALPHA_OFF) + r * du(tid, D_NSLAB) + s;
     let widx = idx / 4u;
     let shift = (idx & 3u) * 8u;
-    // Rows are byte-packed, so adjacent rows can share a u32 word. Atomic
-    // byte replacement keeps one row's write from clobbering another's.
     atomicAnd(&alpha[widx], ~(0xFFu << shift));
     atomicOr(&alpha[widx], b << shift);
 }
 
-// ---------------------------------------------------------------------------
-// Step/layer cursors. One submit runs the whole chunk; these tiny kernels
-// advance the (t, layer) counters so no per-dispatch host uniform writes are
-// needed.
-// ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
 fn k_init_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
@@ -310,9 +285,6 @@ fn k_set_layer_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur[10] = cur[10] - 1u;
 }
 
-// ---------------------------------------------------------------------------
-// Zeroing + decode.
-// ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lid(gid);
@@ -341,9 +313,6 @@ fn k_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Forward.
-// ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lid(gid);
@@ -375,9 +344,6 @@ fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
         scratch[uni.off_normed + i] = nv;
         acts[uni.off_a_normed + act_off(t, l, i)] = nv;
         acts[uni.off_a_in + act_off(t, l, i)] = scratch[uni.off_stream + i];
-        // Snapshot the layer's recurrent state BEFORE k_cell_fwd writes the
-        // new cells. k_cell_fwd lanes read every h_prev[j], so reading the
-        // live h_state there would race the per-lane h_state writes.
         acts[uni.off_a_hprev + act_off(t, l, i)] = h_state[l * uni.n + i];
     }
 }
@@ -495,9 +461,6 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_buf[uni.off_ce + t] = ce;
 }
 
-// ---------------------------------------------------------------------------
-// Backward.
-// ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_load_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = lid(gid);
@@ -669,9 +632,6 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Adam + writeback.
-// ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn k_adam(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lid(gid);
@@ -694,8 +654,6 @@ fn k_adam_q8(
     @builtin(workgroup_id) wgid: vec3<u32>,
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
-    // One workgroup per 64-parameter block. The host dispatches a 2-D grid
-    // (x <= 65535, y = ceil(blocks / 65535)); reconstruct the linear block.
     let block = wgid.x + wgid.y * 65535u;
     if block >= uni.adam_nblocks { return; }
     let lane = lid3.x;
@@ -703,8 +661,6 @@ fn k_adam_q8(
     let lane_active = i < uni.param_count;
     let nb = uni.adam_nblocks;
 
-    // Dequantize the previous moments. A zero scale means the whole block is
-    // exactly zero regardless of its codes.
     let sm_old = bitcast<f32>(q8_m[block]);
     let sv_old = bitcast<f32>(q8_v[block]);
     let m_word = q8_m[nb + block * 16u + lane / 4u];
@@ -730,7 +686,6 @@ fn k_adam_q8(
         vv = 0.999 * v_old + bitcast<f32>(uni.one_m_b2) * grad * grad;
     }
 
-    // Workgroup max-reduction of |mm| and vv. Tail lanes contribute zero.
     red_m[lane] = abs(mm);
     red_v[lane] = vv;
     workgroupBarrier();
@@ -754,9 +709,6 @@ fn k_adam_q8(
     }
     workgroupBarrier();
 
-    // Stochastic-round the new moments into int8/u8 codes. The rounding draws
-    // are domain-separated bijective mixes of the same rngd[i] word the fp32
-    // writeback uses, so m and v never share a rounding decision.
     let sm = q8_scale_m;
     let sv = q8_scale_v;
     var cm: i32 = 0;
@@ -773,9 +725,6 @@ fn k_adam_q8(
         if q8_finite(qv) {
             let u = q8_sr_uniform(rngd[i], Q8_DOMAIN_V);
             cv = q8_sr_code(qv, u, 0, 255);
-            // Zero-curvature guard: a nonzero second moment must not collapse
-            // to code 0, or the Adam denominator would be only 1e-8 while a
-            // nonzero m code could still drive a huge update.
             if cv == 0 && vv > 0.0 {
                 cv = 1;
             }
@@ -798,19 +747,11 @@ fn k_adam_q8(
         q8_v[nb + block * 16u + lane] = vw;
     }
 
-    // CRITICAL: the parameter update uses the DEQUANTIZED JUST-WRITTEN
-    // quantized moments, not mm/vv. Resume therefore continues from exactly
-    // the state the sidecar stores (no fp32-only drift).
     if lane_active {
         let m_hat = f32(cm) * sm;
         let v_hat = f32(cv) * sv;
         let mh = m_hat / bc1;
         let vh = v_hat / bc2;
-        // Safety guard for a degenerate stored state (v code 0 with a nonzero
-        // m code): the bare formula would divide by 1e-8 and amplify the m
-        // code into a huge step. Self-produced q8 states never reach this
-        // (the code guard above keeps v nonzero whenever vv is nonzero), but
-        // a sidecar is external input.
         if v_hat > 0.0 {
             let lr = select(bitcast<f32>(uni.eta_core), bitcast<f32>(uni.eta_out), param_lr[i] == 1u);
             w[i] = w[i] - lr * mh / (sqrt(vh) + 1e-8);
@@ -828,8 +769,6 @@ var<workgroup> stage_v: array<u32, 64>;
 const Q8_DOMAIN_M: u32 = 0x4D3C2B1Au;
 const Q8_DOMAIN_V: u32 = 0xA1B2C3D4u;
 
-/// Bijective 32-bit mix (odd multipliers + xor-shifts are invertible mod
-/// 2^32), domain-separated so the m and v rounding streams are independent.
 fn q8_mix32(x: u32, domain: u32) -> u32 {
     var h = x ^ domain;
     h = h * 0x9E3779B1u;
@@ -841,7 +780,6 @@ fn q8_mix32(x: u32, domain: u32) -> u32 {
     return h;
 }
 
-/// Uniform in [0, 1) from the mixed draw (24 random bits, 2^-24 resolution).
 fn q8_sr_uniform(x: u32, domain: u32) -> f32 {
     return f32(q8_mix32(x, domain) >> 8u) * 5.960464477539063e-08;
 }
@@ -857,8 +795,6 @@ fn q8_finite(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
 }
 
-/// Stochastic round `q` to an integer in [lo, hi]: floor plus one with
-/// probability equal to the fractional part.
 fn q8_sr_code(q: f32, u: f32, lo: i32, hi: i32) -> i32 {
     let nn = floor(q);
     var frac = q - nn;
@@ -930,7 +866,6 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         return;
     }
-    // R2: deterministic ternary (D-twn), zero draws.
     let nslab = du(tid, D_NSLAB);
     let slab = du(tid, D_SLAB);
     for (var s: u32 = 0u; s < nslab; s++) {
@@ -991,13 +926,11 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
             let byteoff = l * uni.hq_stride + 2u * i;
             let widx = byteoff / 4u;
             let shift = (byteoff & 2u) * 8u;
-            // Layers are byte-packed; adjacent layers can share a word.
             atomicAnd(&hq[widx], ~(0xFFFFu << shift));
             atomicOr(&hq[widx], code << shift);
         }
         return;
     }
-    // int8 state: per-64 slab e4m3 alpha + SR codes, alpha tail after codes.
     let ns = (n + 63u) / 64u;
     for (var s: u32 = 0u; s < ns; s++) {
         let lo = s * 64u;
@@ -1042,25 +975,6 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scan-compatible forward/backward (input-only candidate/gate).
-//
-// The recurrence h_t = a_t h_{t-1} + b_t is an affine map, so a whole chunk is
-// evaluated with a Hillis-Steele inclusive prefix scan over (A,B) pairs:
-//   (A_t,B_t) = (a_t A_{t-1}, a_t B_{t-1} + b_t),  h_t = A_t h_init + B_t.
-// scan_src/scan_dst hold interleaved pairs: idx = 2*(t*n+i), [idx]=A/a/c,
-// [idx+1]=B/b/d. aux holds the direct stream [0,C*n) and logits
-// [C*n, C*n+C*VOCAB).
-//
-// Layer index ping-pong (race-free, no host writes inside the pass):
-//   forward: k_scan_embed sets cur[10]=0; k_scan_norm/k_scan_coeffs read
-//   cur[10]; k_scan_coeffs lane 0 publishes cur[1]=cur[10]; k_scan_emit reads
-//   cur[1] and lane 0 advances cur[10]=cur[1]+1.
-//   backward: k_scan_bwd_out sets cur[10]=L-1; k_scan_bwd_init reads cur[10]
-//   and lane 0 publishes cur[1]=cur[10]; the remaining backward kernels read
-//   cur[1]; k_scan_grad_norm lane 0 advances cur[10]=cur[1]-1.
-// Each writer touches the register the other lanes are NOT reading.
-// ---------------------------------------------------------------------------
 fn scan_ds_dq(r: f32, cand: f32, gate: f32, hp: f32) -> vec2<f32> {
     let dc = r * gate;
     let dg = r * (cand - hp);
