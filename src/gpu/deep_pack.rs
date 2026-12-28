@@ -445,8 +445,5 @@ pub fn unpack_params(
 }
 
 pub fn deep_param_count_of(params: &Params) -> u64 {
-    match &params.deep {
-        Some(d) => d.param_count(),
-        None => crate::model::param_count(params.nh),
-    }
+    params.deep.param_count()
 }

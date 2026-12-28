@@ -1,5 +1,5 @@
-use crate::eval::{deep_forward, next_state};
-use crate::model::{DeepParams, Params};
+use crate::eval::deep_forward;
+use crate::model::DeepParams;
 use crate::u::ChaCha8;
 
 const SOFTCAP: f32 = 30.0;
@@ -36,12 +36,19 @@ impl Utf8Mask {
     }
 }
 
-pub fn bootstrap(params: &Params, prompt: &[u8], warm_h: Option<Vec<f32>>) -> Vec<f32> {
-    let mut h = warm_h.unwrap_or_else(|| vec![0.0f32; params.nh]);
+pub fn deep_bootstrap(
+    p: &DeepParams,
+    prompt: &[u8],
+    warm: Option<Vec<Vec<f32>>>,
+) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let mut states = warm.unwrap_or_else(|| vec![vec![0.0f32; p.nh]; p.layers]);
+    let mut logits = vec![0.0f32; 256];
     for &b in prompt {
-        h = next_state(params, &h, b);
+        let (s, l) = deep_forward(p, &states, b);
+        states = s;
+        logits = l;
     }
-    h
+    (states, logits)
 }
 
 fn sample_logits(
@@ -84,46 +91,6 @@ fn sample_logits(
         }
         best as u8
     }
-}
-
-pub fn sample_byte(
-    params: &Params,
-    h: &[f32],
-    gen_softcap: bool,
-    temp: Option<f32>,
-    gen_rng: &mut ChaCha8,
-    mask: &Utf8Mask,
-) -> u8 {
-    let n = params.nh;
-    let mut logits = vec![0.0f32; 256];
-    for r in 0..256 {
-        let mut s = crate::u::f16_to_f32(params.b_out[r]);
-        for j in 0..n {
-            s += params.w_out.dequant(r, j) * h[j];
-        }
-        logits[r] = s;
-    }
-    if gen_softcap {
-        for l in logits.iter_mut() {
-            *l = (*l / SOFTCAP).tanh() * SOFTCAP;
-        }
-    }
-    sample_logits(&mut logits, temp, gen_rng, mask)
-}
-
-pub fn deep_bootstrap(
-    p: &DeepParams,
-    prompt: &[u8],
-    warm: Option<Vec<Vec<f32>>>,
-) -> (Vec<Vec<f32>>, Vec<f32>) {
-    let mut states = warm.unwrap_or_else(|| vec![vec![0.0f32; p.nh]; p.layers]);
-    let mut logits = vec![0.0f32; 256];
-    for &b in prompt {
-        let (s, l) = deep_forward(p, &states, b);
-        states = s;
-        logits = l;
-    }
-    (states, logits)
 }
 
 fn deep_generate_inner(
@@ -180,53 +147,4 @@ pub fn deep_generate_warm(
     gen_seed: u64,
 ) -> Vec<u8> {
     deep_generate_inner(p, Some(warm_states), prompt, n, gen_softcap, temp, gen_seed)
-}
-
-pub fn generate(
-    params: &Params,
-    prompt: &[u8],
-    n: usize,
-    gen_softcap: bool,
-    temp: Option<f32>,
-    gen_seed: u64,
-) -> Vec<u8> {
-    let mut h = bootstrap(params, prompt, None);
-    let mut mask = Utf8Mask::new();
-    for &b in prompt {
-        mask.advance(b);
-    }
-    let mut gen_rng = ChaCha8::from_u64_seed(gen_seed);
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let b = sample_byte(params, &h, gen_softcap, temp, &mut gen_rng, &mask);
-        out.push(b);
-        mask.advance(b);
-        h = next_state(params, &h, b);
-    }
-    out
-}
-
-pub fn generate_warm(
-    params: &Params,
-    warm_h: Vec<f32>,
-    prompt: &[u8],
-    n: usize,
-    gen_softcap: bool,
-    temp: Option<f32>,
-    gen_seed: u64,
-) -> Vec<u8> {
-    let mut h = bootstrap(params, prompt, Some(warm_h));
-    let mut mask = Utf8Mask::new();
-    for &b in prompt {
-        mask.advance(b);
-    }
-    let mut gen_rng = ChaCha8::from_u64_seed(gen_seed);
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let b = sample_byte(params, &h, gen_softcap, temp, &mut gen_rng, &mask);
-        out.push(b);
-        mask.advance(b);
-        h = next_state(params, &h, b);
-    }
-    out
 }

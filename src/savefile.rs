@@ -3,11 +3,11 @@ use std::ops::Range;
 use crate::matter::{Rung, VOCAB};
 use crate::model::{Exec, Params};
 use crate::state_matter::StateMatter;
-use crate::u::{fnv1a32, SplitMix64};
+use crate::u::fnv1a32;
 
 pub const MAGIC: &[u8; 8] = b"TEENV600";
 
-pub const CORE_SECTION_IDS: [u32; 14] = [1, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26, 27];
+pub const CORE_SECTION_IDS: [u32; 8] = [1, 5, 6, 7, 8, 9, 26, 27];
 
 pub const DEEP_SECTION_ID: u32 = 26;
 
@@ -35,8 +35,8 @@ impl std::fmt::Display for SaveError {
         match self {
             SaveError::BadMagic => write!(f, "savefile: bad magic (not TEENV600)"),
             SaveError::BadVersion => write!(f, "savefile: bad version/section id"),
-            SaveError::LegacyTail => write!(f, "savefile: legacy tail section (THZ0/WLAD/YNGM/VB01); teen6-min refuses these savefiles"),
-            SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 20 21 22 23 24 25 26 27)"),
+            SaveError::LegacyTail => write!(f, "savefile: legacy one-layer sections (20-25) or legacy tails refused: this build is deep-only"),
+            SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 26 27)"),
             SaveError::StatePayload => write!(f, "savefile: state payload length wrong for the recorded state rung (min stores state rung on disk)"),
             SaveError::Checksum => write!(f, "savefile: section checksum mismatch"),
             SaveError::Truncated => write!(f, "savefile: truncated payload"),
@@ -45,17 +45,15 @@ impl std::fmt::Display for SaveError {
     }
 }
 
-fn put_u32(o: &mut Vec<u8>, v: u32) {
-    o.extend_from_slice(&v.to_le_bytes());
-}
 fn put_u64(o: &mut Vec<u8>, v: u64) {
     o.extend_from_slice(&v.to_le_bytes());
 }
-fn put_f32_vec(o: &mut Vec<u8>, v: &[f32]) {
+fn put_u32(o: &mut Vec<u8>, v: u32) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+fn put_bytes(o: &mut Vec<u8>, v: &[u8]) {
     put_u64(o, v.len() as u64);
-    for &x in v {
-        o.extend_from_slice(&x.to_le_bytes());
-    }
+    o.extend_from_slice(v);
 }
 
 fn section(out: &mut Vec<u8>, id: u32, body: &[u8]) {
@@ -186,11 +184,6 @@ fn read_f32_slice(b: &[u8], o: &mut usize) -> Result<Vec<f32>, SaveError> {
     Ok(v)
 }
 
-fn put_bytes(o: &mut Vec<u8>, v: &[u8]) {
-    put_u64(o, v.len() as u64);
-    o.extend_from_slice(v);
-}
-
 fn read_bytes(b: &[u8], o: &mut usize) -> Result<Vec<u8>, SaveError> {
     let len = usize::try_from(rd_u64c(b, *o)?).map_err(|_| SaveError::RangeViolation)?;
     *o = o.checked_add(8).ok_or(SaveError::RangeViolation)?;
@@ -203,15 +196,17 @@ fn read_bytes(b: &[u8], o: &mut usize) -> Result<Vec<u8>, SaveError> {
     Ok(v)
 }
 
+fn state_wire_len_of(n: usize, state: StateMatter) -> usize {
+    match state {
+        StateMatter::Fp32 => 0,
+        StateMatter::Fp16Sr => 2 * n,
+        StateMatter::Int8Sr => n + n.div_ceil(crate::state_matter::STATE_SLAB),
+    }
+}
+
 fn deep_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 4 * 8; // layers, mixed, nh, slab
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * d.nh,
-        StateMatter::Int8Sr => {
-            d.nh + (d.nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
-        }
-    };
+    let state_wire_len = state_wire_len_of(d.nh, exec.state);
     len += tensor_blob_len(&d.embed);
     for (l, blk) in d.blocks.iter().enumerate() {
         len += tensor_blob_len(&blk.w_in_c);
@@ -243,13 +238,7 @@ fn put_deep_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
     put_u64(o, d.nh as u64);
     put_u64(o, d.slab as u64);
     put_tensor(o, &d.embed);
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * d.nh,
-        StateMatter::Int8Sr => {
-            d.nh + (d.nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
-        }
-    };
+    let state_wire_len = state_wire_len_of(d.nh, exec.state);
     for (l, blk) in d.blocks.iter().enumerate() {
         put_tensor(o, &blk.w_in_c);
         put_tensor(o, &blk.w_in_g);
@@ -280,7 +269,7 @@ fn put_deep_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
 fn read_deep_payload(
     b: &[u8],
     state: StateMatter,
-) -> Result<(crate::model::DeepParams, Vec<Vec<f32>>, Vec<Vec<u8>>), SaveError> {
+) -> Result<DeepPayload, SaveError> {
     let mut o = 0usize;
     let layers = usize::try_from(rd_u64c(b, o)?).map_err(|_| SaveError::RangeViolation)?;
     let mixed = rd_u64c(b, o + 8)? != 0;
@@ -367,11 +356,7 @@ fn read_deep_payload(
 
 fn scan_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 4 * 8; // layers, mixed, nh, slab
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * d.nh,
-        StateMatter::Int8Sr => d.nh + d.nh.div_ceil(crate::state_matter::STATE_SLAB),
-    };
+    let state_wire_len = state_wire_len_of(d.nh, exec.state);
     len += tensor_blob_len(&d.embed);
     for (l, blk) in d.blocks.iter().enumerate() {
         len += tensor_blob_len(&blk.w_in_c);
@@ -401,11 +386,7 @@ fn put_scan_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
     put_u64(o, d.nh as u64);
     put_u64(o, d.slab as u64);
     put_tensor(o, &d.embed);
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * d.nh,
-        StateMatter::Int8Sr => d.nh + d.nh.div_ceil(crate::state_matter::STATE_SLAB),
-    };
+    let state_wire_len = state_wire_len_of(d.nh, exec.state);
     for (l, blk) in d.blocks.iter().enumerate() {
         put_tensor(o, &blk.w_in_c);
         put_tensor(o, &blk.w_in_g);
@@ -521,17 +502,7 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     let mut h1 = Vec::new();
     put_u64(&mut h1, params.nh as u64);
     put_u64(&mut h1, params.slab as u64);
-    put_u64(
-        &mut h1,
-        match params.deep {
-            Some(_) => 0,
-            None => match params.w_hv.rung {
-                Rung::R0 => 0,
-                Rung::R1 => 1,
-                Rung::R2 => 2,
-            },
-        },
-    );
+    put_u64(&mut h1, 0 /* rung slot: deep-only, kept for byte-compat with existing deep savefiles */);
     put_u64(
         &mut h1,
         match exec.state {
@@ -541,30 +512,6 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
         },
     );
     section(&mut out, 1, &h1);
-
-    if params.deep.is_none() {
-        for (t, id) in [
-            (&params.w_hv, 20),
-            (&params.w_hh, 21),
-            (&params.w_ina, 22),
-            (&params.w_hha, 23),
-            (&params.w_out, 24),
-        ] {
-            let mut b = Vec::new();
-            put_u64(&mut b, t.rows as u64);
-            put_u64(&mut b, t.cols as u64);
-            put_u64(&mut b, t.slab as u64);
-            put_u64(&mut b, (t.nslab) as u64);
-            put_u64(&mut b, t.codes.len() as u64);
-            b.extend_from_slice(&t.codes);
-            b.extend_from_slice(&t.alpha);
-            section(&mut out, id, &b);
-        }
-        let mut bb = Vec::new();
-        put_f32_vec_u16(&mut bb, &params.b);
-        put_f32_vec_u16(&mut bb, &params.b_out);
-        section(&mut out, 25, &bb);
-    }
 
     let mut s5 = Vec::new();
     let state_wire_len = match exec.state {
@@ -578,56 +525,32 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     };
     let hq_fallback: Vec<u8>;
     let h_fallback: Vec<f32>;
-    let (h_save, hq_save): (&[f32], &[u8]) = match &params.deep {
-        Some(_) => {
-            let h = exec.h_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
-            let h = if h.len() == params.nh {
-                h
-            } else {
-                h_fallback = vec![0.0; params.nh];
-                &h_fallback
-            };
-            let hq = exec.h_q_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
-            let hq = if hq.len() == state_wire_len {
-                hq
-            } else {
-                hq_fallback = vec![0u8; state_wire_len];
-                &hq_fallback
-            };
-            (h, hq)
-        }
-        None => (&exec.h, &exec.h_q),
+    let h = exec.h_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
+    let h = if h.len() == params.nh {
+        h
+    } else {
+        h_fallback = vec![0.0; params.nh];
+        &h_fallback
     };
-    put_u64(&mut s5, h_save.len() as u64);
-    put_u64(&mut s5, hq_save.len() as u64);
-    s5.extend_from_slice(hq_save);
-    for &x in h_save {
+    let hq = exec.h_q_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
+    let hq = if hq.len() == state_wire_len {
+        hq
+    } else {
+        hq_fallback = vec![0u8; state_wire_len];
+        &hq_fallback
+    };
+    put_u64(&mut s5, h.len() as u64);
+    put_u64(&mut s5, hq.len() as u64);
+    s5.extend_from_slice(hq);
+    for &x in h {
         s5.extend_from_slice(&x.to_le_bytes());
     }
     section(&mut out, 5, &s5);
 
     let mut s6 = Vec::new();
-    put_f32_vec(&mut s6, &exec.d_act);
-    put_f32_vec(&mut s6, &exec.d_gate);
-    put_f32_vec(&mut s6, &exec.d_out);
-    for &a in &exec.age {
-        put_u32(&mut s6, a);
-    }
-    for &c in &exec.cooldown {
-        put_u32(&mut s6, c as u32);
-    }
-    for &m in &exec.mask_h {
-        s6.push(if m { 1 } else { 0 });
-    }
-    for &m in &exec.m_freq {
-        put_u32(&mut s6, m as u32);
-    }
-    put_u64(&mut s6, exec.interrupts);
-    put_u64(&mut s6, exec.birth_limited_noops);
     put_u64(&mut s6, exec.wb_writes);
     put_u64(&mut s6, exec.wb_changes);
-    put_f32_vec(&mut s6, &[exec.e_state_ema, exec.ce_decay_ema]);
-    put_u64(&mut s6, 0);
+    put_u64(&mut s6, exec.e_state_ema.to_bits() as u64);
     section(&mut out, 6, &s6);
 
     let mut s7 = Vec::new();
@@ -645,7 +568,8 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     put_u64(&mut s9, eval_meta.runlog_digest);
     section(&mut out, 9, &s9);
 
-    if let Some(d) = &params.deep {
+    {
+        let d = &params.deep;
         let mut payload = Vec::new();
         let id = if d.scan {
             put_scan_payload(&mut payload, d, exec);
@@ -663,77 +587,37 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
 }
 
 pub fn model_len(params: &Params, exec: &Exec, _eval_meta: &EvalMeta) -> u64 {
-    let s6_len = (8 + 4 * exec.d_act.len() as u64)
-        + (8 + 4 * exec.d_gate.len() as u64)
-        + (8 + 4 * exec.d_out.len() as u64)
-        + 4 * exec.age.len() as u64
-        + 4 * exec.cooldown.len() as u64
-        + exec.mask_h.len() as u64
-        + 4 * exec.m_freq.len() as u64
-        + 8
-        + 8
-        + 8
-        + 8
-        + 8
-        + 8
-        + 8;
-    if let Some(d) = &params.deep {
-        let mut len: u64 = 8 + 7 * 20 + 4;
-        len += 32; // s1
-        let state_wire_len = match exec.state {
-            StateMatter::Fp32 => 0,
-            StateMatter::Fp16Sr => 2 * params.nh,
-            StateMatter::Int8Sr => {
-                params.nh
-                    + (params.nh + crate::state_matter::STATE_SLAB - 1)
-                        / crate::state_matter::STATE_SLAB
-            }
-        };
-        let h_len = exec.h_layers.last().map(|v| v.len()).unwrap_or(0);
-        let h_len = if h_len == params.nh { h_len } else { params.nh };
-        let hq_len = exec.h_q_layers.last().map(|v| v.len()).unwrap_or(0);
-        let hq_len = if hq_len == state_wire_len {
-            hq_len
-        } else {
-            state_wire_len
-        };
-        len += 16 + hq_len as u64 + 4 * h_len as u64; // s5
-        len += s6_len;
-        len += 40; // s7
-        len += 8; // s8
-        len += 8; // s9
-        len += if d.scan {
-            scan_payload_len(d, exec)
-        } else {
-            deep_payload_len(d, exec)
-        };
-        return len;
-    }
-    let mut len: u64 = 8 + 12 * 20 + 4;
-    len += 32; // s1: nh, slab, rung, state (4 × u64)
-    for t in [
-        &params.w_hv,
-        &params.w_hh,
-        &params.w_ina,
-        &params.w_hha,
-        &params.w_out,
-    ] {
-        len += 40 + t.codes.len() as u64 + t.alpha.len() as u64;
-    }
-    len += 16 + 2 * params.b.len() as u64 + 2 * params.b_out.len() as u64; // s25
-    len += 16 + exec.h_q.len() as u64 + 4 * exec.h.len() as u64; // s5
-    len += s6_len;
-    len += 40; // s7: sr_seed, n_tokens, heldout_start, eval_shift, seed_chain
-    len += 8; // s8: gen_seed
-    len += 8; // s9: runlog_digest
+    let d = &params.deep;
+    let state_wire_len = match exec.state {
+        StateMatter::Fp32 => 0,
+        StateMatter::Fp16Sr => 2 * params.nh,
+        StateMatter::Int8Sr => {
+            params.nh
+                + (params.nh + crate::state_matter::STATE_SLAB - 1)
+                    / crate::state_matter::STATE_SLAB
+        }
+    };
+    let h_len = exec.h_layers.last().map(|v| v.len()).unwrap_or(0);
+    let h_len = if h_len == params.nh { h_len } else { params.nh };
+    let hq_len = exec.h_q_layers.last().map(|v| v.len()).unwrap_or(0);
+    let hq_len = if hq_len == state_wire_len {
+        hq_len
+    } else {
+        state_wire_len
+    };
+    let mut len: u64 = 8 + 7 * 20 + 4; // magic + section framing + checksum trailer
+    len += 32; // s1
+    len += 16 + hq_len as u64 + 4 * h_len as u64; // s5
+    len += 24; // s6
+    len += 40; // s7
+    len += 8; // s8
+    len += 8; // s9
+    len += if d.scan {
+        scan_payload_len(d, exec)
+    } else {
+        deep_payload_len(d, exec)
+    };
     len
-}
-
-fn put_f32_vec_u16(o: &mut Vec<u8>, v: &[u16]) {
-    put_u64(o, v.len() as u64);
-    for &x in v {
-        o.extend_from_slice(&x.to_le_bytes());
-    }
 }
 
 pub struct EvalMeta {
@@ -762,46 +646,6 @@ fn span_of<'a>(
         .find(|(i, _)| *i == id)
         .map(|(_, span)| &bytes[span.start..span.end])
         .ok_or(SaveError::BadVersion)
-}
-
-pub fn peek_layers(bytes: &[u8]) -> Result<Option<usize>, SaveError> {
-    if bytes.len() < 8 + 8 + 4 || &bytes[0..8] != MAGIC {
-        return Err(SaveError::BadMagic);
-    }
-    let end = bytes.len().saturating_sub(4);
-    let mut cur = 8usize;
-    let mut found_id: Option<u32> = None;
-    let mut found_layers: Option<usize> = None;
-    while cur < end {
-        if end - cur < 20 {
-            return Err(SaveError::Truncated);
-        }
-        let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
-        let len64 = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap());
-        let blen = usize::try_from(len64).map_err(|_| SaveError::RangeViolation)?;
-        let boff = cur.checked_add(20).ok_or(SaveError::RangeViolation)?;
-        let bend = boff.checked_add(blen).ok_or(SaveError::RangeViolation)?;
-        if bend > end {
-            return Err(SaveError::Truncated);
-        }
-        if id == DEEP_SECTION_ID || id == SCAN_SECTION_ID {
-            if let Some(prev) = found_id {
-                if prev != id {
-                    return Err(SaveError::RangeViolation);
-                }
-            } else {
-                if blen < 8 {
-                    return Err(SaveError::RangeViolation);
-                }
-                let layers = u64::from_le_bytes(bytes[boff..boff + 8].try_into().unwrap());
-                found_layers =
-                    Some(usize::try_from(layers).map_err(|_| SaveError::RangeViolation)?);
-                found_id = Some(id);
-            }
-        }
-        cur = bend;
-    }
-    Ok(found_layers)
 }
 
 pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
@@ -842,18 +686,35 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         cur = bend;
     }
 
+    let has_deep = sections.iter().any(|(i, _)| *i == DEEP_SECTION_ID);
+    let has_scan = sections.iter().any(|(i, _)| *i == SCAN_SECTION_ID);
+    if has_deep && has_scan {
+        return Err(SaveError::RangeViolation);
+    }
+    if !has_deep && !has_scan {
+        // deep-only: require a deep payload (26/27); anything that carries only the
+        // legacy one-layer sections is a legacy savefile.
+        if sections
+            .iter()
+            .any(|(i, _)| matches!(*i, 10 | 20 | 21 | 22 | 23 | 24 | 25))
+        {
+            return Err(SaveError::LegacyTail);
+        }
+        return Err(SaveError::BadVersion);
+    }
+
     let h1 = span_of(bytes, &sections, 1)?;
     if h1.len() != 32 {
         return Err(SaveError::RangeViolation);
     }
     let nh64 = rd_u64c(h1, 0)?;
     let slab64 = rd_u64c(h1, 8)?;
-    let rung = match rd_u64c(h1, 16)? {
-        0 => Rung::R0,
-        1 => Rung::R1,
-        2 => Rung::R2,
+    // rung slot is unused on this deep-only build (deep files carry 0; the 0..=2
+    // range check stays so the loader keeps validating the field the same way)
+    match rd_u64c(h1, 16)? {
+        0 | 1 | 2 => {}
         _ => return Err(SaveError::RangeViolation),
-    };
+    }
     let state = match rd_u64c(h1, 24)? {
         0 => StateMatter::Fp32,
         16 => StateMatter::Fp16Sr,
@@ -871,7 +732,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     }
     let nh = nh64 as usize;
     let slab = slab64 as usize;
-    let mut sm = SplitMix64::new(0);
     let deep_span = sections
         .iter()
         .find(|(i, _)| *i == DEEP_SECTION_ID)
@@ -880,119 +740,38 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         .iter()
         .find(|(i, _)| *i == SCAN_SECTION_ID)
         .map(|(_, r)| &bytes[r.start..r.end]);
-    if deep_span.is_some() && scan_span.is_some() {
-        return Err(SaveError::RangeViolation);
-    }
-    let mut deep_states: Option<DeepStates> = None;
-    let params = if let Some(db) = deep_span {
+    let (params, deep_states): (Params, DeepStates) = if let Some(db) = deep_span {
         let (d, h_layers, h_q_layers) = read_deep_payload(db, state)?;
         if d.nh != nh || d.slab != slab {
             return Err(SaveError::RangeViolation);
         }
-        deep_states = Some((h_layers, h_q_layers));
-        let dummy = |r: Rung| crate::matter::WTensor::new(0, 0, slab, r);
-        Params {
-            nh,
-            slab,
-            layers: d.layers,
-            mixed_rungs: d.mixed_rungs,
-            deep: Some(d),
-            w_hv: dummy(rung),
-            w_hh: dummy(rung),
-            w_ina: dummy(rung),
-            w_hha: dummy(rung),
-            w_out: dummy(Rung::R0),
-            b: Vec::new(),
-            b_out: Vec::new(),
-        }
+        (
+            Params {
+                nh,
+                slab,
+                layers: d.layers,
+                mixed_rungs: d.mixed_rungs,
+                deep: d,
+            },
+            (h_layers, h_q_layers),
+        )
     } else if let Some(sb) = scan_span {
         let (d, h_layers, h_q_layers) = read_scan_payload(sb, state)?;
         if d.nh != nh || d.slab != slab {
             return Err(SaveError::RangeViolation);
         }
-        deep_states = Some((h_layers, h_q_layers));
-        let dummy = |r: Rung| crate::matter::WTensor::new(0, 0, slab, r);
-        Params {
-            nh,
-            slab,
-            layers: d.layers,
-            mixed_rungs: d.mixed_rungs,
-            deep: Some(d),
-            w_hv: dummy(rung),
-            w_hh: dummy(rung),
-            w_ina: dummy(rung),
-            w_hha: dummy(rung),
-            w_out: dummy(Rung::R0),
-            b: Vec::new(),
-            b_out: Vec::new(),
-        }
+        (
+            Params {
+                nh,
+                slab,
+                layers: d.layers,
+                mixed_rungs: d.mixed_rungs,
+                deep: d,
+            },
+            (h_layers, h_q_layers),
+        )
     } else {
-        let mut params = Params::new(nh, slab, rung, &mut sm);
-        let bbytes = span_of(bytes, &sections, 25)?;
-        {
-            let read_tensor = |b: &[u8], t: &mut crate::matter::WTensor| -> Result<(), SaveError> {
-                let rows = rd_u64c(b, 0)?;
-                let cols = rd_u64c(b, 8)?;
-                let tslab = rd_u64c(b, 16)?;
-                let nslab = rd_u64c(b, 24)?;
-                let clen = rd_u64c(b, 32)?;
-                if rows != t.rows as u64
-                    || cols != t.cols as u64
-                    || tslab != t.slab as u64
-                    || nslab != t.nslab as u64
-                    || clen != t.codes.len() as u64
-                {
-                    return Err(SaveError::RangeViolation);
-                }
-                let alen = t.alpha.len();
-                let e1 = 40usize
-                    .checked_add(clen as usize)
-                    .ok_or(SaveError::RangeViolation)?;
-                let e2 = e1.checked_add(alen).ok_or(SaveError::RangeViolation)?;
-                if b.len() < e2 {
-                    return Err(SaveError::Truncated);
-                }
-                if b.len() != e2 {
-                    return Err(SaveError::RangeViolation);
-                }
-                t.codes.copy_from_slice(&b[40..e1]);
-                t.alpha.copy_from_slice(&b[e1..e2]);
-                Ok(())
-            };
-            for (id, t) in [
-                (20, &mut params.w_hv),
-                (21, &mut params.w_hh),
-                (22, &mut params.w_ina),
-                (23, &mut params.w_hha),
-                (24, &mut params.w_out),
-            ] {
-                let b = span_of(bytes, &sections, id)?;
-                read_tensor(b, t)?;
-            }
-        }
-        let len_b = rd_u64c(bbytes, 0)?;
-        let off = usize::try_from(len_b.checked_mul(2).ok_or(SaveError::RangeViolation)?)
-            .map_err(|_| SaveError::RangeViolation)?;
-        if off < 2 * params.b.len() {
-            return Err(SaveError::RangeViolation);
-        }
-        let bbase = 8usize
-            .checked_add(off)
-            .and_then(|v| v.checked_add(8))
-            .ok_or(SaveError::RangeViolation)?;
-        let need25 = bbase
-            .checked_add(2 * params.b_out.len())
-            .ok_or(SaveError::RangeViolation)?;
-        if bbytes.len() != need25 {
-            return Err(SaveError::RangeViolation);
-        }
-        for (i, c) in params.b.iter_mut().enumerate() {
-            *c = u16::from_le_bytes([bbytes[8 + 2 * i], bbytes[9 + 2 * i]]);
-        }
-        for (i, c) in params.b_out.iter_mut().enumerate() {
-            *c = u16::from_le_bytes([bbytes[bbase + 2 * i], bbytes[bbase + 1 + 2 * i]]);
-        }
-        params
+        return Err(SaveError::BadVersion);
     };
     let s7 = span_of(bytes, &sections, 7)?;
     let s6 = span_of(bytes, &sections, 6)?;
@@ -1019,6 +798,7 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let mut exec = Exec::new(nh, meta.eval_shift);
     exec.state = state;
     let s5 = span_of(bytes, &sections, 5)?;
+    let h_len64 = rd_u64c(s5, 0)?;
     let hq_len64 = rd_u64c(s5, 8)?;
     let state_wire_len: usize = match state {
         StateMatter::Fp32 => 0,
@@ -1027,117 +807,41 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
             nh + (nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
         }
     };
-    if hq_len64 != state_wire_len as u64 {
+    let hq_len = state_wire_len;
+    if hq_len64 != state_wire_len as u64 || h_len64 != nh as u64 {
         return Err(SaveError::StatePayload);
     }
-    let hq_len = state_wire_len;
     if s5.len() != 16 + hq_len + 4 * nh {
         return Err(SaveError::RangeViolation);
     }
-    let hbase = 16 + hq_len;
-    exec.h_q = s5[16..16 + hq_len].to_vec();
-    if hq_len != 0 {
-        let mut h = vec![0.0f32; nh];
-        crate::state_matter::state_dequant(&exec.h_q, nh, state, &mut h);
-        exec.h = h;
-    }
-    for (i, v) in exec.h.iter_mut().enumerate() {
-        *v = f32::from_le_bytes(s5[hbase + 4 * i..hbase + 4 * i + 4].try_into().unwrap());
-    }
-    if let Some((h_layers, h_q_layers)) = deep_states {
-        exec.h_layers = h_layers;
-        exec.h_q_layers = h_q_layers;
-        if let Some(last) = exec.h_layers.last() {
-            exec.h = last.clone();
-        }
-        if let Some(last) = exec.h_q_layers.last() {
-            exec.h_q = last.clone();
+    // s5 is the last-layer state mirror of the deep payload; both come from the
+    // same exec at save time, so they must match bitwise.
+    let (h_layers, h_q_layers) = deep_states;
+    if let Some(last) = h_q_layers.last() {
+        if s5[16..16 + hq_len] != last[..] {
+            return Err(SaveError::StatePayload);
         }
     }
+    if let Some(last) = h_layers.last() {
+        for (i, hv) in last.iter().enumerate() {
+            let off = 16 + hq_len + 4 * i;
+            if s5[off..off + 4] != hv.to_le_bytes() {
+                return Err(SaveError::StatePayload);
+            }
+        }
+    }
+    exec.h_layers = h_layers;
+    exec.h_q_layers = h_q_layers;
     exec.sr_seed = rd_u64c(s7, 0)?;
     exec.n_tokens = rd_u64c(s7, 8)?;
 
-    {
-        let mut o = 0usize;
-        let need = |o: usize, k: usize| -> Result<(), SaveError> {
-            match o.checked_add(k) {
-                Some(e) if e <= s6.len() => Ok(()),
-                _ => Err(SaveError::Truncated),
-            }
-        };
-        let rd_f32_vec = |b: &[u8], o: &mut usize| -> Result<Vec<f32>, SaveError> {
-            let l64 = rd_u64c(b, *o)?;
-            let span64 = 8u64
-                .checked_add(l64.checked_mul(4).ok_or(SaveError::RangeViolation)?)
-                .ok_or(SaveError::RangeViolation)?;
-            let vend64 = (*o as u64)
-                .checked_add(span64)
-                .ok_or(SaveError::RangeViolation)?;
-            if vend64 > b.len() as u64 {
-                return Err(SaveError::Truncated);
-            }
-            let l = usize::try_from(l64).map_err(|_| SaveError::RangeViolation)?;
-            let mut v = Vec::with_capacity(l);
-            for i in 0..l {
-                v.push(f32::from_le_bytes(
-                    b[*o + 8 + 4 * i..*o + 8 + 4 * i + 4].try_into().unwrap(),
-                ));
-            }
-            *o += span64 as usize;
-            Ok(v)
-        };
-        let d_act = rd_f32_vec(s6, &mut o)?;
-        let d_gate = rd_f32_vec(s6, &mut o)?;
-        let d_out = rd_f32_vec(s6, &mut o)?;
-        if d_act.len() != nh || d_gate.len() != nh || d_out.len() != 256 {
-            return Err(SaveError::RangeViolation);
-        }
-        exec.d_act = d_act;
-        exec.d_gate = d_gate;
-        exec.d_out = d_out;
-        need(o, 16 * nh)?;
-        for (i, a) in exec.age.iter_mut().enumerate() {
-            *a = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap());
-        }
-        o += 16 * nh;
-        need(o, 4 * nh)?;
-        for (i, c) in exec.cooldown.iter_mut().enumerate() {
-            *c = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap()) as i32;
-        }
-        o += 4 * nh;
-        need(o, nh)?;
-        for (i, m) in exec.mask_h.iter_mut().enumerate() {
-            *m = s6[o + i] != 0;
-        }
-        o += nh;
-        need(o, 4 * 256)?;
-        for (i, m) in exec.m_freq.iter_mut().enumerate() {
-            *m = u32::from_le_bytes(s6[o + 4 * i..o + 4 * i + 4].try_into().unwrap()) as i32;
-        }
-        o += 4 * 256;
-        exec.interrupts = rd_u64c(s6, o)?;
-        o += 8;
-        need(o, 48)?;
-        exec.birth_limited_noops = rd_u64c(s6, o)?;
-        exec.wb_writes = rd_u64c(s6, o + 8)?;
-        exec.wb_changes = rd_u64c(s6, o + 16)?;
-        o += 24;
-        let plen = rd_u64c(s6, o)?;
-        if plen != 2 {
-            return Err(SaveError::RangeViolation);
-        }
-        o += 8;
-        need(o, 8)?;
-        exec.e_state_ema = f32::from_le_bytes(s6[o..o + 4].try_into().unwrap());
-        exec.ce_decay_ema = f32::from_le_bytes(s6[o + 4..o + 8].try_into().unwrap());
-        o += 8;
-        need(o, 8)?;
-        o += 8;
-        exec.r_gate_tick = 0;
-        if s6.len() != o {
-            return Err(SaveError::RangeViolation);
-        }
+    if s6.len() != 24 {
+        return Err(SaveError::RangeViolation);
     }
+    exec.wb_writes = rd_u64c(s6, 0)?;
+    exec.wb_changes = rd_u64c(s6, 8)?;
+    exec.e_state_ema = f32::from_bits(rd_u64c(s6, 16)? as u32);
+
     if sections.iter().any(|(i, _)| *i == 10) {
         return Err(SaveError::LegacyTail);
     }

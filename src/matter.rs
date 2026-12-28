@@ -9,12 +9,6 @@ pub enum Rung {
     R2,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WritebackRule {
-    SR,
-    RN,
-}
-
 #[inline]
 pub fn trit_code(t: i32) -> u8 {
     if t < 0 {
@@ -113,41 +107,6 @@ impl WTensor {
         }
     }
 
-    pub fn dequant_row_into(&self, r: usize, out: &mut [f32]) {
-        let mut a: f32 = self.alpha_of(r, 0);
-        let mut cur: usize = usize::MAX;
-        match self.rung {
-            Rung::R0 => {
-                for j in 0..self.cols {
-                    out[j] = f16_to_f32(self.f16_at(r, j));
-                }
-            }
-            Rung::R1 => {
-                let rl = row_len(self.rung, self.cols);
-                let base = r * rl;
-                for j in 0..self.cols {
-                    let s = j / self.slab;
-                    if s != cur {
-                        cur = s;
-                        a = self.alpha_of(r, s);
-                    }
-                    out[j] = a * (self.codes[base + j] as i8 as f32);
-                }
-            }
-            Rung::R2 => {
-                for j in 0..self.cols {
-                    let s = j / self.slab;
-                    if s != cur {
-                        cur = s;
-                        a = self.alpha_of(r, s);
-                    }
-                    let t = self.trit_at(r, j);
-                    out[j] = if t == 0 { 0.0 } else { a * (t as f32) };
-                }
-            }
-        }
-    }
-
     #[inline]
     fn set_f16(&mut self, r: usize, j: usize, v: u16) {
         let o = r * row_len(self.rung, self.cols) + 2 * j;
@@ -239,14 +198,6 @@ impl WTensor {
                 }
             }
         }
-    }
-
-    pub fn dequant_all(&self) -> Vec<f32> {
-        let mut out = vec![0.0f32; self.rows * self.cols];
-        for r in 0..self.rows {
-            self.dequant_row_into(r, &mut out[r * self.cols..(r + 1) * self.cols]);
-        }
-        out
     }
 }
 

@@ -3,11 +3,6 @@ use crate::matter::{Rung, WTensor, VOCAB};
 use crate::state_matter::StateMatter;
 use crate::u::SplitMix64;
 
-pub fn param_count(nh: usize) -> u64 {
-    let n = nh as u64;
-    3 * (256 * n) + 2 * n * n + n + 256
-}
-
 pub const ADAM_Q8_BLOCK: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,114 +94,7 @@ pub struct Params {
     pub slab: usize,
     pub layers: usize,
     pub mixed_rungs: bool,
-    pub deep: Option<DeepParams>,
-    pub w_hv: WTensor,
-    pub w_hh: WTensor,
-    pub w_ina: WTensor,
-    pub w_hha: WTensor,
-    pub w_out: WTensor,
-    pub b: Vec<u16>,
-    pub b_out: Vec<u16>,
-}
-
-impl Params {
-    pub fn new(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
-        let w_hv = WTensor::new(nh, VOCAB, slab, rung);
-        let w_ina = WTensor::new(nh, VOCAB, slab, rung);
-        let mut b_out = vec![0u16; VOCAB];
-        for b in b_out.iter_mut() {
-            let mag = (crate::u::LN_1E3
-                + rng.next_f01() as f64 * (crate::u::LN_8 - crate::u::LN_1E3))
-                .exp();
-            let v = if rng.next_f32_unit() < 0.5 {
-                -(mag as f32)
-            } else {
-                mag as f32
-            };
-            *b = crate::matter::f16_code(v);
-        }
-        Self {
-            nh,
-            slab,
-            layers: 1,
-            mixed_rungs: false,
-            deep: None,
-            w_hv,
-            w_hh: WTensor::new(nh, nh, slab, rung),
-            w_ina,
-            w_hha: WTensor::new(nh, nh, slab, rung),
-            w_out: WTensor::new(VOCAB, nh, slab, Rung::R0),
-            b: vec![0u16; nh],
-            b_out,
-        }
-    }
-
-    pub fn seed_input_rows(&mut self, rng: &mut SplitMix64, sigma: f32) {
-        let n = self.nh;
-        let mut row = vec![0.0f32; VOCAB];
-        for r in 0..n {
-            for j in 0..VOCAB {
-                row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
-            }
-            self.w_hv.quantize_row(r, &row);
-            self.w_ina.quantize_row(r, &row);
-        }
-    }
-
-    pub fn seed_fresh(&mut self, rng: &mut SplitMix64) {
-        let (sigma, seed_core) = match self.w_hv.rung {
-            Rung::R0 => (0.05, false),
-            Rung::R1 => (0.25, true),
-            Rung::R2 => (0.05, true),
-        };
-        self.seed_input_rows(rng, sigma);
-        if !seed_core {
-            return;
-        }
-
-        let n = self.nh;
-        let mut row = vec![0.0f32; n];
-        for r in 0..n {
-            for j in 0..n {
-                row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
-            }
-            for s in 0..self.w_hh.nslab {
-                let j = s * self.slab;
-                row[j] = if rng.next_f32_unit() < 0.5 {
-                    -sigma
-                } else {
-                    sigma
-                };
-            }
-            self.w_hh.quantize_row(r, &row);
-
-            for j in 0..n {
-                row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * sigma;
-            }
-            for s in 0..self.w_hha.nslab {
-                let j = s * self.slab;
-                row[j] = if rng.next_f32_unit() < 0.5 {
-                    -sigma
-                } else {
-                    sigma
-                };
-            }
-            self.w_hha.quantize_row(r, &row);
-        }
-    }
-
-    pub fn row_dequant(&self, slot: usize, r: usize, j: usize) -> f32 {
-        self.family_main(slot).dequant(r, j)
-    }
-
-    fn family_main(&self, slot: usize) -> &WTensor {
-        match slot {
-            0 => &self.w_hv,
-            1 => &self.w_hh,
-            2 => &self.w_ina,
-            _ => &self.w_hha,
-        }
-    }
+    pub deep: DeepParams,
 }
 
 #[derive(Clone)]
@@ -370,17 +258,6 @@ impl DeepParams {
 }
 
 impl Params {
-    pub fn new_deep(
-        nh: usize,
-        slab: usize,
-        layers: usize,
-        rung: Rung,
-        mixed_rungs: bool,
-        rng: &mut SplitMix64,
-    ) -> Self {
-        Self::new_deep_ex(nh, slab, layers, rung, mixed_rungs, false, rng)
-    }
-
     pub fn new_deep_ex(
         nh: usize,
         slab: usize,
@@ -390,83 +267,45 @@ impl Params {
         scan: bool,
         rng: &mut SplitMix64,
     ) -> Self {
-        let deep = DeepParams::new_ex(nh, slab, layers, rung, mixed_rungs, scan, rng);
-        let dummy = |r: Rung| WTensor::new(0, 0, slab, r);
         Self {
             nh,
             slab,
             layers,
             mixed_rungs,
-            deep: Some(deep),
-            w_hv: dummy(rung),
-            w_hh: dummy(rung),
-            w_ina: dummy(rung),
-            w_hha: dummy(rung),
-            w_out: dummy(Rung::R0),
-            b: Vec::new(),
-            b_out: Vec::new(),
+            deep: DeepParams::new_ex(nh, slab, layers, rung, mixed_rungs, scan, rng),
         }
     }
 
     pub fn param_count(&self) -> u64 {
-        match &self.deep {
-            Some(d) => d.param_count(),
-            None => param_count(self.nh),
-        }
+        self.deep.param_count()
     }
 }
 
 #[derive(Clone)]
 pub struct Exec {
-    pub h: Vec<f32>,
-    pub h_q: Vec<u8>,
+    pub state: StateMatter,
     pub h_layers: Vec<Vec<f32>>,
     pub h_q_layers: Vec<Vec<u8>>,
-    pub state: StateMatter,
-    pub m_freq: Vec<i32>,
     pub n_tokens: u64,
     pub sr_seed: u64,
-    pub age: Vec<u32>,
-    pub cooldown: Vec<i32>,
-    pub d_act: Vec<f32>,
-    pub d_gate: Vec<f32>,
-    pub d_out: Vec<f32>,
-    pub mask_h: Vec<bool>,
     pub eval_shift: u32,
-    pub interrupts: u64,
-    pub birth_limited_noops: u64,
+    pub e_state_ema: f32,
     pub wb_writes: u64,
     pub wb_changes: u64,
-    pub e_state_ema: f32,
-    pub ce_decay_ema: f32,
-    pub r_gate_tick: u64,
 }
 
 impl Exec {
-    pub fn new(nh: usize, eval_shift: u32) -> Self {
+    pub fn new(_nh: usize, eval_shift: u32) -> Self {
         Self {
-            h: vec![0.0; nh],
-            h_q: Vec::new(),
+            state: StateMatter::Fp32,
             h_layers: Vec::new(),
             h_q_layers: Vec::new(),
-            state: StateMatter::Fp32,
-            m_freq: vec![0; 256],
             n_tokens: 0,
             sr_seed: 0x5EED6,
-            age: vec![0; 4 * nh],
-            cooldown: vec![0; nh],
-            d_act: vec![0.0; nh],
-            d_gate: vec![0.0; nh],
-            d_out: vec![0.0; 256],
-            mask_h: vec![true; nh],
             eval_shift,
-            interrupts: 0,
-            birth_limited_noops: 0,
+            e_state_ema: 0.0,
             wb_writes: 0,
             wb_changes: 0,
-            e_state_ema: 0.0,
-            ce_decay_ema: f32::NAN,
-            r_gate_tick: 0,
         }
     }
 }

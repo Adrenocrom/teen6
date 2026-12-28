@@ -129,8 +129,8 @@ fn deep_pregate(
 fn effective_mid_rung(params: &Params) -> Rung {
     params
         .deep
-        .as_ref()
-        .and_then(|d| d.blocks.first())
+        .blocks
+        .first()
         .map(|b| b.w_in_c.rung)
         .unwrap_or(Rung::R0)
 }
@@ -147,22 +147,6 @@ pub fn train_stream_gpu_deep(
             "deep options out of range: --layers {} --chunk {}",
             deep.layers, deep.chunk
         )));
-    }
-    if deep.adam_state == AdamFormat::Int8 && deep.layers == 1 {
-        return Err(TrainFail::Usage(
-            "--adam-state int8 requires --layers ≥ 2 (deep stack only)".to_string(),
-        ));
-    }
-    if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
-        return Err(TrainFail::Usage(
-            "--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)"
-                .to_string(),
-        ));
-    }
-    if deep.scan && deep.layers == 1 {
-        return Err(TrainFail::Usage(
-            "--scan requires --layers ≥ 2 (the scan-compatible deep stack)".to_string(),
-        ));
     }
     let nh = cfg.hidden;
     let slab = cfg.slab as usize;
@@ -226,7 +210,7 @@ pub fn train_stream_gpu_deep(
             Err(e) => return Err(TrainFail::Load(format!("{e}"))),
         };
         saved_meta = Some(r_meta);
-        if r_params.deep.is_none() || r_params.layers != layers {
+        if r_params.layers != layers {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: --layers {layers} vs savefile layers {}",
                 r_params.layers
@@ -238,7 +222,7 @@ pub fn train_stream_gpu_deep(
                     .to_string(),
             ));
         }
-        if r_params.deep.as_ref().map(|d| d.scan) != Some(deep.scan) {
+        if r_params.deep.scan != deep.scan {
             return Err(TrainFail::Load(
                 "resume: sidecar/savefile mismatch: --scan vs savefile scan architecture"
                     .to_string(),
@@ -278,7 +262,7 @@ pub fn train_stream_gpu_deep(
         } else {
             matter_rung
         };
-        if r_params.deep.as_ref().map(|d| d.embed.rung) != Some(expected_embed) {
+        if r_params.deep.embed.rung != expected_embed {
             return Err(TrainFail::Load(
                 "resume: sidecar/savefile mismatch: --matter-rung vs savefile embedding rung"
                     .to_string(),

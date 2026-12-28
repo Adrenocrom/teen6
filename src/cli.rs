@@ -281,10 +281,6 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         keep_snapshots: 2,
         resume: None,
         budget: 0,
-        prompt_b: None,
-        prompt_text: None,
-        gen_temp: None,
-        gen_seed: None,
     };
     let mut deep = crate::config::DeepOptions::default();
     if let Some(v) = argv.value("--max-tokens") {
@@ -327,7 +323,7 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if let Some(v) = argv.value("--layers") {
         let n = pnum::<usize>("--layers", &v, "an unsigned integer")?;
         if n == 0 || n > 64 {
-            eprintln!("--layers: must be in 1..=64 (a stack of minGRU blocks); got {n}");
+            eprintln!("--layers: must be in 1..=64 (a stack of pre-RMSNorm residual minGRU blocks); got {n}");
             return Err(1);
         }
         deep.layers = n;
@@ -348,18 +344,6 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     }
     if let Some(v) = argv.value("--adam-state") {
         deep.adam_state = padam("--adam-state", &v)?;
-    }
-    if deep.adam_state == AdamFormat::Int8 && deep.layers == 1 {
-        eprintln!("--adam-state int8 requires --layers ≥ 2 (deep stack only)");
-        return Err(1);
-    }
-    if deep.layers == 1 && (deep.chunk > 1 || deep.mixed_rungs) {
-        eprintln!("--chunk > 1 and --mixed-rungs require --layers ≥ 2 (the deep pre-RMSNorm residual stack)");
-        return Err(1);
-    }
-    if deep.scan && deep.layers == 1 {
-        eprintln!("--scan requires --layers ≥ 2 (the scan-compatible deep stack)");
-        return Err(1);
     }
     if let Some(v) = argv.value("--seed") {
         cfg.seed = pnum::<u64>("--seed", &v, "an unsigned 64-bit integer")?;
@@ -498,10 +482,7 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
     }
     let held = &corpus[stored..];
     let h1 = crate::vbytes::h1_unigram(held);
-    let ticks = match &params.deep {
-        Some(d) => crate::eval::deep_heldout_protocol(d, held, meta.eval_shift, h1),
-        None => crate::eval::heldout_protocol(&params, held, meta.eval_shift, h1),
-    };
+    let ticks = crate::eval::deep_heldout_protocol(&params.deep, held, meta.eval_shift, h1);
     for t in ticks {
         println!("tick {} CE {:.6} (H1 {:+.6})", t.tick, t.ce, t.delta1);
     }
@@ -564,24 +545,18 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
         },
     };
     let seed = meta.gen_seed ^ chain_term;
-    let out = if let Some(d) = &params.deep {
-        if exec.h_layers.len() == d.layers {
-            crate::gen::deep_generate_warm(
-                d,
-                exec.h_layers.clone(),
-                &prompt,
-                len,
-                false,
-                temp,
-                seed,
-            )
-        } else {
-            crate::gen::deep_generate(d, &prompt, len, false, temp, seed)
-        }
-    } else if exec.h.len() == params.nh {
-        crate::gen::generate_warm(&params, exec.h.clone(), &prompt, len, false, temp, seed)
+    let out = if exec.h_layers.len() == params.deep.layers {
+        crate::gen::deep_generate_warm(
+            &params.deep,
+            exec.h_layers.clone(),
+            &prompt,
+            len,
+            false,
+            temp,
+            seed,
+        )
     } else {
-        crate::gen::generate(&params, &prompt, len, false, temp, seed)
+        crate::gen::deep_generate(&params.deep, &prompt, len, false, temp, seed)
     };
     let raw = argv.args.iter().any(|a| a == "--raw");
     if raw {

@@ -2,20 +2,13 @@ pub mod deep_driver;
 pub mod deep_engine;
 pub mod deep_pack;
 pub mod driver;
-pub mod engine;
 pub mod pack;
-
-pub use pack::{build_layout, unpack_param_bytes, Layout, Packed};
+pub mod util;
 
 pub mod shaders {
     pub const RNG_WGSL: &str = include_str!("shaders/rng.wgsl");
     pub const CODEC_LIB_WGSL: &str = include_str!("shaders/codec_lib.wgsl");
-    pub const ENGINE_WGSL: &str = include_str!("shaders/engine.wgsl");
     pub const DEEP_WGSL: &str = include_str!("shaders/deep.wgsl");
-    pub const ENGINE_MODULE_WGSL: &str = concat!(
-        include_str!("shaders/codec_lib.wgsl"),
-        include_str!("shaders/engine.wgsl")
-    );
     pub const DEEP_MODULE_WGSL: &str = concat!(
         include_str!("shaders/codec_lib.wgsl"),
         include_str!("shaders/deep.wgsl")
@@ -31,10 +24,9 @@ pub struct Gpu {
     staging: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
-pub const ENGINE_STORAGE_BUFFERS: u32 = 33;
-
 impl Gpu {
     pub async fn try_new() -> Option<Gpu> {
+        const STORAGE_BUFFERS_REQUIRED: u32 = crate::gpu::deep_engine::DEEP_STORAGE_BUFFERS;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
@@ -42,16 +34,16 @@ impl Gpu {
         {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("gpu: no adapter available ({e}); skipping GPU path");
+                eprintln!("gpu: no adapter available ({e}); skipping GPU path (need GPU compute)");
                 return None;
             }
         };
         let info = adapter.get_info();
         let info = format!("{} ({:?})", info.name, info.backend);
         let adapter_limits = adapter.limits();
-        if adapter_limits.max_storage_buffers_per_shader_stage < ENGINE_STORAGE_BUFFERS {
+        if adapter_limits.max_storage_buffers_per_shader_stage < STORAGE_BUFFERS_REQUIRED {
             eprintln!(
-                "gpu: adapter supports {} storage buffers per shader stage, teen6 needs {ENGINE_STORAGE_BUFFERS}; skipping GPU path",
+                "gpu: adapter supports {} storage buffers per shader stage, teen6 needs {STORAGE_BUFFERS_REQUIRED}; skipping GPU path",
                 adapter_limits.max_storage_buffers_per_shader_stage
             );
             return None;
@@ -59,7 +51,7 @@ impl Gpu {
         let mut limits = adapter_limits;
         limits.max_storage_buffers_per_shader_stage = limits
             .max_storage_buffers_per_shader_stage
-            .max(ENGINE_STORAGE_BUFFERS);
+            .max(STORAGE_BUFFERS_REQUIRED);
         let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("teen6-gpu"),
@@ -214,17 +206,6 @@ impl Gpu {
         }
         cache.as_ref().unwrap()
     }
-
-    pub(crate) fn read_staging_words(
-        &self,
-        src: &wgpu::Buffer,
-        src_word_offset: u64,
-        words: usize,
-    ) -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::new();
-        self.read_ranges(&mut [(src, src_word_offset, words, &mut out)]);
-        out
-    }
 }
 
 pub struct RngPipeline {
@@ -309,7 +290,7 @@ impl RngPipeline {
         if count == 0 {
             return;
         }
-        crate::gpu::engine::ensure_stream_window(draw_start, u64::from(count));
+        crate::gpu::util::ensure_stream_window(draw_start, u64::from(count));
         let mut kb = [0u32; 16];
         kb[..8].copy_from_slice(key);
         let key_buf = gpu.words_buffer(&kb, "k_rng.key");
@@ -353,224 +334,5 @@ impl RngPipeline {
             pass.dispatch_workgroups(s, 1, 1);
         }
         gpu.queue.submit(Some(enc.finish()));
-    }
-}
-
-pub struct EnginePipelines {
-    pub pipes: Vec<wgpu::ComputePipeline>,
-    index: std::collections::HashMap<&'static str, usize>,
-    pub bgl: wgpu::BindGroupLayout,
-}
-
-impl EnginePipelines {
-    pub const ENTRY_POINTS: [&'static str; 41] = [
-        "k0_h_load",
-        "k0_h_load_int8",
-        "k1_decode_hv",
-        "k1_decode_ina",
-        "k1_decode_hh",
-        "k1_decode_hha",
-        "k1_decode_out",
-        "k1_decode_b",
-        "k1_decode_bout",
-        "k2_cand_gate",
-        "k4_mix",
-        "k4_copy",
-        "k5_a_rows",
-        "k5_b_softmax",
-        "k5_b_zsum",
-        "k5_c_resid",
-        "k5_d_mfreq",
-        "k5_e_p",
-        "k6_delta",
-        "k6_gc_gg_go",
-        "k7_adam_out",
-        "k7_adam_core",
-        "k7c_counts",
-        "k7c_prefix",
-        "k8_wb_hv",
-        "k8_wb_ina",
-        "k8_wb_hh",
-        "k8_wb_hha",
-        "k8_wb_out",
-        "k8_wb_b",
-        "k8_wb_bout",
-        "k8_wb_hv_r1r2",
-        "k8_wb_ina_r1r2",
-        "k8_wb_hh_r1r2",
-        "k8_wb_hha_r1r2",
-        "k9_state_f16",
-        "k9_state_i8",
-        "repair_f2_tail",
-        "k_zero",
-        "k_rng_folded",
-        "k_cursor_log",
-    ];
-
-    pub fn new(gpu: &Gpu) -> EnginePipelines {
-        let module = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("engine.module (codec_lib + engine.wgsl)"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
-                    shaders::ENGINE_MODULE_WGSL,
-                )),
-            });
-        let mut entries = Vec::with_capacity(ENGINE_STORAGE_BUFFERS as usize + 1);
-        for b in 0..30u32 {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: b,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(4),
-                },
-                count: None,
-            });
-        }
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 30,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(4),
-            },
-            count: None,
-        });
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 31,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(4),
-            },
-            count: None,
-        });
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 32,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(256),
-            },
-            count: None,
-        });
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 33,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(4),
-            },
-            count: None,
-        });
-        let bgl = gpu
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("engine.bgl"),
-                entries: &entries,
-            });
-        let layout = gpu
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("engine.pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-        let mut pipes = Vec::with_capacity(Self::ENTRY_POINTS.len());
-        let mut index = std::collections::HashMap::with_capacity(Self::ENTRY_POINTS.len());
-        for (slot, entry) in Self::ENTRY_POINTS.iter().enumerate() {
-            let entry: &'static str = entry;
-            let pipe = gpu
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&layout),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
-            let prev = index.insert(entry, slot);
-            assert!(
-                prev.is_none(),
-                "engine: duplicate ENTRY_POINTS entry {entry}"
-            );
-            pipes.push(pipe);
-        }
-        EnginePipelines { pipes, index, bgl }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn bind_group(
-        &self,
-        gpu: &Gpu,
-        bufs: [&wgpu::Buffer; 32],
-        uni: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        self.bind_group_extra(gpu, bufs, uni, None)
-    }
-
-    pub fn bind_group_extra(
-        &self,
-        gpu: &Gpu,
-        bufs: [&wgpu::Buffer; 32],
-        uni: &wgpu::Buffer,
-        blog: Option<&wgpu::Buffer>,
-    ) -> wgpu::BindGroup {
-        let _blog_keep;
-        let blog_ref = match blog {
-            Some(b) => b,
-            None => {
-                let dummy_words =
-                    crate::gpu::engine::LOG_ROWS_CAP * crate::gpu::engine::LOG_ROW_WORDS;
-                _blog_keep = Some(gpu.words_buffer(&vec![0u32; dummy_words], "g13.blog.dummy"));
-                _blog_keep.as_ref().unwrap()
-            }
-        };
-        let mut entries = Vec::with_capacity(34);
-        for (b, buf) in bufs.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry {
-                binding: b as u32,
-                resource: buf.as_entire_binding(),
-            });
-        }
-        entries.push(wgpu::BindGroupEntry {
-            binding: 32,
-            resource: uni.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 33,
-            resource: blog_ref.as_entire_binding(),
-        });
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("engine.bg"),
-            layout: &self.bgl,
-            entries: &entries,
-        })
-    }
-
-    pub fn dispatch(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-        bg: &wgpu::BindGroup,
-        name: &str,
-        lanes: u32,
-        wg: u32,
-    ) {
-        let idx = match self.index.get(name) {
-            Some(&i) => i,
-            None => panic!("engine: unknown kernel {name}"),
-        };
-        let pipeline = &self.pipes[idx];
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bg, &[]);
-        let wgs = lanes.div_ceil(wg.max(1)).max(1);
-        pass.dispatch_workgroups(wgs, 1, 1);
     }
 }

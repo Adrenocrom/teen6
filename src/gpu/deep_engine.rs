@@ -1,8 +1,7 @@
-
 use crate::config::{AdamFormat, ADAM_B1, ADAM_B2, GAMMA_CAND};
 use crate::gpu::deep_pack::{self, DeepLayout, DESC_WORDS};
 use crate::gpu::{Gpu, RngPipeline};
-use crate::matter::{Rung, VOCAB};
+use crate::matter::VOCAB;
 use crate::model::{AdamMoments, DeepParams, Exec, Params, Q8AdamMoments, ADAM_Q8_BLOCK};
 use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
@@ -383,10 +382,7 @@ impl DeepGpuEngine {
         rng: &mut ChaCha8,
         chunk: usize,
     ) -> DeepGpuEngine {
-        let deep = params
-            .deep
-            .as_ref()
-            .expect("deep engine requires deep params");
+        let deep = &params.deep;
         let n = deep.nh;
         let layers = deep.layers;
         let scan = deep.scan;
@@ -663,7 +659,7 @@ impl DeepGpuEngine {
         self.updates += 1;
         let update_index = self.updates;
         let cap = self.param_count + (self.layers * self.n) as u64;
-        crate::gpu::engine::ensure_stream_window(self.rng.true_draws(), cap);
+        crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
         self.sync_rng_mirror();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
@@ -675,7 +671,7 @@ impl DeepGpuEngine {
         self.gpu
             .queue
             .write_buffer(&self.b_step_info, 0, &bytewise(&step_words));
-        let (bc1, bc2) = crate::gpu::engine::adam_bias_corrections(update_index);
+        let (bc1, bc2) = crate::gpu::util::adam_bias_corrections(update_index);
         let uni = self.uni_words(c, softcap, eta_core, eta_core * eta_out_factor, bc1, bc2);
         self.gpu.queue.write_buffer(&self.b_uni, 0, &bytewise(&uni));
         let bg = &self.bind_group;
@@ -776,7 +772,7 @@ impl DeepGpuEngine {
         self.updates += 1;
         let update_index = self.updates;
         let cap = self.param_count + (self.layers * self.n) as u64;
-        crate::gpu::engine::ensure_stream_window(self.rng.true_draws(), cap);
+        crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
         self.sync_rng_mirror();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
@@ -788,7 +784,7 @@ impl DeepGpuEngine {
         self.gpu
             .queue
             .write_buffer(&self.b_step_info, 0, &bytewise(&step_words));
-        let (bc1, bc2) = crate::gpu::engine::adam_bias_corrections(update_index);
+        let (bc1, bc2) = crate::gpu::util::adam_bias_corrections(update_index);
         let uni = self.uni_words(c, softcap, eta_core, eta_core * eta_out_factor, bc1, bc2);
         self.gpu.queue.write_buffer(&self.b_uni, 0, &bytewise(&uni));
         let bg0 = &self.bind_group;
@@ -1002,12 +998,6 @@ impl DeepGpuEngine {
         exec.state = self.state;
         exec.h_layers = h_layers;
         exec.h_q_layers = h_q_layers;
-        if let Some(last) = exec.h_layers.last() {
-            exec.h = last.clone();
-        }
-        if let Some(last) = exec.h_q_layers.last() {
-            exec.h_q = last.clone();
-        }
         exec.e_state_ema = self.e_state_ema;
         exec.wb_writes = self.wb_writes;
         exec.wb_changes = self.wb_changes;
@@ -1016,14 +1006,7 @@ impl DeepGpuEngine {
             slab: self.layout.slab,
             layers: self.layers,
             mixed_rungs: deep.mixed_rungs,
-            deep: Some(deep),
-            w_hv: crate::matter::WTensor::new(0, 0, self.layout.slab, Rung::R0),
-            w_hh: crate::matter::WTensor::new(0, 0, self.layout.slab, Rung::R0),
-            w_ina: crate::matter::WTensor::new(0, 0, self.layout.slab, Rung::R0),
-            w_hha: crate::matter::WTensor::new(0, 0, self.layout.slab, Rung::R0),
-            w_out: crate::matter::WTensor::new(0, 0, self.layout.slab, Rung::R0),
-            b: Vec::new(),
-            b_out: Vec::new(),
+            deep,
         };
         (params, exec)
     }

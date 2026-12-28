@@ -1,11 +1,7 @@
-use crate::matter::VOCAB;
-
 pub const GAMMA_CAND: f32 = 2.0 / 3.0;
 pub const ADAM_B1: f32 = 0.9;
 pub const ADAM_B2: f32 = 0.999;
 pub const CE_DECAY: f32 = 0.995;
-pub const CORE_LEN: fn(usize) -> usize = |n| 2 * n * VOCAB + 2 * n * n + n;
-pub const OUT_LEN: fn(usize) -> usize = |n| n * VOCAB + VOCAB;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MatterRung {
@@ -44,10 +40,6 @@ pub struct TrainCfg {
     pub keep_snapshots: usize,
     pub resume: Option<String>,
     pub budget: u64,
-    pub prompt_b: Option<String>,
-    pub prompt_text: Option<String>,
-    pub gen_temp: Option<f64>,
-    pub gen_seed: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
