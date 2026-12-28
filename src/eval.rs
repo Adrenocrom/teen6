@@ -77,11 +77,6 @@ pub fn ce_from_logits(logits: &[f32], y: u8) -> f32 {
     -(e[y as usize] / z).max(f32::EPSILON).ln()
 }
 
-pub fn deep_forward_ce(p: &DeepParams, states: &[Vec<f32>], x_t: u8, x_t1: u8) -> f32 {
-    let (_, logits) = deep_forward(p, states, x_t);
-    ce_from_logits(&logits, x_t1)
-}
-
 pub fn deep_eval_slice_tick(
     p: &DeepParams,
     held_out: &[u8],

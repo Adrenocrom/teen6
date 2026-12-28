@@ -119,8 +119,16 @@ fn read_tensor(
     if slab == 0 || nslab != (cols + slab - 1) / slab {
         return Err(SaveError::RangeViolation);
     }
-    let mut t = crate::matter::WTensor::new(rows, cols, slab, rung);
-    if clen != t.codes.len() || alen != t.alpha.len() {
+    // Validate the declared code/alpha spans analytically *before* allocating
+    // the tensor: a crafted frame must not be able to force a multi-GB
+    // allocation ahead of its length rejection (F-5).
+    let exp_codes = rows
+        .checked_mul(crate::matter::row_len(rung, cols))
+        .ok_or(SaveError::RangeViolation)?;
+    let exp_alpha = rows
+        .checked_mul(nslab)
+        .ok_or(SaveError::RangeViolation)?;
+    if clen != exp_codes || alen != exp_alpha {
         return Err(SaveError::RangeViolation);
     }
     let end = o
@@ -130,6 +138,9 @@ fn read_tensor(
     if end > b.len() {
         return Err(SaveError::Truncated);
     }
+    // Both the analytic spans and the actual file span are validated: only
+    // now is it safe to allocate the (potentially large) tensor.
+    let mut t = crate::matter::WTensor::new(rows, cols, slab, rung);
     t.codes.copy_from_slice(&b[*o..*o + clen]);
     t.alpha.copy_from_slice(&b[*o + clen..end]);
     *o = end;

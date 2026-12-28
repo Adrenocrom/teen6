@@ -491,26 +491,38 @@ fn utf8_mask_all_lead_widths() {
 // ------------------------------------------------------------- opt sidecar
 
 #[test]
-fn opt_ckpt_v1_v2_roundtrips() {
-    // v1 fp32: exact m/v restoration plus every header field
+fn opt_ckpt_v3_roundtrips() {
+    // v3 fp32: exact m/v restoration plus every header field
     for (nh, pc) in [(32usize, 26_912usize), (48, 60_560), (64, 107_968)] {
         let m: Vec<f32> = (0..pc).map(|i| (i as f32) * 0.25 - 10.25).collect();
         let v: Vec<f32> = (0..pc).map(|i| (i as f32) * 0.5 + 1.0).collect();
         assert!(teen6::opt_ckpt::load(&teen6::opt_ckpt::save(
-            nh as u64, 1, nh, 64, &m, &v, [0u32; 8], 0,
+            nh as u64, 1, nh, 64, &m, &v, [0u32; 8], 0, 0, 1,
         ))
         .is_ok());
         let key = [7u32, 0, 0, 0, 0, 0, 0, 9];
-        let bytes =
-            teen6::opt_ckpt::save(1234, 8_000_000, nh, 64, &m, &v, key, 0x1234_5678);
+        let bytes = teen6::opt_ckpt::save(
+            1234,
+            8_000_000,
+            nh,
+            64,
+            &m,
+            &v,
+            key,
+            0x1234_5678,
+            77,
+            16,
+        );
         assert_eq!(teen6::opt_ckpt::ckpt_len(pc as u64) as usize, bytes.len());
-        let ck = teen6::opt_ckpt::load(&bytes).expect("v1 load");
+        let ck = teen6::opt_ckpt::load(&bytes).expect("v3 load");
         assert_eq!(ck.t, 1234);
         assert_eq!(ck.budget, 8_000_000);
         assert_eq!(ck.nh, nh);
         assert_eq!(ck.slab, 64);
         assert_eq!(ck.key, key);
         assert_eq!(ck.stream_pos, 0x1234_5678);
+        assert_eq!(ck.updates, Some(77));
+        assert_eq!(ck.chunk, Some(16));
         assert!(ck.q8.is_none());
         assert_eq!(ck.m, m, "exact m restoration");
         assert_eq!(ck.v, v, "exact v restoration");
@@ -529,10 +541,10 @@ fn opt_ckpt_v1_v2_roundtrips() {
         }
     }
     let key = [3u32; 8];
-    let bytes = teen6::opt_ckpt::save_q8(4096, 0, 64, 64, &q8, key, 777);
+    let bytes = teen6::opt_ckpt::save_q8(4096, 0, 64, 64, &q8, key, 777, 512, 8);
     assert_eq!(teen6::opt_ckpt::ckpt_len_q8(pc as u64) as usize, bytes.len());
-    let ck = teen6::opt_ckpt::load(&bytes).expect("v2 load");
-    let got = ck.q8.expect("q8 present on a v2 sidecar");
+    let ck = teen6::opt_ckpt::load(&bytes).expect("v3 q8 load");
+    let got = ck.q8.expect("q8 present on a v3 sidecar");
     assert_eq!(got.param_count, pc);
     assert_eq!(got.m_scales, q8.m_scales, "m scales exact");
     assert_eq!(got.v_scales, q8.v_scales, "v scales exact");
@@ -540,15 +552,73 @@ fn opt_ckpt_v1_v2_roundtrips() {
     assert_eq!(got.v_codes, q8.v_codes, "v codes exact");
     assert_eq!(ck.key, key);
     assert_eq!(ck.stream_pos, 777);
+    assert_eq!(ck.updates, Some(512));
+    assert_eq!(ck.chunk, Some(8));
 
     // save_moments dispatches on the q8 arm
     let mut adam_q = AdamMoments::new_q8(pc as u64);
     adam_q.q8 = Some(q8);
-    let b2 = teen6::opt_ckpt::save_moments(1, 0, 64, 64, &adam_q, key, 0);
+    let b2 = teen6::opt_ckpt::save_moments(1, 0, 64, 64, &adam_q, key, 0, 1, 1);
     assert!(teen6::opt_ckpt::load(&b2).unwrap().q8.is_some());
     let adam_f = AdamMoments::new(26_912);
-    let b3 = teen6::opt_ckpt::save_moments(1, 0, 32, 64, &adam_f, key, 0);
+    let b3 = teen6::opt_ckpt::save_moments(1, 0, 32, 64, &adam_f, key, 0, 1, 1);
     assert!(teen6::opt_ckpt::load(&b3).unwrap().q8.is_none());
+}
+
+fn opt_section(out: &mut Vec<u8>, id: u32, body: &[u8]) {
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&fnv1a32(body).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+#[test]
+fn legacy_v1_sidecar_still_loads() {
+    // Hand-build the pre-v3 fp32 layout (h1 body 40 B, no updates/chunk).
+    let nh = 32usize;
+    let pc = 26_912usize;
+    let m: Vec<f32> = (0..pc).map(|i| i as f32 * 0.5 - 3.0).collect();
+    let v: Vec<f32> = (0..pc).map(|i| i as f32 * 0.25 + 1.0).collect();
+    let key = [9u32; 8];
+    let mut f = Vec::new();
+    f.extend_from_slice(b"TEENVOPT");
+    let mut h1 = Vec::new();
+    for x in [1u64, 1234, 8_000_000, nh as u64, 64] {
+        h1.extend_from_slice(&x.to_le_bytes());
+    }
+    opt_section(&mut f, 1, &h1);
+    let mut b2 = Vec::new();
+    b2.extend_from_slice(&(pc as u64).to_le_bytes());
+    for x in &m {
+        b2.extend_from_slice(&x.to_le_bytes());
+    }
+    opt_section(&mut f, 2, &b2);
+    let mut b3 = Vec::new();
+    b3.extend_from_slice(&(pc as u64).to_le_bytes());
+    for x in &v {
+        b3.extend_from_slice(&x.to_le_bytes());
+    }
+    opt_section(&mut f, 3, &b3);
+    let mut s4 = Vec::new();
+    s4.extend_from_slice(&32u64.to_le_bytes());
+    for k in key {
+        s4.extend_from_slice(&k.to_le_bytes());
+    }
+    s4.extend_from_slice(&777u64.to_le_bytes());
+    opt_section(&mut f, 4, &s4);
+    let cs = fnv1a32(&f);
+    f.extend_from_slice(&cs.to_le_bytes());
+
+    let ck = teen6::opt_ckpt::load(&f).expect("legacy v1 sidecar loads");
+    assert_eq!(ck.t, 1234);
+    assert_eq!(ck.budget, 8_000_000);
+    assert_eq!(ck.key, key);
+    assert_eq!(ck.stream_pos, 777);
+    assert_eq!(ck.updates, None, "v1 carries no update counter");
+    assert_eq!(ck.chunk, None, "v1 carries no chunk geometry");
+    assert_eq!(ck.m, m);
+    assert_eq!(ck.v, v);
 }
 
 #[test]
@@ -582,6 +652,227 @@ fn greedy_generation_is_deterministic_and_warm_consistent() {
     // prompt and length affect the output plausibly
     let f = teen6::gen::deep_generate(&p.deep, b"b", 8, false, None, 1);
     assert_eq!(f.len(), 8);
+}
+
+// ---------------------------------------------------------- frame surgery
+
+/// Parse a TEENV600 frame into (section id, body) pairs (test-side mirror of
+/// the loader's framing walk; the trailer is verified by `load`).
+fn parse_frame(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    assert_eq!(&bytes[..8], b"TEENV600");
+    let end = bytes.len() - 4;
+    let mut cur = 8usize;
+    let mut out = Vec::new();
+    while cur < end {
+        let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
+        let len = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap()) as usize;
+        let body = bytes[cur + 20..cur + 20 + len].to_vec();
+        out.push((id, body));
+        cur += 20 + len;
+    }
+    assert_eq!(cur, end, "frame sections must tile the payload exactly");
+    out
+}
+
+/// Rebuild a frame with fresh per-section checksums and a fresh trailer.
+fn build_frame(sections: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(b"TEENV600");
+    for (id, body) in sections {
+        f.extend_from_slice(&id.to_le_bytes());
+        f.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&fnv1a32(body).to_le_bytes());
+        f.extend_from_slice(body);
+    }
+    let cs = fnv1a32(&f);
+    f.extend_from_slice(&cs.to_le_bytes());
+    f
+}
+
+fn nonzero_exec(layers: usize, nh: usize, state: StateMatter) -> Exec {
+    let mut ex = mkexec(layers, nh, state);
+    for (l, h) in ex.h_layers.iter_mut().enumerate() {
+        for (i, v) in h.iter_mut().enumerate() {
+            *v = (l * nh + i) as f32 * 0.25 + 0.5;
+        }
+    }
+    for (l, hq) in ex.h_q_layers.iter_mut().enumerate() {
+        for (i, b) in hq.iter_mut().enumerate() {
+            *b = (l * 251 + i * 7 + 1) as u8;
+        }
+    }
+    ex
+}
+
+#[test]
+fn s5_mirror_mismatch_is_state_payload() {
+    let p = mkparams(32, 2, Rung::R0, false, false);
+    let ex = nonzero_exec(2, 32, StateMatter::Fp16Sr);
+    let meta = mkmeta(4096);
+    let good = teen6::savefile::save(&p, &ex, &meta);
+    assert!(teen6::savefile::load(&good).is_ok());
+
+    // Doctor the last-layer hq mirror byte (s5 body: [h_len][hq_len][hq][h]).
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    s5.1[16] ^= 0x01;
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for hq mirror, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for hq mirror, got Ok"),
+    }
+
+    // Doctor the last-layer f32 h mirror word.
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    let h_off = 16 + hq_wire_len(32, StateMatter::Fp16Sr);
+    s5.1[h_off] ^= 0x01;
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for h mirror, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for h mirror, got Ok"),
+    }
+
+    // A wrong hq wire length in the s5 header is the other StatePayload arm.
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    s5.1[8..16].copy_from_slice(&0u64.to_le_bytes());
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for hq length, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for hq length, got Ok"),
+    }
+}
+
+#[test]
+fn duplicate_section_id_is_refused() {
+    let p = mkparams(32, 1, Rung::R0, false, false);
+    let ex = mkexec(1, 32, StateMatter::Fp32);
+    let good = teen6::savefile::save(&p, &ex, &mkmeta(4096));
+    let mut secs = parse_frame(&good);
+    let s8 = secs.iter().find(|(id, _)| *id == 8).unwrap().clone();
+    secs.push(s8);
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::RangeViolation) => {}
+        Err(e) => panic!("expected RangeViolation for duplicate id, got {e:?}"),
+        Ok(_) => panic!("expected RangeViolation for duplicate id, got Ok"),
+    }
+}
+
+#[test]
+fn legacy_section_10_with_deep_payload_is_refused() {
+    let p = mkparams(32, 1, Rung::R0, false, false);
+    let ex = mkexec(1, 32, StateMatter::Fp32);
+    let good = teen6::savefile::save(&p, &ex, &mkmeta(4096));
+    let mut secs = parse_frame(&good);
+    secs.push((10, vec![0u8; 8]));
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::LegacyTail) => {}
+        Err(e) => panic!("expected LegacyTail for 10+26, got {e:?}"),
+        Ok(_) => panic!("expected LegacyTail for 10+26, got Ok"),
+    }
+}
+
+#[test]
+fn eval_shift_bounds_are_enforced() {
+    let p = mkparams(32, 1, Rung::R0, false, false);
+    let ex = mkexec(1, 32, StateMatter::Fp32);
+    let good = teen6::savefile::save(&p, &ex, &mkmeta(4096));
+    for bad_shift in [0u64, 64, 100] {
+        let mut secs = parse_frame(&good);
+        let s7 = secs.iter_mut().find(|(id, _)| *id == 7).unwrap();
+        s7.1[24..32].copy_from_slice(&bad_shift.to_le_bytes());
+        match teen6::savefile::load(&build_frame(&secs)) {
+            Err(SaveError::RangeViolation) => {}
+            Err(e) => panic!("eval_shift {bad_shift}: expected RangeViolation, got {e:?}"),
+            Ok(_) => panic!("eval_shift {bad_shift}: expected RangeViolation, got Ok"),
+        }
+    }
+    // 63 is the documented upper bound and must load.
+    let mut secs = parse_frame(&good);
+    let s7 = secs.iter_mut().find(|(id, _)| *id == 7).unwrap();
+    s7.1[24..32].copy_from_slice(&63u64.to_le_bytes());
+    assert!(teen6::savefile::load(&build_frame(&secs)).is_ok());
+}
+
+#[test]
+fn extreme_shapes_roundtrip() {
+    for (nh, layers, slab, rung, mixed, scan, state) in [
+        (32, 64, 64, Rung::R0, false, false, StateMatter::Fp32),
+        (32, 1, 1, Rung::R0, false, false, StateMatter::Fp32),
+        (32, 1, 256, Rung::R0, false, false, StateMatter::Fp32),
+        (32, 2, 1, Rung::R1, false, false, StateMatter::Int8Sr),
+        (32, 2, 256, Rung::R2, true, true, StateMatter::Fp16Sr),
+    ] {
+        let mut rng = SplitMix64::new(0xC0FFEE);
+        let p = Params::new_deep_ex(nh, slab, layers, rung, mixed, scan, &mut rng);
+        let ex = mkexec(layers, nh, state);
+        let meta = mkmeta(4096);
+        let bytes = teen6::savefile::save(&p, &ex, &meta);
+        assert_eq!(
+            teen6::savefile::model_len(&p, &ex, &meta) as usize,
+            bytes.len(),
+            "model_len law nh={nh} L={layers} slab={slab}"
+        );
+        let (p2, ex2, _) = teen6::savefile::load(&bytes).unwrap_or_else(|e| {
+            panic!("load nh={nh} L={layers} slab={slab}: {e:?}")
+        });
+        assert_eq!(p2.deep.layers, layers);
+        assert_eq!(p2.slab, slab);
+        assert_eq!(ex2.h_layers.len(), layers);
+        let bytes2 = teen6::savefile::save(&p2, &ex2, &meta);
+        assert_eq!(bytes, bytes2, "roundtrip nh={nh} L={layers} slab={slab}");
+    }
+}
+
+#[test]
+fn chunk_update_bookkeeping_law() {
+    use teen6::gpu::util::{adam_bias_corrections, update_count};
+    for chunk in [1u64, 2, 3, 7, 64, 4096] {
+        for tokens in [0u64, 1, 2, 3, 17, 4095, 4096, 100_000] {
+            assert_eq!(
+                update_count(tokens, chunk),
+                tokens.div_ceil(chunk),
+                "update_count({tokens}, {chunk})"
+            );
+        }
+    }
+    // Adam bias correction counts updates, not bytes.
+    assert_eq!(update_count(4096, 1), 4096);
+    assert_eq!(update_count(4096, 64), 64);
+    let (bc1_1, bc2_1) = adam_bias_corrections(update_count(4096, 1));
+    let (bc1_64, bc2_64) = adam_bias_corrections(update_count(4096, 64));
+    assert_ne!(bc1_1, bc1_64);
+    assert_ne!(bc2_1, bc2_64);
+}
+
+#[test]
+fn rng_reseat_law_is_deterministic_and_fresh() {
+    use teen6::gpu::util::stream_reseat;
+    use teen6::u::restart_fresh;
+    let key = [1u32, 2, 3, 4, 5, 6, 7, 8];
+    let next = restart_fresh(key);
+    assert_ne!(next, key, "reseat must change the key");
+    assert_eq!(next, restart_fresh(key), "reseat chain is deterministic");
+    assert_ne!(restart_fresh(next), next, "chain keeps advancing");
+    // A long reseat chain must not repeat a key (no cursor-restart replay).
+    let mut seen = std::collections::HashSet::new();
+    let mut k = key;
+    for _ in 0..1000 {
+        assert!(seen.insert(k), "reseat chain repeated a key");
+        k = restart_fresh(k);
+    }
+
+    // Below the boundary the window is untouched.
+    assert_eq!(stream_reseat(key, 100, 1000), None);
+    // At/over the boundary the same transition applies on driver and resume.
+    let boundary = (1u64 << 32) - 500;
+    let (k_driver, pos_driver) = stream_reseat(key, boundary, 1000).unwrap();
+    let (k_resume, pos_resume) = stream_reseat(key, boundary, 1000).unwrap();
+    assert_eq!(pos_driver, 0);
+    assert_eq!(k_driver, next);
+    assert_eq!((k_resume, pos_resume), (k_driver, pos_driver));
 }
 
 // ------------------------------------------------------------------ helpers

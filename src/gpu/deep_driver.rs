@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::gpu::deep_engine::DeepGpuEngine;
 use crate::gpu::driver::{
-    progress_line, prune_snapshots, resume_stream_start, schedule_eta, write_atomic, TrainFail,
+    progress_line, prune_snapshots, schedule_eta, write_atomic, TrainFail,
 };
 use crate::gpu::Gpu;
 use crate::matter::{Rung, VOCAB};
@@ -160,6 +160,12 @@ pub fn train_stream_gpu_deep(
         1e-4
     };
     let eta_out_factor: f32 = if cfg.eta_out_factor.is_finite() && cfg.eta_out_factor > 0.0 {
+        if cfg.eta_out_factor > 100.0 {
+            return Err(TrainFail::Usage(format!(
+                "train: --eta-out-factor {} exceeds the lawful cap 100",
+                cfg.eta_out_factor
+            )));
+        }
         cfg.eta_out_factor as f32
     } else {
         100.0
@@ -190,7 +196,7 @@ pub fn train_stream_gpu_deep(
     let h2 = crate::vbytes::h2_bigram(held_slice);
     let mut saved_meta: Option<crate::savefile::EvalMeta> = None;
 
-    let (params, exec, mut adam, t0, budget_eff, resume_key) = if let Some(path) =
+    let (params, exec, mut adam, t0, budget_eff, resume_key, updates0) = if let Some(path) =
         cfg.resume.as_ref()
     {
         let opt_bytes = match std::fs::read(format!("{path}.opt")) {
@@ -333,6 +339,29 @@ pub fn train_stream_gpu_deep(
             deep.scan,
             gpu.device.limits().max_buffer_size,
         )?;
+        let updates0 = match ckpt.chunk {
+            Some(stored_chunk) => {
+                if stored_chunk != chunk as u64 {
+                    return Err(TrainFail::Load(format!(
+                        "resume: --chunk {chunk} differs from the sidecar's recorded chunk {stored_chunk}; repeat the original --chunk"
+                    )));
+                }
+                ckpt
+                    .updates
+                    .unwrap_or_else(|| crate::gpu::util::update_count(ckpt.t, chunk as u64))
+            }
+            // Legacy v1/v2 sidecar: no stored geometry; keep the historical
+            // ceil(t/chunk) reconstruction.
+            None => crate::gpu::util::update_count(ckpt.t, chunk as u64),
+        };
+        if updates0 > ckpt.t
+            || updates0 < crate::gpu::util::update_count(ckpt.t, chunk as u64)
+        {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar update counter {updates0} is inconsistent with t={} at --chunk {chunk}",
+                ckpt.t
+            )));
+        }
         let budget_eff = if cfg.budget > 0 {
             cfg.budget
         } else {
@@ -349,6 +378,7 @@ pub fn train_stream_gpu_deep(
             ckpt.t,
             budget_eff,
             Some((ckpt.key, ckpt.stream_pos)),
+            updates0,
         )
     } else {
         deep_pregate(
@@ -384,14 +414,20 @@ pub fn train_stream_gpu_deep(
         } else {
             AdamMoments::new(params.param_count())
         };
-        (params, exec, adam, 0, cfg.budget, None)
+        (params, exec, adam, 0, cfg.budget, None, 0)
     };
 
     let step_rng = &mut ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
-    let mut ge = DeepGpuEngine::new(gpu, &params, &exec, &adam, step_rng, chunk);
+    let mut ge = DeepGpuEngine::new(gpu, &params, &exec, &adam, step_rng, chunk, updates0);
     if let Some((key, stream_pos)) = resume_key {
         let cap = ge.param_count + (ge.layers * ge.n) as u64;
-        ge.set_rng_mirror(key, resume_stream_start(stream_pos, cap));
+        // A checkpoint stores the key that was live at its cursor. If the next
+        // window would cross 2^32, the uninterrupted run reseats before the
+        // next chunk; apply that same transition here so resume stays
+        // bit-identical (F-1).
+        let (key, pos) = crate::gpu::util::stream_reseat(key, stream_pos, cap)
+            .unwrap_or((key, stream_pos));
+        ge.set_rng_mirror(key, pos);
     }
 
     let train_len = corpus.len().saturating_sub(1);
@@ -442,9 +478,9 @@ pub fn train_stream_gpu_deep(
             schedule_eta(t + want as u64, budget_eff, eta_core as f64) as f32
         };
         let cap = ge.param_count + (ge.layers * ge.n) as u64;
-        if ge.rng_true_draws() + cap >= (1u64 << 32) {
-            let key = ge.key;
-            ge.set_rng_mirror(key, 0);
+        if let Some((key, pos)) = crate::gpu::util::stream_reseat(ge.key, ge.rng_true_draws(), cap)
+        {
+            ge.set_rng_mirror(key, pos);
         }
         let ces = ge.step_chunk(&xys, eta_step, eta_out_factor, softcap, t + want as u64);
         for ce in ces {
@@ -502,6 +538,8 @@ pub fn train_stream_gpu_deep(
                             &adam,
                             ge.key,
                             ge.stream_pos,
+                            ge.updates,
+                            chunk as u64,
                         );
                         if let Err(e) = write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
                             eprintln!("snapshot sidecar write failed at {tokens_now}: {e}");
@@ -529,6 +567,8 @@ pub fn train_stream_gpu_deep(
             &adam,
             ge.key,
             ge.stream_pos,
+            ge.updates,
+            chunk as u64,
         );
         if let Err(e) = write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
             return Err(TrainFail::Load(format!(

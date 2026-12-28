@@ -178,20 +178,6 @@ pub(crate) fn prune_snapshots(base: &str, keep: usize) {
     }
 }
 
-#[doc(hidden)]
-pub fn schedule_eta_for_pin(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
-    schedule_eta(t_abs, budget, eta_peak)
-}
-
-#[doc(hidden)]
-pub fn resume_stream_start(stream_pos: u64, cap: u64) -> u64 {
-    if stream_pos + cap >= (1u64 << 32) {
-        0
-    } else {
-        stream_pos
-    }
-}
-
 pub(crate) fn schedule_eta(t_abs: u64, budget: u64, eta_peak: f64) -> f64 {
     debug_assert!(
         t_abs >= 1,

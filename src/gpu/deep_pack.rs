@@ -1,6 +1,6 @@
 
 use crate::matter::{row_len, Rung, WTensor, VOCAB};
-use crate::model::{DeepParams, Params};
+use crate::model::DeepParams;
 use crate::state_matter::StateMatter;
 
 pub const DESC_WORDS: usize = 16;
@@ -442,8 +442,4 @@ pub fn unpack_params(
         h_q_layers.push(state_bytes[l * state_len..(l + 1) * state_len].to_vec());
     }
     (p, h_q_layers)
-}
-
-pub fn deep_param_count_of(params: &Params) -> u64 {
-    params.deep.param_count()
 }

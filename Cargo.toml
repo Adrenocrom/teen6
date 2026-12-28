@@ -13,10 +13,9 @@ pollster = "0.4"
 pollster = "0.4"
 
 [profile.release]
-# panic = "unwind" is REQUIRED: tests/big_scale.rs, tests/scale.rs,
-# tests/loader_hardening.rs and tests/laws.rs rely on std::panic::catch_unwind for
-# the frontier-ladder/ceiling probes and the total-loader matrix — "abort" would
-# kill the process.
+# Keep the default unwind panic strategy: no test uses catch_unwind today, but
+# fail-fast device-loss / invariant panics should stay exit-101 diagnostics
+# (with a backtrace) rather than turning into SIGABRT.
 opt-level = 3
 lto = "thin"
 codegen-units = 1

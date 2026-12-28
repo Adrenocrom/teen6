@@ -306,6 +306,13 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             eprintln!("--hidden: must be ≥ 1");
             return Err(1);
         }
+        if n as u64 > crate::savefile::MAX_LAWFUL_NH {
+            eprintln!(
+                "--hidden: must be ≤ {} (u32 draw-stream ceiling); got {n}",
+                crate::savefile::MAX_LAWFUL_NH
+            );
+            return Err(1);
+        }
         cfg.hidden = n;
     }
     if let Some(v) = argv.value("--slab") {

@@ -91,12 +91,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     double_rounds(&w);
 
-    for (var i: u32 = 0u; i < 16u; i++) {
-        let draw_index: u32 = my_first_draw + i;
-        if (draw_index >= draw_start && draw_index < win_end) {
-            let slot: u32 = draw_index - draw_start;
-            out_buf[slot] = w[i] + st[i];
-        }
+    let lo: u32 = max(my_first_draw, draw_start);
+    let hi: u32 = min(my_first_draw + 15u, win_end - 1u) + 1u;
+    for (var draw_index: u32 = lo; draw_index < hi; draw_index = draw_index + 1u) {
+        let i: u32 = draw_index - my_first_draw;
+        let slot: u32 = draw_index - draw_start;
+        out_buf[slot] = w[i] + st[i];
     }
         chunk = chunk + 1u;
     }

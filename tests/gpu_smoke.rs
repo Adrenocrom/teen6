@@ -216,6 +216,42 @@ fn gpu_resume_identity() {
 }
 
 #[test]
+fn gpu_resume_refuses_changed_chunk() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("chunkrefuse");
+    let (src, _) = common::corpus(4096, "chunkrefuse");
+    let src_str = src.to_str().unwrap().to_string();
+    let save = dir.join("c.bin");
+    let mut cfg = base_cfg(&src_str, 64, Some(save.to_string_lossy().into_owned()));
+    cfg.save_every = None;
+    let _ = train_or_panic(
+        "chunked run",
+        cfg,
+        deep_opts(2, 4, AdamFormat::Fp32, false),
+    );
+
+    let mut cfg_r = base_cfg(
+        &src_str,
+        64,
+        Some(dir.join("c2.bin").to_string_lossy().into_owned()),
+    );
+    cfg_r.resume = Some(save.to_string_lossy().into_owned());
+    cfg_r.save_every = None;
+    match train_now(cfg_r, deep_opts(2, 8, AdamFormat::Fp32, false)) {
+        Err(TrainFail::Load(m)) => {
+            assert!(m.contains("--chunk"), "refusal message: {m}");
+        }
+        Err(_) => panic!("expected a Load refusal for a changed --chunk"),
+        Ok(_) => panic!("a changed --chunk on resume must be refused"),
+    }
+    common::cleanup_dir(&dir);
+}
+
+#[test]
 fn gpu_scan_smoke() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if gpu().is_none() {

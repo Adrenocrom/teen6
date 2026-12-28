@@ -242,8 +242,6 @@ pub struct DeepGpuEngine {
     pub stream_pos: u64,
     pub rng: ChaCha8,
     pub updates: u64,
-    pub h_host: Vec<Vec<f32>>,
-    pub hq_host: Vec<Vec<u8>>,
     pub e_state_ema: f32,
     pub wb_writes: u64,
     pub wb_changes: u64,
@@ -333,44 +331,34 @@ impl DeepGpuEngine {
         u[13] = n;
         u[14] = 2 * n;
         u[15] = 3 * n;
-        u[16] = 4 * n;
-        u[17] = 5 * n;
-        u[18] = 6 * n;
-        u[19] = 7 * n;
-        u[20] = 0;
-        u[21] = l * n;
-        u[22] = (l + 1) * n;
-        u[23] = (l + 2) * n;
-        u[24] = (l + 3) * n;
-        u[25] = (l + 4) * n;
-        u[26] = 0;
-        u[27] = cln;
-        u[28] = 2 * cln;
-        u[29] = 3 * cln;
-        u[30] = 4 * cln;
-        u[31] = 5 * cln;
-        u[32] = 0;
-        u[33] = c * l;
-        u[34] = c * l + c * n;
-        u[35] = c * l + c * n + c;
-        u[36] = 0;
-        u[37] = 256;
-        u[38] = 512;
-        u[39] = 768;
-        u[40] = state_words_of(self.n, self.state) as u32;
-        u[41] = state_bytes_of(self.n, self.state) as u32;
-        u[42] = self.param_count as u32;
-        u[43] = STEP_WORDS as u32;
-        u[44] = DESC_WORDS as u32;
-        u[45] = (1.0f32 - ADAM_B1).to_bits();
-        u[46] = (1.0f32 - ADAM_B2).to_bits();
-        u[47] = match self.adam_format {
-            AdamFormat::Fp32 => 0,
-            AdamFormat::Int8 => 1,
-        };
-        u[48] = ADAM_Q8_BLOCK as u32;
-        u[49] = self.q8_nblocks as u32;
-        u[50] = self.scan as u32;
+        u[16] = 0;
+        u[17] = l * n;
+        u[18] = (l + 1) * n;
+        u[19] = (l + 2) * n;
+        u[20] = (l + 3) * n;
+        u[21] = (l + 4) * n;
+        u[22] = 0;
+        u[23] = cln;
+        u[24] = 2 * cln;
+        u[25] = 3 * cln;
+        u[26] = 4 * cln;
+        u[27] = 5 * cln;
+        u[28] = c * l;
+        u[29] = c * l + c * n;
+        u[30] = c * l + c * n + c;
+        u[31] = 0;
+        u[32] = 256;
+        u[33] = 512;
+        u[34] = 768;
+        u[35] = 0;
+        u[36] = state_bytes_of(self.n, self.state) as u32;
+        u[37] = self.param_count as u32;
+        u[38] = STEP_WORDS as u32;
+        u[39] = DESC_WORDS as u32;
+        u[40] = (1.0f32 - ADAM_B1).to_bits();
+        u[41] = (1.0f32 - ADAM_B2).to_bits();
+        u[42] = self.q8_nblocks as u32;
+        // u[43..65] stay zero: the 22-word Mamba-2/SSD scalar budget.
         u
     }
 
@@ -381,6 +369,7 @@ impl DeepGpuEngine {
         adam: &AdamMoments,
         rng: &mut ChaCha8,
         chunk: usize,
+        updates: u64,
     ) -> DeepGpuEngine {
         let deep = &params.deep;
         let n = deep.nh;
@@ -461,7 +450,7 @@ impl DeepGpuEngine {
             "d.h_state",
         );
         let b_d_hstate = gpu.words_buffer(&vec![0u32; layers * n], "d.d_hstate");
-        let b_scratch = gpu.words_buffer(&vec![0u32; 8 * n], "d.scratch");
+        let b_scratch = gpu.words_buffer(&vec![0u32; 4 * n], "d.scratch");
         let b_dacts = gpu.words_buffer(&vec![0u32; (layers + 5) * n], "d.dacts");
         let b_acts = gpu.words_buffer(&vec![0u32; 6 * chunk * layers * n], "d.acts");
         let b_acts2 = gpu.words_buffer(
@@ -601,9 +590,7 @@ impl DeepGpuEngine {
             key: [0; 8],
             stream_pos: 0,
             rng: ChaCha8::new([0u32; 8], 0),
-            updates: exec.n_tokens.div_ceil(chunk as u64),
-            h_host: exec.h_layers.clone(),
-            hq_host: exec.h_q_layers.clone(),
+            updates,
             e_state_ema: exec.e_state_ema,
             wb_writes: exec.wb_writes,
             wb_changes: exec.wb_changes,
@@ -992,8 +979,6 @@ impl DeepGpuEngine {
                     .collect::<Vec<f32>>(),
             );
         }
-        self.h_host = h_layers.clone();
-        self.hq_host = h_q_layers.clone();
         let mut exec = Exec::new(self.n, self.eval_shift_host);
         exec.state = self.state;
         exec.h_layers = h_layers;

@@ -25,6 +25,25 @@ impl SplitMix64 {
     }
 }
 
+/// Deterministic key chain for the 2^32 stream reseat: derive the next
+/// ChaCha8 key from the current one so a reseat never re-consumes the same
+/// draw prefix, while a resumed run can reproduce the chain from the key
+/// stored in the sidecar.
+pub fn restart_fresh(key: [u32; 8]) -> [u32; 8] {
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    for (i, &k) in key.iter().enumerate() {
+        seed = seed.rotate_left(9)
+            ^ (u64::from(k) << 32 | u64::from(k.rotate_left(16)))
+            ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let mut sm = SplitMix64::new(seed);
+    let mut out = [0u32; 8];
+    for k in out.iter_mut() {
+        *k = (sm.next() >> 16) as u32;
+    }
+    out
+}
+
 pub struct ChaCha8 {
     key: [u32; 8],
     counter: u64,
@@ -249,52 +268,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
 
 pub const LN_1E3: f64 = -6.907_755_278_982_137;
 pub const LN_8: f64 = 2.079_441_541_679_835_7;
-
-pub fn sr_f16_code(w: f32, rng: &mut ChaCha8) -> u16 {
-    let b = w.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let ax = f32::from_bits(b & 0x7FFF_FFFF);
-    if ax == 0.0 {
-        return sign;
-    }
-    if ax.is_nan() {
-        return sign | 0x7E00;
-    }
-    if ax.is_infinite() {
-        return sign | 0x7C00;
-    }
-    let axf = ax as f64;
-    const MIN_NORMAL: f64 = 6.103515625e-5;
-    if axf < MIN_NORMAL {
-        let q = axf * 16_777_216.0;
-        let n = q.floor();
-        let frac = (q - n) as f32;
-        let up = (rng.next_f01() < frac) as u32;
-        let n = n as u32 + up;
-        return sign | if n >= 1024 { 0x0400 } else { n as u16 };
-    }
-    let biased = ((b >> 23) & 0xFF) as i32;
-    let k = biased - 127;
-    if k > 15 {
-        return sign | 0x7C00;
-    }
-    let delta = (2f64).powi(k - 10);
-    let q = axf / delta;
-    let n = q.floor();
-    let frac = (q - n) as f32;
-    let up = (rng.next_f01() < frac) as i64;
-    let n = n as i64 + up;
-    if n >= 2048 {
-        let e = (k + 16) as u16;
-        return if e >= 31 {
-            sign | 0x7C00
-        } else {
-            sign | (e << 10)
-        };
-    }
-    let e = (k + 15) as u16;
-    sign | (e << 10) | ((n - 1024) as u16)
-}
 
 pub fn fp8_e4m3_encode(v: f32) -> u8 {
     let b = v.to_bits();

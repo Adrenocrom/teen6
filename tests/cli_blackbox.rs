@@ -99,6 +99,7 @@ fn malformed_flag_values_exit_1() {
         vec!["train", "--source", "x", "--slab", "257"],
         vec!["train", "--source", "x", "--layers", "65"],
         vec!["train", "--source", "x", "--chunk", "4097"],
+        vec!["train", "--source", "x", "--hidden", "99999"],
         vec!["train", "--source", "x", "--slab", "0"],
     ] {
         let out = run(&args.iter().map(|s| *s).collect::<Vec<&str>>());

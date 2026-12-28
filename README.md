@@ -152,10 +152,10 @@ composition.
 
 Measured (R0/fp32 matter, `--slab 64`, fp32 state):
 
-| Config | Parameters | TEENV600 savefile | `.opt` sidecar (v1) |
+| Config | Parameters | TEENV600 savefile | `.opt` sidecar (v3) |
 |---|---:|---:|---:|
-| n=256, L=2 | 656,896 | 1,328,056 B (~1.27 MiB) | 5,255,364 B (~5.01 MiB) |
-| n=1024, L=4 | 17,310,976 | 34,914,232 B (~33.3 MiB) | 138,488,004 B (~132.1 MiB) |
+| n=256, L=2 | 656,896 | 1,328,056 B (~1.27 MiB) | 5,255,380 B (~5.01 MiB) |
+| n=1024, L=4 | 17,310,976 | 34,914,232 B (~33.3 MiB) | 138,488,020 B (~132.1 MiB) |
 
 More measured deltas at n=256, L=2: `int8` state adds **780 B**, `fp16` state
 **1,536 B** to the savefile; a scan savefile (n=256, L=4, fp32 state) is
@@ -167,9 +167,10 @@ deep payload (per tensor: 56-byte header + code bytes + alpha bytes; plus
 per-block bias/norm/state vectors). R0 codes are 2 B/value, R1 1 B/value, R2
 2-bit packed; alphas are one fp8-e4m3 byte per slab row.
 
-The sidecar is exactly `196 + 8·P(n,L)` bytes for fp32 Adam (sections
-`{1,2,3,4}`) and `220 + 136·ceil(P(n,L)/64)` for q8 (sections `{1,4,5,6}`);
-at n=256, L=2 that is 5,255,364 and 1,396,124 bytes — verified.
+The sidecar is exactly `212 + 8·P(n,L)` bytes for fp32 Adam (v3 sections
+`{1,2,3,4}`) and `236 + 136·ceil(P(n,L)/64)` for q8 (v3 sections
+`{1,4,5,6}`); at n=256, L=2 that is 5,255,380 and 1,396,140 bytes — verified.
+Legacy v1/v2 sidecars (`196 + 8·P` and `220 + 136·ceil(P/64)`) still load.
 
 ## Train flag reference
 
@@ -188,9 +189,9 @@ at n=256, L=2 that is 5,255,364 and 1,396,124 bytes — verified.
 |---|---|---|
 | `--hidden N`, `-d N` | `512` | ≥ 1. Pre-gate: ≤ 46148 (u32 draw-stream ceiling) and within the device's `max_buffer_size`. |
 | `--slab N` | `64` | `u32` in `1..=256`; quantization group size. |
-| `--layers N` | `1` | Integer in `1..=64`. The deep engine accepts **any** count in 1..=64 with `--chunk > 1`, `--mixed-rungs`, `--scan`, or `--adam-state int8`. |
+| `--layers N` | `1` | Integer in `1..=64`; every count runs the same deep engine. |
 | `--chunk N` | `1` | Integer in `1..=4096`; bytes per BPTT chunk / optimizer update; 1 = per-byte online. |
-| `--mixed-rungs` | off | Boolean flag (no value): embedding/head/norms R0/fp16, middle matrices R1/int8 (or the selected rung). |
+| `--mixed-rungs` | off | Boolean flag (no value): embedding/head/norms R0/fp16, middle matrices forced to R1/int8. |
 | `--scan` | off | Boolean flag (no value): input-only candidate/gate with an exact parallel prefix scan; savefile section 27; must match on `--resume`. |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
@@ -202,7 +203,7 @@ at n=256, L=2 that is 5,255,364 and 1,396,124 bytes — verified.
 | `--eta-core F` | `1e-4` | Finite float > 0. Base/core learning rate. |
 | `--eta-out-factor F` | `100` | Finite float, > 0 and ≤ 100. Output LR = `eta-core · factor` (default `1e-2`). |
 | `--budget N` | `0` | `u64` token budget `B` for the F-A1 schedule; `0` = off on fresh runs (resume precedence below). |
-| `--adam-state F` | `fp32` | `fp32` or `int8` (any `--layers`): block-scaled 8-bit Adam, 64-parameter blocks, one f32 scale per moment per block, int8 `m`/u8 `v`, stochastic rounding. Sidecar v2; must match on `--resume`. |
+| `--adam-state F` | `fp32` | `fp32` or `int8` (any `--layers`): block-scaled 8-bit Adam, 64-parameter blocks, one f32 scale per moment per block, int8 `m`/u8 `v`, stochastic rounding. Sidecar v3 (q8); must match on `--resume`. |
 
 ### Checkpoints
 
@@ -212,6 +213,10 @@ at n=256, L=2 that is 5,255,364 and 1,396,124 bytes — verified.
 | `--save-every N` | none | Integer ≥ 1; requires `--save`. Snapshot cadence at internal flush boundaries. |
 | `--keep-snapshots K` | `2` | Integer ≥ 1. Keeps the newest K snapshot pairs; the final pair is never pruned. |
 | `--resume PATH` | none | Resumes from `PATH` plus `PATH.opt`; shape flags must match (exit 3 on mismatch). |
+
+Value tokens that start with `-` are accepted only when they parse as a
+number (so `--source -1` reads a file literally named `-1`); `-h`/`--help`
+anywhere in argv prints usage and exits 0.
 
 ## What train prints
 
@@ -249,14 +254,18 @@ never pruned; pruning is skipped for extension-less `--save` paths.
 
 **Resume.** `--resume` loads `PATH` plus `PATH.opt` and assumes the **same
 source stream** (the corpus must extend past the checkpoint's token
-position). Mismatch is exit 3. Shape flags are *not* stored — repeat them:
+position). Mismatch is exit 3. Most shape flags are *not* stored — repeat
+them (v3 sidecars additionally record chunk geometry and the Adam update
+counter):
 
 - `--hidden`, `--slab` must match the savefile and sidecar header.
 - `--layers`, `--chunk`, `--mixed-rungs`, `--scan`, `--adam-state` must match
   the deep savefile/sidecar (`--scan` ↔ section 26 vs 27; `--adam-state` ↔
-  sidecar v1 vs v2); `--state-rung` and `--matter-rung` are checked too.
-- Chunk geometry is **not stored**: the Adam update counter is restored as
-  `ceil(n_tokens / chunk)`, so the original `--chunk` must be repeated.
+  fp32 vs q8 sections); `--state-rung` and `--matter-rung` are checked too.
+- Chunk geometry **is stored** in v3 sidecars: a changed `--chunk` is refused
+  and the Adam update counter resumes exactly. Legacy v1/v2 sidecars carry
+  neither, so they fall back to `ceil(n_tokens / chunk)` and require the
+  original `--chunk` to be repeated.
 
 On resume, `--max-tokens` means **additional** tokens; the stored carve and
 provenance carry forward, and `--save` may name a new artifact path:
@@ -398,18 +407,22 @@ The source documents its behavior as law-comments; `tests/` pins them.
 
 1. **RNG stream.** The per-chunk draw window has capacity `P(n,L) + L·n`
    words (scan: `P_scan(n,L) + L·n`); the cursor advances by the actual
-   per-chunk draw total, the stream reseats (fresh key, cursor 0) when the
-   next window would cross 2^32, and every window is fail-fast
-   (`ensure_stream_window`). Window generation is bit-equal to sequential
-   ChaCha8 draws.
+   per-chunk draw total. When the next window would cross 2^32 the stream
+   reseats to a fresh deterministic key (`restart_fresh` chain, cursor 0), so
+   a cursor restart does not replay the same draw prefix; resume applies the
+   same transition from the key stored in the sidecar, keeping uninterrupted
+   and resumed runs bit-identical. Every window is fail-fast (`ensure_stream_window`). Window
+   generation is bit-equal to sequential ChaCha8 draws.
 2. **SR writeback.** R0/R1 quantize with unbiased stochastic rounding
    (`w_q = floor(w/δ)·δ + δ·Bernoulli({w/δ})`, so `E[ΔW_q] = ΔW` per step);
    R2 uses deterministic ternary quantization (D-twn) and consumes zero
    draws. The f16 codec is RTNE bit manipulation — never WGSL `round`.
 3. **Precision and optimizer state.** fp32 math, logits, CE; Adam moments
-   fp32 (sidecar v1) or block-scaled q8 (sidecar v2). TEENV600 carries no
-   optimizer state; the sidecar does, so `--resume` restores Adam m/v and the
-   stream cursor. The sidecar loader is total over bytes.
+   fp32 (v3 sections `{1,2,3,4}`) or block-scaled q8 (v3 sections
+   `{1,4,5,6}`); legacy v1/v2 sidecars still load. TEENV600 carries no
+   optimizer state; the sidecar does, so `--resume` restores Adam m/v, the
+   update counter and the stream cursor. The sidecar loader is total over
+   bytes.
 4. **WGSL numerics.** Parity-tanh (series < 0.35, exp-form ≥ 0.35), stable
    sigmoid, RTNE codecs — shared with the host (`src/u.rs`).
 5. **Softcap.** `tanh(logits/30)·30` is training-only; generation runs with
@@ -427,6 +440,12 @@ The source documents its behavior as law-comments; `tests/` pins them.
 9. **Adam constants.** `ADAM_B1`/`ADAM_B2` and `GAMMA_CAND = 2/3` live in the
    kernel uni table and mirror `src/config.rs` — never changed in one place
    alone.
+10. **Uni table budget.** The uniform block is 65 words: 43 named fields plus
+    22 reserved pad words (indices 43..64) for the Mamba-2/SSD scalar budget.
+    Growing past the pad budget means bumping `UNI_WORDS` and the uniform
+    `min_binding_size` together; the dead `state_words`/`adam_fmt`/
+    `adam_qblock`/`scan` fields and the 4·n scratch slots were removed in the
+    post-review cleanup.
 
 ### Deep-stack contract
 
@@ -450,15 +469,17 @@ The source documents its behavior as law-comments; `tests/` pins them.
   per block, int8 `m`, u8 `v`, stochastic rounding); the update uses the
   dequantized just-written moments, so resume continues exactly from the
   stored state; rounding reuses the per-parameter RNG words via
-  domain-separated bijective mixes (the RNG window never grows); sidecar v2
-  sections `{1,4,5,6}` are exactly `220 + 136·ceil(P/64)` bytes.
+  domain-separated bijective mixes (the RNG window never grows); sidecar v3
+  sections `{1,4,5,6}` are exactly `236 + 136·ceil(P/64)` bytes (legacy v2:
+  `220 + 136·ceil(P/64)`).
 - **RNG window law.** Capacity `P(n,L) + L·n` words; q8 leaves it unchanged.
 - **Savefile law.** Sections 26 (recurrent) or 27 (scan): self-describing
   tensors, per-layer states, quantized state payloads; 26 + 27 rejected.
 - **Resume law.** Repeat `--layers`, `--chunk`, `--mixed-rungs`, `--scan`,
-  `--adam-state`; chunk geometry is not stored; the Adam update counter is
-  restored as `ceil(n_tokens/chunk)`. `--scan` must match section 26 vs 27
-  and `--adam-state` sidecar v1 vs v2.
+  `--adam-state`. v3 sidecars record the chunk geometry and the Adam update
+  counter, so a changed `--chunk` is refused and bias correction resumes
+  exactly; legacy v1/v2 sidecars fall back to `ceil(n_tokens/chunk)`. `--scan`
+  must match section 26 vs 27 and `--adam-state` sidecar v1/v2 vs v3.
 - **Library entry point.** `train_stream_gpu(cfg)` delegates to
   `train_stream_gpu_ex(cfg, DeepOptions::default())` (layers 1, chunk 1, fp32
   Adam, no scan); deep runs pass `DeepOptions { layers, chunk, mixed_rungs,
@@ -491,8 +512,9 @@ The repo was cut to the **deep-only** layout:
   --raw` directly from argv).
 - Byte-compatible where it matters: the `TEENV600` magic, per-section
   framing, sections 1/5/6/7/8/9 semantics of deep files, the 26/27 payloads
-  and sidecar v1/v2 formats are unchanged. The GPU adapter gate now asks for
-  28 storage buffers (previously 33).
+  and sidecar v1/v2 formats are unchanged (v3 adds the update counter and
+  chunk geometry). The GPU adapter gate now asks for 28 storage buffers
+  (previously 33).
 - New integration tests: `tests/laws.rs`, `tests/deep_host.rs`,
   `tests/cli_blackbox.rs`, `tests/gpu_smoke.rs` (GPU tests skip cleanly
   without an adapter).

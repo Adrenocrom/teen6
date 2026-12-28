@@ -1,3 +1,14 @@
+> **Historical design chat — read this first.** The transcript below predates
+> the deep-only cut and describes another repo incarnation. Its flag/branch
+> names do not exist here: there is no `--variant` (the scan architecture is
+> selected with `--scan`), the chunk flag is `--chunk` (not `--chunk-size`),
+> and there are no `main`/`hector` branches in this tree. The operative idea
+> that survives: keep online learning, run it per chunk, and use the section-27
+> prefix-scan coefficient machinery as the SSD/Mamba-2 seam (section id 28 is
+> free for a future payload). `ensure_stream_window` and the per-chunk RNG
+> window are the capacity hook. See README.md "Deep-stack contract" for the
+> current laws.
+
 Lässt sich das in den bestehenden Code integrieren
 12:28
 Ja, aber mit deutlichen Einschränkungen: Eine vollständige Mamba-2-Integration würde die Architektur von teen6 sprengen, während eine vereinfachte Mamba-2-Zustandsaktualisierung (als neuer Spine) machbar ist – dabei verlierst du allerdings den größten Geschwindigkeitsvorteil von Mamba-2.
