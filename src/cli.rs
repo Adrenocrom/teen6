@@ -22,7 +22,7 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--raw] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source",
@@ -58,6 +58,7 @@ const GEN_FLAGS: &[&str] = &[
     "--gen-temp",
     "--gen-seed",
     "--seed",
+    "--raw",
 ];
 
 fn verb_flags(verb: &str) -> &'static [&'static str] {
@@ -77,7 +78,7 @@ fn value_slot_ok(v: &str) -> bool {
 }
 
 fn is_bool_flag(verb: &str, tok: &str) -> bool {
-    verb == "train" && (tok == "--mixed-rungs" || tok == "--scan")
+    (verb == "train" && (tok == "--mixed-rungs" || tok == "--scan")) || (verb == "gen" && tok == "--raw")
 }
 
 fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
@@ -582,9 +583,23 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
     } else {
         crate::gen::generate(&params, &prompt, len, false, temp, seed)
     };
-    println!(
-        "{}",
-        out.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
+    let raw = argv.args.iter().any(|a| a == "--raw");
+    if raw {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        if let Err(e) = lock.write_all(&out).and_then(|()| lock.flush()) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(32) {
+                return Ok(0);
+            }
+            eprintln!("gen: stdout write failed: {e}");
+            return Err(2);
+        }
+    } else {
+        println!(
+            "{}",
+            out.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+    }
     Ok(0)
 }
