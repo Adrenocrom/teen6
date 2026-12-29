@@ -5,6 +5,12 @@ use crate::u::SplitMix64;
 
 pub const ADAM_Q8_BLOCK: usize = 64;
 
+/// Lawful `--dstate` range for the ssd spine (p = d_state).
+pub const SSD_DSTATE_MIN: usize = 1;
+pub const SSD_DSTATE_MAX: usize = 256;
+/// Default `--dstate` when the flag is absent.
+pub const SSD_DSTATE_DEFAULT: usize = 16;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q8AdamMoments {
     pub param_count: usize,
@@ -97,6 +103,17 @@ pub struct Params {
     pub deep: DeepParams,
 }
 
+/// One pre-RMSNorm residual block. Exactly one spine owns the block matrices:
+///
+/// - recurrent (section 26): `w_in_c`/`w_in_g`/`w_rec_c`/`w_rec_g` are n×n,
+///   the ssd tensors are 0×0 dummies and `d_skip` is empty.
+/// - scan (section 27): `w_in_c`/`w_in_g` are n×n, the recurrent matrices and
+///   the ssd tensors are 0×0 dummies, `d_skip` is empty.
+/// - ssd (section 28): `w_ssd_b` (p×n), `w_ssd_c` (p×n), `w_ssd_x` (n×n) and
+///   `w_ssd_a` (1×n) are live, `d_skip` has n fp16 codes, and the four
+///   minGRU matrices are 0×0 dummies.
+///
+/// `b` (value bias) and `norm_g` are shared by all three spines.
 #[derive(Clone)]
 pub struct DeepLayer {
     pub w_in_c: WTensor,
@@ -105,6 +122,14 @@ pub struct DeepLayer {
     pub w_rec_g: WTensor,
     pub b: Vec<u16>,
     pub norm_g: Vec<u16>,
+    // ssd spine (section 28)
+    pub w_ssd_b: WTensor,
+    pub w_ssd_c: WTensor,
+    pub w_ssd_x: WTensor,
+    pub w_ssd_a: WTensor,
+    /// SSD skip vector D in R^n, fp16 codes (init 1.0). Empty off the ssd
+    /// spine.
+    pub d_skip: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -114,6 +139,10 @@ pub struct DeepParams {
     pub layers: usize,
     pub mixed_rungs: bool,
     pub scan: bool,
+    /// ssd spine flag (savefile section 28); mutually exclusive with `scan`.
+    pub ssd: bool,
+    /// d_state p recorded in section 28 (0 off the ssd spine).
+    pub dstate: usize,
     pub embed: WTensor,
     pub blocks: Vec<DeepLayer>,
     pub out_norm_g: Vec<u16>,
@@ -133,6 +162,40 @@ pub fn deep_param_count_scan(nh: usize, layers: usize) -> u64 {
     let l = layers as u128;
     let pc = 256 * n + l * (2 * n * n + 2 * n) + n + 256 * n + 256;
     u64::try_from(pc).unwrap_or(u64::MAX)
+}
+
+/// P_ssd(n,L,p) = L·n² + 2·L·n·p + 4·L·n + 513·n + 256
+///
+/// Derivation (pinned by tests/laws.rs against the actual tensor
+/// composition):
+/// - embed: 256·n
+/// - per layer: W_x n² + W_b p·n + W_c p·n + w_a n + b n + d_skip n +
+///   norm_g n = n² + 2·p·n + 4·n
+/// - out_norm: n
+/// - head: 256·n + 256
+///
+/// so P_ssd = 256n + L·(n² + 2pn + 4n) + n + 256n + 256
+///          = L·n² + 2·L·n·p + 4·L·n + 513·n + 256.
+///
+/// Total over absurd shapes: every product is checked, so the formula
+/// saturates at u64::MAX instead of panicking.
+pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
+    let n = nh as u128;
+    let l = layers as u128;
+    let p = p as u128;
+    let per_layer = (n.checked_mul(n))
+        .and_then(|v| v.checked_add(2usize as u128 * p.checked_mul(n)?))
+        .and_then(|v| v.checked_add(4 * n));
+    let pc = per_layer
+        .and_then(|pl| l.checked_mul(pl))
+        .and_then(|v| v.checked_add(256 * n))
+        .and_then(|v| v.checked_add(n))
+        .and_then(|v| v.checked_add(256 * n))
+        .and_then(|v| v.checked_add(256));
+    match pc {
+        Some(v) => u64::try_from(v).unwrap_or(u64::MAX),
+        None => u64::MAX,
+    }
 }
 
 fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: bool) {
@@ -189,6 +252,40 @@ impl DeepLayer {
             w_rec_g,
             b: vec![0u16; nh],
             norm_g: vec![crate::matter::f16_code(1.0); nh],
+            w_ssd_b: WTensor::new(0, 0, slab, rung),
+            w_ssd_c: WTensor::new(0, 0, slab, rung),
+            w_ssd_x: WTensor::new(0, 0, slab, rung),
+            w_ssd_a: WTensor::new(0, 0, slab, rung),
+            d_skip: Vec::new(),
+        }
+    }
+
+    /// ssd spine block: the four minGRU matrices are 0×0 dummies, the ssd
+    /// tensors are live (W_b/W_c p×n, W_x n×n, w_a 1×n), `b` is the value
+    /// bias (0 codes), `norm_g` the pre-norm scale (1.0 codes) and `d_skip`
+    /// the skip vector (1.0 codes).
+    fn new_ssd(nh: usize, slab: usize, p: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+        let (sigma, anchor) = seed_for_rung(rung);
+        let mut w_ssd_b = WTensor::new(p, nh, slab, rung);
+        let mut w_ssd_c = WTensor::new(p, nh, slab, rung);
+        let mut w_ssd_x = WTensor::new(nh, nh, slab, rung);
+        let mut w_ssd_a = WTensor::new(1, nh, slab, rung);
+        seed_tensor_fresh(&mut w_ssd_b, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_ssd_c, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_ssd_x, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_ssd_a, rng, sigma, anchor);
+        Self {
+            w_in_c: WTensor::new(0, 0, slab, rung),
+            w_in_g: WTensor::new(0, 0, slab, rung),
+            w_rec_c: WTensor::new(0, 0, slab, rung),
+            w_rec_g: WTensor::new(0, 0, slab, rung),
+            b: vec![0u16; nh],
+            norm_g: vec![crate::matter::f16_code(1.0); nh],
+            w_ssd_b,
+            w_ssd_c,
+            w_ssd_x,
+            w_ssd_a,
+            d_skip: vec![crate::matter::f16_code(1.0); nh],
         }
     }
 }
@@ -214,6 +311,25 @@ impl DeepParams {
         scan: bool,
         rng: &mut SplitMix64,
     ) -> Self {
+        Self::new_ssd_ex(nh, slab, layers, rung, mixed_rungs, scan, false, SSD_DSTATE_DEFAULT, rng)
+    }
+
+    /// Full constructor: exactly one of `scan`/`ssd` selects the spine
+    /// (`ssd` wins the debug_assert when both are set — the CLI rejects the
+    /// combination with exit 1 before reaching here).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_ssd_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
+        debug_assert!(!(scan && ssd), "the scan and ssd spines are exclusive");
         let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
         let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
         let (embed_sigma, embed_anchor) = seed_for_rung(embed_rung);
@@ -221,7 +337,11 @@ impl DeepParams {
         seed_tensor_fresh(&mut embed, rng, embed_sigma, embed_anchor);
         let mut blocks = Vec::with_capacity(layers);
         for _ in 0..layers {
-            blocks.push(DeepLayer::new(nh, slab, mid_rung, scan, rng));
+            if ssd {
+                blocks.push(DeepLayer::new_ssd(nh, slab, dstate, mid_rung, rng));
+            } else {
+                blocks.push(DeepLayer::new(nh, slab, mid_rung, scan, rng));
+            }
         }
         let mut b_out = vec![0u16; VOCAB];
         for b in b_out.iter_mut() {
@@ -240,6 +360,8 @@ impl DeepParams {
             layers,
             mixed_rungs,
             scan,
+            ssd,
+            dstate: if ssd { dstate } else { 0 },
             embed,
             blocks,
             out_norm_g: vec![crate::matter::f16_code(1.0); nh],
@@ -249,7 +371,9 @@ impl DeepParams {
     }
 
     pub fn param_count(&self) -> u64 {
-        if self.scan {
+        if self.ssd {
+            deep_param_count_ssd(self.nh, self.layers, self.dstate)
+        } else if self.scan {
             deep_param_count_scan(self.nh, self.layers)
         } else {
             deep_param_count(self.nh, self.layers)
@@ -267,12 +391,47 @@ impl Params {
         scan: bool,
         rng: &mut SplitMix64,
     ) -> Self {
+        Self::new_deep_ssd_ex(
+            nh,
+            slab,
+            layers,
+            rung,
+            mixed_rungs,
+            scan,
+            false,
+            SSD_DSTATE_DEFAULT,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_deep_ssd_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
         Self {
             nh,
             slab,
             layers,
             mixed_rungs,
-            deep: DeepParams::new_ex(nh, slab, layers, rung, mixed_rungs, scan, rng),
+            deep: DeepParams::new_ssd_ex(
+                nh,
+                slab,
+                layers,
+                rung,
+                mixed_rungs,
+                scan,
+                ssd,
+                dstate,
+                rng,
+            ),
         }
     }
 

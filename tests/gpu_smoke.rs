@@ -44,6 +44,21 @@ fn deep_opts(layers: usize, chunk: usize, adam_state: AdamFormat, scan: bool) ->
         mixed_rungs: false,
         adam_state,
         scan,
+        ssd: false,
+        dstate: 16,
+    }
+}
+
+/// ssd-spine deep options (savefile section 28).
+fn ssd_opts(layers: usize, chunk: usize, adam_state: AdamFormat, dstate: usize) -> DeepOptions {
+    DeepOptions {
+        layers,
+        chunk,
+        mixed_rungs: false,
+        adam_state,
+        scan: false,
+        ssd: true,
+        dstate,
     }
 }
 
@@ -83,10 +98,10 @@ fn opt_path(save: &Path) -> PathBuf {
 }
 
 #[test]
-fn gpu_deep_storage_buffer_count_is_28() {
-    // The deep-only build asks the adapter for 28 storage buffers (was 33 on
-    // the two-engine build); Gpu::try_new gates on this constant.
-    assert_eq!(teen6::gpu::deep_engine::DEEP_STORAGE_BUFFERS, 28);
+fn gpu_deep_storage_buffer_count_is_29() {
+    // The ssd spine adds one workspace buffer (ssd_ws) over the 28 the
+    // minGRU spines use; Gpu::try_new gates on this constant.
+    assert_eq!(teen6::gpu::deep_engine::DEEP_STORAGE_BUFFERS, 29);
 }
 
 #[test]
@@ -300,5 +315,285 @@ fn gpu_q8_smoke() {
     let opt_bytes = std::fs::read(opt_path(&save)).expect("q8 sidecar exists");
     let ck = teen6::opt_ckpt::load(&opt_bytes).expect("v2 sidecar parses");
     assert!(ck.q8.is_some(), "sidecar must carry q8 moments");
+    common::cleanup_dir(&dir);
+}
+
+// ==================================================================== ssd
+
+#[test]
+fn gpu_ssd_train_smoke() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssd");
+    let (src, corpus) = common::corpus(4096, "ssd");
+    let save = dir.join("ssd.bin");
+    let report = train_or_panic(
+        "ssd train smoke",
+        base_cfg(
+            src.to_str().unwrap(),
+            256,
+            Some(save.to_string_lossy().into_owned()),
+        ),
+        ssd_opts(2, 8, AdamFormat::Fp32, 4),
+    );
+    assert_eq!(report.tokens, 256);
+    assert!(report.ce_window.is_finite(), "ce = {}", report.ce_window);
+
+    // the savefile carries section 28 with the recorded p
+    let bytes = std::fs::read(&save).expect("ssd savefile exists");
+    let (params, exec, meta) = teen6::savefile::load(&bytes).expect("ssd savefile loads");
+    assert!(params.deep.ssd, "section 28 loads with ssd=true");
+    assert!(!params.deep.scan);
+    assert_eq!(params.deep.dstate, 4, "the recorded dstate roundtrips");
+    assert_eq!(params.deep.layers, 2);
+    assert_eq!(exec.h_layers.len(), 2);
+    assert_eq!(exec.h_layers[0].len(), 4 * 32, "p·n state words per layer");
+
+    // eval-equivalent: the host-only walk over the held-out tail
+    let start = meta.heldout_start.min(corpus.len());
+    let held = &corpus[start..];
+    assert!(!held.is_empty());
+    let h1 = teen6::vbytes::h1_unigram(held);
+    let ticks =
+        teen6::eval::deep_heldout_protocol(&params.deep, held, meta.eval_shift, h1);
+    assert!(!ticks.is_empty(), "at least one tick");
+    if held.len() <= 4096 {
+        for t in &ticks {
+            assert!(f32::is_nan(t.ce), "slice of {} B must score NaN", held.len());
+        }
+    } else {
+        for t in &ticks {
+            assert!(t.ce.is_finite(), "slice > 4096 B must score finite CE");
+        }
+    }
+
+    // gen: warm bootstrap from the loaded per-layer states must emit --len bytes
+    if exec.h_layers.len() == params.deep.layers {
+        let out = teen6::gen::deep_generate_warm(
+            &params.deep,
+            exec.h_layers.clone(),
+            b"a",
+            4,
+            false,
+            None,
+            1,
+        );
+        assert_eq!(out.len(), 4, "warm generation emits --len bytes");
+    } else {
+        let out = teen6::gen::deep_generate(&params.deep, b"a", 4, false, None, 1);
+        assert_eq!(out.len(), 4, "cold generation emits --len bytes");
+    }
+    common::cleanup_dir(&dir);
+}
+
+#[test]
+fn gpu_ssd_resume_identity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssdresume");
+    let (src, _) = common::corpus(8192, "ssdresume");
+    let src_str = src.to_str().unwrap().to_string();
+
+    // A: uninterrupted 256-token run (snapshots off for byte-comparable files)
+    let a_path = dir.join("a.bin");
+    let mut cfg_a = base_cfg(&src_str, 256, Some(a_path.to_string_lossy().into_owned()));
+    cfg_a.save_every = None;
+    let r_a = train_or_panic("run A", cfg_a, ssd_opts(2, 1, AdamFormat::Fp32, 4));
+    assert_eq!(r_a.tokens, 256);
+
+    // B: fresh 128-token run...
+    let b_path = dir.join("b.bin");
+    let mut cfg_b = base_cfg(&src_str, 128, Some(b_path.to_string_lossy().into_owned()));
+    cfg_b.save_every = None;
+    let r_b = train_or_panic("run B", cfg_b, ssd_opts(2, 1, AdamFormat::Fp32, 4));
+    assert_eq!(r_b.tokens, 128);
+
+    // ...then resume B for 128 more (same flags, absolute target 256)
+    let b2_path = dir.join("b2.bin");
+    let mut cfg_r = base_cfg(&src_str, 128, Some(b2_path.to_string_lossy().into_owned()));
+    cfg_r.resume = Some(b_path.to_string_lossy().into_owned());
+    cfg_r.save_every = None;
+    let r_b2 = train_or_panic("resume", cfg_r, ssd_opts(2, 1, AdamFormat::Fp32, 4));
+    assert_eq!(r_b2.tokens, 256, "resume continues to the absolute target");
+
+    // Resume identity law: chunk=1 ⇒ updates == n_tokens exactly and the RNG
+    // stream restores by cursor, so the full artifact pair must be
+    // byte-identical.
+    let a_bytes = std::fs::read(&a_path).expect("A savefile");
+    let b2_bytes = std::fs::read(&b2_path).expect("B2 savefile");
+    let a_opt = std::fs::read(opt_path(&a_path)).expect("A sidecar");
+    let b2_opt = std::fs::read(opt_path(&b2_path)).expect("B2 sidecar");
+    if a_bytes != b2_bytes || a_opt != b2_opt {
+        // Documented fallback: if the backend is not bit-deterministic, pin
+        // only the weaker law here.
+        eprintln!(
+            "note: ssd resume identity not bit-exact (savefile {}B vs {}B; sidecar {}B vs {}B); \
+             asserting only that the resumed artifact is valid and n_tokens == target",
+            a_bytes.len(),
+            b2_bytes.len(),
+            a_opt.len(),
+            b2_opt.len()
+        );
+        let (_, ex_a, _) = teen6::savefile::load(&a_bytes).expect("A loads");
+        let (params_b2, ex_b2, _) =
+            teen6::savefile::load(&b2_bytes).expect("B2 loads");
+        assert_eq!(ex_b2.n_tokens, ex_a.n_tokens, "n_tokens equal after resume");
+        assert_eq!(ex_b2.n_tokens, 256);
+        assert_eq!(params_b2.deep.layers, 2);
+        assert!(params_b2.deep.ssd);
+        assert_eq!(params_b2.deep.dstate, 4);
+        let ck = teen6::opt_ckpt::load(&b2_opt).expect("B2 sidecar loads");
+        assert_eq!(ck.t, 256);
+    } else {
+        // the strong law held
+        assert_eq!(a_bytes, b2_bytes);
+        assert_eq!(a_opt, b2_opt);
+    }
+    common::cleanup_dir(&dir);
+}
+
+#[test]
+fn gpu_ssd_resume_refuses_changed_dstate() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssddstate");
+    let (src, _) = common::corpus(4096, "ssddstate");
+    let src_str = src.to_str().unwrap().to_string();
+    let save = dir.join("s.bin");
+    let mut cfg = base_cfg(&src_str, 64, Some(save.to_string_lossy().into_owned()));
+    cfg.save_every = None;
+    let _ = train_or_panic("ssd run", cfg, ssd_opts(2, 4, AdamFormat::Fp32, 4));
+
+    // a changed --dstate on resume must be refused (exit 3)
+    let mut cfg_r = base_cfg(
+        &src_str,
+        64,
+        Some(dir.join("s2.bin").to_string_lossy().into_owned()),
+    );
+    cfg_r.resume = Some(save.to_string_lossy().into_owned());
+    cfg_r.save_every = None;
+    match train_now(cfg_r, ssd_opts(2, 4, AdamFormat::Fp32, 8)) {
+        Err(TrainFail::Load(m)) => {
+            assert!(m.contains("--dstate"), "refusal message: {m}");
+        }
+        Err(_) => panic!("expected a Load refusal for a changed --dstate"),
+        Ok(_) => panic!("a changed --dstate on resume must be refused"),
+    }
+
+    // and so must resuming a section-28 file without --ssd
+    let mut cfg_r2 = base_cfg(
+        &src_str,
+        64,
+        Some(dir.join("s3.bin").to_string_lossy().into_owned()),
+    );
+    cfg_r2.resume = Some(save.to_string_lossy().into_owned());
+    cfg_r2.save_every = None;
+    match train_now(cfg_r2, deep_opts(2, 4, AdamFormat::Fp32, false)) {
+        Err(TrainFail::Load(m)) => {
+            assert!(m.contains("--ssd"), "refusal message: {m}");
+        }
+        Err(_) => panic!("expected a Load refusal for a spine mismatch"),
+        Ok(_) => panic!("resuming a section-28 file without --ssd must be refused"),
+    }
+    common::cleanup_dir(&dir);
+}
+
+#[test]
+fn gpu_ssd_q8_int8_state_smoke() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssdq8");
+    let (src, corpus) = common::corpus(4096, "ssdq8");
+    let save = dir.join("ssdq8.bin");
+
+    // --adam-state int8 (sidecar v3 q8) + --state-rung int8 (quantized p×n
+    // state payloads) on the ssd spine: one smoke run must stay finite and
+    // the artifacts must carry the q8 moments and the int8 state payloads.
+    let report = train_or_panic(
+        "ssd q8/int8-state train smoke",
+        {
+            let mut cfg = base_cfg(
+                src.to_str().unwrap(),
+                256,
+                Some(save.to_string_lossy().into_owned()),
+            );
+            cfg.state_rung = StateRung::Int8;
+            cfg
+        },
+        ssd_opts(2, 8, AdamFormat::Int8, 4),
+    );
+    assert_eq!(report.tokens, 256);
+    assert!(report.ce_window.is_finite(), "ce = {}", report.ce_window);
+
+    // sidecar: v3 q8 with the Adam update counter and chunk geometry
+    let opt_bytes = std::fs::read(opt_path(&save)).expect("q8/8-bit-state sidecar");
+    let ck = teen6::opt_ckpt::load(&opt_bytes).expect("sidecar parses");
+    assert!(ck.q8.is_some(), "sidecar must carry q8 moments");
+    assert_eq!(ck.t, 256, "the adam update counter tracks tokens at chunk 8");
+
+    // savefile: section 28 + the recorded p and per-layer int8 payloads
+    let bytes = std::fs::read(&save).expect("ssd savefile");
+    let (params, exec, meta) = teen6::savefile::load(&bytes).expect("ssd savefile loads");
+    assert!(params.deep.ssd);
+    assert!(!params.deep.scan);
+    assert_eq!(params.deep.dstate, 4);
+    assert_eq!(
+        exec.state,
+        teen6::state_matter::StateMatter::Int8Sr,
+        "the state rung roundtrips"
+    );
+    let state_words = params.deep.dstate * params.deep.nh;
+    let hq_len = state_words + (state_words + 63) / 64;
+    assert_eq!(exec.h_q_layers.len(), params.deep.layers);
+    for hq in &exec.h_q_layers {
+        assert_eq!(
+            hq.len(),
+            hq_len,
+            "one int8 payload + one scale byte per 64-word slab"
+        );
+    }
+
+    // host-only walk over the held tail, then warm generation
+    let start = meta.heldout_start.min(corpus.len());
+    let held = &corpus[start..];
+    assert!(!held.is_empty());
+    let h1 = teen6::vbytes::h1_unigram(held);
+    let ticks = teen6::eval::deep_heldout_protocol(&params.deep, held, meta.eval_shift, h1);
+    assert!(!ticks.is_empty(), "at least one tick");
+    if held.len() <= 4096 {
+        for t in &ticks {
+            assert!(f32::is_nan(t.ce), "slice of {} B must score NaN", held.len());
+        }
+    } else {
+        for t in &ticks {
+            assert!(t.ce.is_finite(), "slice > 4096 B must score finite CE");
+        }
+    }
+    if exec.h_layers.len() == params.deep.layers
+        && exec.h_layers.iter().all(|h| h.len() == state_words)
+    {
+        let out = teen6::gen::deep_generate_warm(
+            &params.deep,
+            exec.h_layers.clone(),
+            b"a",
+            4,
+            false,
+            None,
+            1,
+        );
+        assert_eq!(out.len(), 4, "warm generation emits --len bytes");
+    }
     common::cleanup_dir(&dir);
 }

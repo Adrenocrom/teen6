@@ -6,8 +6,8 @@
 use teen6::gen::Utf8Mask;
 use teen6::matter::{Rung, VOCAB};
 use teen6::model::{
-    deep_param_count, deep_param_count_scan, AdamMoments, DeepParams, Exec, Q8AdamMoments,
-    Params, ADAM_Q8_BLOCK,
+    deep_param_count, deep_param_count_scan, deep_param_count_ssd, AdamMoments, DeepParams,
+    Exec, Params, Q8AdamMoments, ADAM_Q8_BLOCK,
 };
 use teen6::savefile::{EvalMeta, SaveError};
 use teen6::state_matter::{StateMatter, STATE_SLAB};
@@ -28,6 +28,12 @@ fn mkmeta(len: usize) -> EvalMeta {
 fn mkparams(nh: usize, layers: usize, rung: Rung, mixed: bool, scan: bool) -> Params {
     let mut rng = SplitMix64::new(0xC0FFEE);
     Params::new_deep_ex(nh, 64, layers, rung, mixed, scan, &mut rng)
+}
+
+/// ssd-spine model builder (section 28).
+fn mkparams_ssd(nh: usize, layers: usize, rung: Rung, mixed: bool, p: usize) -> Params {
+    let mut rng = SplitMix64::new(0xC0FFEE);
+    Params::new_deep_ssd_ex(nh, 64, layers, rung, mixed, false, true, p, &mut rng)
 }
 
 /// Last-layer state wire length under each state rung (the loader's own
@@ -893,5 +899,513 @@ PACK MY BOX WITH FIVE DOZEN LIQUOR JUGS 0123456789! ";
         out.push(b);
     }
     out
+}
+
+// =============================================================== ssd (28)
+
+/// ssd state words per layer: p·n (the p×n state matrix S).
+fn ssd_state_words(nh: usize, p: usize) -> usize {
+    nh * p
+}
+
+/// ssd quantized state payload bytes per layer (the writer's own accounting:
+/// fp16 → 2·p·n, int8 → p·n + ceil(p·n/64)).
+fn ssd_hq_wire_len(nh: usize, p: usize, state: StateMatter) -> usize {
+    let w = ssd_state_words(nh, p);
+    match state {
+        StateMatter::Fp32 => 0,
+        StateMatter::Fp16Sr => 2 * w,
+        StateMatter::Int8Sr => w + w.div_ceil(STATE_SLAB),
+    }
+}
+
+fn mkexec_ssd(layers: usize, nh: usize, p: usize, state: StateMatter) -> Exec {
+    let mut ex = Exec::new(nh, 14);
+    ex.state = state;
+    ex.h_layers = vec![vec![0.0; ssd_state_words(nh, p)]; layers];
+    ex.h_q_layers = vec![vec![0u8; ssd_hq_wire_len(nh, p, state)]; layers];
+    ex
+}
+
+/// Sum of rows·cols over every live tensor of an ssd model (the ground truth
+/// the P_ssd formula is pinned against).
+fn ssd_tensor_sum(p: &Params) -> u64 {
+    let mut s = 0u64;
+    s += (p.deep.nh * VOCAB) as u64;
+    for b in &p.deep.blocks {
+        s += (b.w_ssd_b.rows * b.w_ssd_b.cols) as u64;
+        s += (b.w_ssd_c.rows * b.w_ssd_c.cols) as u64;
+        s += (b.w_ssd_x.rows * b.w_ssd_x.cols) as u64;
+        s += (b.w_ssd_a.rows * b.w_ssd_a.cols) as u64;
+        s += b.b.len() as u64;
+        s += b.norm_g.len() as u64;
+        s += b.d_skip.len() as u64;
+        // the minGRU matrices are 0×0 dummies on the ssd spine
+        for t in [&b.w_in_c, &b.w_in_g, &b.w_rec_c, &b.w_rec_g] {
+            assert_eq!(t.rows * t.cols, 0, "ssd blocks carry no minGRU matrices");
+        }
+    }
+    s += p.deep.out_norm_g.len() as u64;
+    s += (p.deep.w_out.rows * p.deep.w_out.cols) as u64;
+    s += p.deep.b_out.len() as u64;
+    s
+}
+
+#[test]
+fn ssd_param_count_formula() {
+    // P_ssd(n,L,p) = L·n² + 2·L·n·p + 4·L·n + 513·n + 256
+    for nh in [1usize, 8, 32, 48, 64, 256, 1024] {
+        for l in [1usize, 2, 3, 4] {
+            for p in [1usize, 3, 16, 64, 256] {
+                let (n, nl, np) = (nh as u128, l as u128, p as u128);
+                let want: u128 = 256 * n + nl * (n * n + 2 * np * n + 4 * n) + n + 256 * n + 256;
+                assert_eq!(
+                    deep_param_count_ssd(nh, l, p) as u128,
+                    want,
+                    "deep_param_count_ssd({nh},{l},{p})"
+                );
+                // closed form identity
+                assert_eq!(
+                    want,
+                    nl * n * n + 2 * nl * n * np + 4 * nl * n + 513 * n + 256,
+                    "closed form P_ssd({nh},{l},{p})"
+                );
+            }
+        }
+    }
+    // and against the ACTUAL tensor composition
+    for (nh, l, p) in [(8usize, 2usize, 3usize), (32, 3, 16), (64, 2, 16), (48, 4, 5)] {
+        let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+        assert_eq!(m.param_count(), deep_param_count_ssd(nh, l, p));
+        assert_eq!(m.param_count(), ssd_tensor_sum(&m), "tensor sum n={nh} L={l} p={p}");
+        assert_eq!(m.param_count(), m.deep.param_count());
+    }
+    // mixed rungs do not change the count, only the storage rung
+    let m = mkparams_ssd(32, 2, Rung::R2, true, 16);
+    assert_eq!(m.param_count(), deep_param_count_ssd(32, 2, 16));
+    assert_eq!(ssd_tensor_sum(&m), m.param_count());
+    // the ssd spine is cheaper than the recurrent spine at p < 2n and dearer
+    // at p > 2n (it swaps two n×n matrices for two p×n ones).
+    let rec = deep_param_count(64, 2);
+    assert!(deep_param_count_ssd(64, 2, 16) < rec);
+    assert!(deep_param_count_ssd(64, 2, 200) > rec);
+}
+
+#[test]
+fn ssd_mixed_rungs_law() {
+    // mixed-rungs law unchanged: embedding/head/out-norm/norm_g stay R0/fp16,
+    // the middle matrices (the W_ssd_* tensors) are forced R1/int8.
+    let m = mkparams_ssd(32, 2, Rung::R2, true, 16);
+    assert_eq!(m.deep.embed.rung, Rung::R0);
+    assert_eq!(m.deep.w_out.rung, Rung::R0);
+    for b in &m.deep.blocks {
+        assert_eq!(b.w_ssd_b.rung, Rung::R1);
+        assert_eq!(b.w_ssd_c.rung, Rung::R1);
+        assert_eq!(b.w_ssd_x.rung, Rung::R1);
+        assert_eq!(b.w_ssd_a.rung, Rung::R1);
+    }
+    // without --mixed-rungs every matrix uses the passed rung (head stays R0)
+    let m2 = mkparams_ssd(32, 2, Rung::R1, false, 16);
+    assert_eq!(m2.deep.embed.rung, Rung::R1);
+    for b in &m2.deep.blocks {
+        assert_eq!(b.w_ssd_x.rung, Rung::R1);
+    }
+    assert_eq!(m2.deep.w_out.rung, Rung::R0);
+}
+
+#[test]
+fn ssd_seeding_law() {
+    // b = 0 codes, norm_g = 1.0 codes, d_skip = 1.0 codes
+    let m = mkparams_ssd(16, 2, Rung::R0, false, 4);
+    for b in &m.deep.blocks {
+        assert!(b.b.iter().all(|&c| c == 0), "value bias seeds at 0 codes");
+        assert!(
+            b.norm_g.iter().all(|&c| c == teen6::matter::f16_code(1.0)),
+            "norm_g seeds at 1.0"
+        );
+        assert!(
+            b.d_skip.iter().all(|&c| c == teen6::matter::f16_code(1.0)),
+            "d_skip seeds at 1.0"
+        );
+        assert_eq!(b.d_skip.len(), m.deep.nh);
+        // the ssd tensors are live with the requested shapes
+        assert_eq!(b.w_ssd_b.rows, 4);
+        assert_eq!(b.w_ssd_b.cols, m.deep.nh);
+        assert_eq!(b.w_ssd_c.rows, 4);
+        assert_eq!(b.w_ssd_c.cols, m.deep.nh);
+        assert_eq!(b.w_ssd_x.rows, m.deep.nh);
+        assert_eq!(b.w_ssd_x.cols, m.deep.nh);
+        assert_eq!(b.w_ssd_a.rows, 1);
+        assert_eq!(b.w_ssd_a.cols, m.deep.nh);
+    }
+    // off the ssd spine the ssd tensors are 0×0 dummies and d_skip is empty
+    for scan in [false, true] {
+        let m = mkparams(16, 2, Rung::R0, false, scan);
+        for b in &m.deep.blocks {
+            assert_eq!(b.w_ssd_b.rows * b.w_ssd_b.cols, 0);
+            assert_eq!(b.w_ssd_c.rows * b.w_ssd_c.cols, 0);
+            assert_eq!(b.w_ssd_x.rows * b.w_ssd_x.cols, 0);
+            assert_eq!(b.w_ssd_a.rows * b.w_ssd_a.cols, 0);
+            assert!(b.d_skip.is_empty());
+        }
+    }
+}
+
+#[test]
+fn ssd_section28_roundtrip() {
+    for (nh, l, p, rung, mixed, state) in [
+        (8usize, 2usize, 3usize, Rung::R0, false, StateMatter::Fp32),
+        (32, 2, 16, Rung::R0, false, StateMatter::Fp32),
+        (32, 3, 5, Rung::R1, false, StateMatter::Int8Sr),
+        (48, 2, 16, Rung::R2, true, StateMatter::Fp16Sr),
+        (16, 1, 1, Rung::R0, false, StateMatter::Fp32),
+    ] {
+        let m = mkparams_ssd(nh, l, rung, mixed, p);
+        let ex = mkexec_ssd(l, nh, p, state);
+        let meta = mkmeta(4096);
+        let bytes = teen6::savefile::save(&m, &ex, &meta);
+        assert_eq!(
+            teen6::savefile::model_len(&m, &ex, &meta) as usize,
+            bytes.len(),
+            "model_len law for ssd n={nh} L={l} p={p} state={state:?}"
+        );
+        // the frame carries section 28 and nothing else from {26,27,28}
+        let ids: Vec<u32> = parse_frame(&bytes).iter().map(|(i, _)| *i).collect();
+        assert!(ids.contains(&28), "ssd files carry section 28");
+        assert!(!ids.contains(&26) && !ids.contains(&27));
+        let (p2, ex2, meta2) =
+            teen6::savefile::load(&bytes).unwrap_or_else(|e| panic!("load failed: {e:?}"));
+        assert!(p2.deep.ssd, "section 28 loads with ssd=true");
+        assert!(!p2.deep.scan);
+        assert_eq!(p2.deep.dstate, p, "the recorded dstate must roundtrip");
+        assert_eq!(ex2.state, state);
+        assert_eq!(ex2.h_layers.len(), l);
+        assert_eq!(ex2.h_layers[0].len(), ssd_state_words(nh, p));
+        assert_eq!(meta2.heldout_start, meta.heldout_start);
+        // save→load→save byte identity
+        let bytes2 = teen6::savefile::save(&p2, &ex2, &meta2);
+        assert_eq!(bytes, bytes2, "ssd save→load→save identity n={nh} L={l} p={p}");
+        // params bitwise equal
+        assert_eq!(p2.deep.embed.codes, m.deep.embed.codes);
+        assert_eq!(p2.deep.embed.alpha, m.deep.embed.alpha);
+        for (x, y) in p2.deep.blocks.iter().zip(m.deep.blocks.iter()) {
+            for (name, ta, tb) in [
+                ("w_ssd_b", &x.w_ssd_b, &y.w_ssd_b),
+                ("w_ssd_c", &x.w_ssd_c, &y.w_ssd_c),
+                ("w_ssd_x", &x.w_ssd_x, &y.w_ssd_x),
+                ("w_ssd_a", &x.w_ssd_a, &y.w_ssd_a),
+            ] {
+                assert_eq!(ta.codes, tb.codes, "{name} codes");
+                assert_eq!(ta.alpha, tb.alpha, "{name} alpha");
+                assert_eq!(ta.rung, tb.rung, "{name} rung");
+            }
+            assert_eq!(x.b, y.b, "value bias");
+            assert_eq!(x.norm_g, y.norm_g, "norm_g");
+            assert_eq!(x.d_skip, y.d_skip, "d_skip");
+        }
+        assert_eq!(p2.deep.w_out.codes, m.deep.w_out.codes);
+        assert_eq!(p2.deep.b_out, m.deep.b_out);
+        assert_eq!(p2.param_count(), m.param_count());
+    }
+}
+
+#[test]
+fn ssd_state_rung_payload_sizes() {
+    // fp16 adds 2·p·n bytes per layer, int8 adds (p·n + ceil(p·n/64)) per
+    // layer — verified against the actual writer by differencing savefiles.
+    // (The 8-byte length prefixes are present under every rung, so they
+    // cancel in the difference; the s5 mirror adds one more layer's worth.)
+    for (nh, l, p) in [(8usize, 2usize, 3usize), (32, 2, 16), (17, 3, 5)] {
+        let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+        let meta = mkmeta(4096);
+        let base = teen6::savefile::save(&m, &mkexec_ssd(l, nh, p, StateMatter::Fp32), &meta).len();
+        let f16 = teen6::savefile::save(&m, &mkexec_ssd(l, nh, p, StateMatter::Fp16Sr), &meta).len();
+        let i8 = teen6::savefile::save(&m, &mkexec_ssd(l, nh, p, StateMatter::Int8Sr), &meta).len();
+        let w = ssd_state_words(nh, p);
+        let i8_wire = w + w.div_ceil(STATE_SLAB);
+        // total = L per-layer payloads + the s5 mirror
+        assert_eq!(
+            f16 - base,
+            (l + 1) * 2 * w,
+            "fp16 state adds 2·p·n bytes per layer (L payloads + the s5 mirror)"
+        );
+        assert_eq!(
+            i8 - base,
+            (l + 1) * i8_wire,
+            "int8 state adds (p·n + ceil(p·n/64)) bytes per layer"
+        );
+        // the per-layer payload law on its own: L·2·p·n (fp16) and
+        // L·(p·n + ceil(p·n/64)) (int8)
+        assert_eq!(f16 - base - 2 * w, l * 2 * w);
+        assert_eq!(i8 - base - i8_wire, l * i8_wire);
+        // and the per-layer wire length matches the loader's own accounting
+        assert_eq!(ssd_hq_wire_len(nh, p, StateMatter::Fp16Sr), 2 * w);
+        assert_eq!(ssd_hq_wire_len(nh, p, StateMatter::Int8Sr), i8_wire);
+    }
+}
+
+#[test]
+fn ssd_s5_mirror_law() {
+    // s5 mirrors the LAST layer's p·n-word state, bitwise-checked.
+    let (nh, l, p) = (16usize, 3usize, 4usize);
+    let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+    let mut ex = mkexec_ssd(l, nh, p, StateMatter::Fp16Sr);
+    for (li, h) in ex.h_layers.iter_mut().enumerate() {
+        for (i, v) in h.iter_mut().enumerate() {
+            *v = (li * 97 + i) as f32 * 0.5 - 3.0;
+        }
+    }
+    for (li, hq) in ex.h_q_layers.iter_mut().enumerate() {
+        for (i, b) in hq.iter_mut().enumerate() {
+            *b = (li * 31 + i * 7 + 1) as u8;
+        }
+    }
+    let meta = mkmeta(4096);
+    let good = teen6::savefile::save(&m, &ex, &meta);
+    let (_, ex2, _) = teen6::savefile::load(&good).unwrap();
+    assert_eq!(ex2.h_layers.len(), l);
+    for (a, b) in ex2.h_layers.iter().zip(ex.h_layers.iter()) {
+        assert_eq!(a, b, "per-layer states roundtrip exactly");
+    }
+
+    // doctor the last-layer hq mirror byte → StatePayload
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    s5.1[16] ^= 0x01;
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for the ssd hq mirror, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for the ssd hq mirror, got Ok"),
+    }
+    // doctor the last f32 state word → StatePayload
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    let h_off = 16 + ssd_hq_wire_len(nh, p, StateMatter::Fp16Sr);
+    s5.1[h_off] ^= 0x01;
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for the ssd state mirror, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for the ssd state mirror, got Ok"),
+    }
+    // a wrong s5 state length (e.g. the minGRU n-word size) is refused
+    let mut secs = parse_frame(&good);
+    let s5 = secs.iter_mut().find(|(id, _)| *id == 5).unwrap();
+    s5.1[0..8].copy_from_slice(&(nh as u64).to_le_bytes());
+    match teen6::savefile::load(&build_frame(&secs)) {
+        Err(SaveError::StatePayload) => {}
+        Err(e) => panic!("expected StatePayload for a wrong ssd s5 length, got {e:?}"),
+        Ok(_) => panic!("expected StatePayload for a wrong ssd s5 length, got Ok"),
+    }
+}
+
+#[test]
+fn ssd_plus_other_spines_is_refused() {
+    // 26+28, 27+28 and 26+27+28 are all RangeViolation.
+    let ssd = mkparams_ssd(32, 2, Rung::R0, false, 16);
+    let ex = mkexec_ssd(2, 32, 16, StateMatter::Fp32);
+    let good = teen6::savefile::save(&ssd, &ex, &mkmeta(4096));
+    let secs = parse_frame(&good);
+    for extra in [vec![26u32], vec![27u32], vec![26u32, 27u32]] {
+        let mut frame = secs.clone();
+        for id in &extra {
+            // a minimal (invalid-body) 26/27 section: the exclusivity check
+            // fires before the payload is parsed.
+            frame.push((*id, vec![0u8; 32]));
+        }
+        match teen6::savefile::load(&build_frame(&frame)) {
+            Err(SaveError::RangeViolation) => {}
+            Err(e) => panic!("expected RangeViolation for {extra:?}+28, got {e:?}"),
+            Ok(_) => panic!("expected RangeViolation for {extra:?}+28, got Ok"),
+        }
+    }
+    // the intact ssd file still loads
+    assert!(teen6::savefile::load(&good).is_ok());
+}
+
+#[test]
+fn ssd_wrong_p_is_a_clean_save_error() {
+    // A section-28 file read with a mismatched expectation must be a clean
+    // SaveError, never a panic. The loader validates the recorded p against
+    // the lawful range and every tensor shape against it.
+    let (nh, l, p) = (16usize, 2usize, 4usize);
+    let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+    let ex = mkexec_ssd(l, nh, p, StateMatter::Fp32);
+    let good = teen6::savefile::save(&m, &ex, &mkmeta(4096));
+    assert!(teen6::savefile::load(&good).is_ok());
+
+    // p = 0 and p = 257 are outside the lawful range → RangeViolation
+    for bad_p in [0u64, 257, u32::MAX as u64 + 1, u64::MAX] {
+        let mut secs = parse_frame(&good);
+        let s28 = secs.iter_mut().find(|(id, _)| *id == 28).unwrap();
+        s28.1[32..40].copy_from_slice(&bad_p.to_le_bytes());
+        match teen6::savefile::load(&build_frame(&secs)) {
+            Err(SaveError::RangeViolation) => {}
+            Err(e) => panic!("p={bad_p}: expected RangeViolation, got {e:?}"),
+            Ok(_) => panic!("p={bad_p}: expected RangeViolation, got Ok"),
+        }
+    }
+    // a lawful but shape-inconsistent p (tensor shapes no longer match the
+    // recorded p) is also a clean refusal, never a panic
+    for bad_p in [1u64, 2, 16, 256] {
+        let mut secs = parse_frame(&good);
+        let s28 = secs.iter_mut().find(|(id, _)| *id == 28).unwrap();
+        s28.1[32..40].copy_from_slice(&bad_p.to_le_bytes());
+        match teen6::savefile::load(&build_frame(&secs)) {
+            Err(_) => {}
+            Ok(_) => panic!("p={bad_p}: a shape-inconsistent p must be refused"),
+        }
+    }
+    // truncating the ssd payload is a clean error too
+    let mut secs = parse_frame(&good);
+    let s28 = secs.iter_mut().find(|(id, _)| *id == 28).unwrap();
+    s28.1.truncate(s28.1.len() / 2);
+    assert!(teen6::savefile::load(&build_frame(&secs)).is_err());
+}
+
+#[test]
+fn ssd_sidecar_size_formulas_with_p_ssd() {
+    // The sidecar is param-count-agnostic: fp32 v3 is exactly 212 + 8·P and
+    // q8 v3 exactly 236 + 136·ceil(P/64) with P = P_ssd.
+    for (nh, l, p) in [(8usize, 2usize, 3usize), (32, 2, 16), (64, 4, 16)] {
+        let pc = deep_param_count_ssd(nh, l, p);
+        let m: Vec<f32> = (0..pc as usize).map(|i| i as f32 * 0.125).collect();
+        let v: Vec<f32> = (0..pc as usize).map(|i| i as f32 * 0.25 + 1.0).collect();
+        let bytes = teen6::opt_ckpt::save(1, 0, nh, 64, &m, &v, [0u32; 8], 0, 0, 1);
+        assert_eq!(
+            bytes.len(),
+            212 + 8 * pc as usize,
+            "fp32 v3 sidecar = 212 + 8·P_ssd({nh},{l},{p})"
+        );
+        assert_eq!(teen6::opt_ckpt::ckpt_len(pc) as usize, bytes.len());
+        let q8 = Q8AdamMoments::zeros(pc as usize);
+        let qb = teen6::opt_ckpt::save_q8(1, 0, nh, 64, &q8, [0u32; 8], 0, 0, 1);
+        let nb = (pc as usize).div_ceil(ADAM_Q8_BLOCK);
+        assert_eq!(
+            qb.len(),
+            236 + 136 * nb,
+            "q8 v3 sidecar = 236 + 136·ceil(P_ssd/64)"
+        );
+        assert_eq!(teen6::opt_ckpt::ckpt_len_q8(pc) as usize, qb.len());
+        // both load back
+        assert!(teen6::opt_ckpt::load(&bytes).is_ok());
+        assert!(teen6::opt_ckpt::load(&qb).is_ok());
+    }
+}
+
+#[test]
+fn ssd_pack_layout_roundtrip_is_exact() {
+    // The ssd pack layout (slot map [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x
+    // [3]=w_ssd_a [4]=b [5]=norm_g [6]=d_skip) round-trips exactly, and the
+    // layout's param_count equals P_ssd.
+    use teen6::gpu::deep_pack;
+    for (nh, l, p, rung, mixed, state) in [
+        (8usize, 2usize, 3usize, Rung::R0, false, StateMatter::Fp32),
+        (16, 2, 4, Rung::R1, false, StateMatter::Fp16Sr),
+        (32, 3, 16, Rung::R2, true, StateMatter::Int8Sr),
+    ] {
+        let m = mkparams_ssd(nh, l, rung, mixed, p);
+        let hq_len = ssd_hq_wire_len(nh, p, state);
+        let h_q_layers = vec![vec![0u8; hq_len]; l];
+        let (packed, layout) = deep_pack::pack_params(&m.deep, state, &h_q_layers);
+        assert!(layout.ssd);
+        assert_eq!(layout.dstate, p);
+        assert_eq!(layout.layers, l);
+        assert_eq!(layout.nh, nh);
+        // the slot map: 7 slots per block, all live
+        assert_eq!(layout.layer_tensors.len(), l);
+        for ids in &layout.layer_tensors {
+            assert_eq!(ids.len(), 7, "the ssd slot map has 7 slots");
+            for id in ids {
+                assert_ne!(*id, usize::MAX, "every ssd slot is live");
+            }
+        }
+        // param_count agrees with P_ssd
+        assert_eq!(
+            layout.param_count as u64,
+            deep_param_count_ssd(nh, l, p),
+            "layout param_count == P_ssd"
+        );
+        // desc_words: one DESC_WORDS block per tensor
+        let dw = deep_pack::desc_words(&layout);
+        assert_eq!(dw.len(), layout.tensors.len() * deep_pack::DESC_WORDS);
+        // unpack round-trip: bitwise-exact tensors and state payloads
+        let (back, hq_back) = deep_pack::unpack_params(
+            &layout,
+            &packed.codes,
+            &packed.alpha,
+            state,
+            &packed.state,
+            &m.deep,
+        );
+        assert!(back.ssd);
+        assert_eq!(back.dstate, p);
+        assert_eq!(back.embed.codes, m.deep.embed.codes);
+        assert_eq!(back.embed.alpha, m.deep.embed.alpha);
+        for (x, y) in back.blocks.iter().zip(m.deep.blocks.iter()) {
+            for (name, ta, tb) in [
+                ("w_ssd_b", &x.w_ssd_b, &y.w_ssd_b),
+                ("w_ssd_c", &x.w_ssd_c, &y.w_ssd_c),
+                ("w_ssd_x", &x.w_ssd_x, &y.w_ssd_x),
+                ("w_ssd_a", &x.w_ssd_a, &y.w_ssd_a),
+            ] {
+                assert_eq!(ta.codes, tb.codes, "{name} codes roundtrip");
+                assert_eq!(ta.alpha, tb.alpha, "{name} alpha roundtrip");
+                assert_eq!(ta.rows, tb.rows);
+                assert_eq!(ta.cols, tb.cols);
+            }
+            assert_eq!(x.b, y.b);
+            assert_eq!(x.norm_g, y.norm_g);
+            assert_eq!(x.d_skip, y.d_skip);
+        }
+        assert_eq!(back.out_norm_g, m.deep.out_norm_g);
+        assert_eq!(back.w_out.codes, m.deep.w_out.codes);
+        assert_eq!(back.w_out.alpha, m.deep.w_out.alpha);
+        assert_eq!(back.b_out, m.deep.b_out);
+        assert_eq!(hq_back.len(), l);
+        for hq in &hq_back {
+            assert_eq!(hq.len(), hq_len);
+        }
+        assert_eq!(back.param_count(), m.deep.param_count());
+    }
+    // the recurrent/scan layouts keep their 6-slot maps and stay byte-identical
+    for scan in [false, true] {
+        let m = mkparams(32, 2, Rung::R0, false, scan);
+        let (_, layout) = deep_pack::pack_params(
+            &m.deep,
+            StateMatter::Fp32,
+            &vec![Vec::new(); 2],
+        );
+        assert_eq!(layout.scan, scan);
+        assert!(!layout.ssd);
+        for ids in &layout.layer_tensors {
+            assert_eq!(ids.len(), 6, "the minGRU slot maps stay 6 slots");
+            if scan {
+                assert_eq!(ids[2], usize::MAX);
+                assert_eq!(ids[3], usize::MAX);
+            } else {
+                assert_ne!(ids[2], usize::MAX);
+                assert_ne!(ids[3], usize::MAX);
+            }
+        }
+    }
+}
+
+#[test]
+fn ssd_rng_window_capacity_law() {
+    // RNG window law (documented; the GPU agent enforces it): capacity
+    // P_ssd(n,L,p) + L·p·n words (params + per-layer state words for the
+    // state-writeback SR), and the u32 draw-stream ceiling
+    // P_ssd + L·p·n < 2^32 must hold for the shapes the CLI can reach.
+    for (nh, l, p) in [(512usize, 1usize, 16usize), (256, 4, 32), (1024, 4, 16)] {
+        let pc = deep_param_count_ssd(nh, l, p);
+        let state = (l * p * nh) as u64;
+        let cap = pc + state;
+        assert!(cap < (1u64 << 32), "P_ssd + L·p·n must stay < 2^32 (got {cap})");
+        // the window is 4·cap bytes
+        assert!(cap.checked_mul(4).is_some());
+    }
+    // the formula itself is u64-safe at absurd shapes (saturating, no panic)
+    let _ = deep_param_count_ssd(46148, 64, 256);
+    let _ = deep_param_count_ssd(usize::MAX / 2, 64, 256);
 }
 

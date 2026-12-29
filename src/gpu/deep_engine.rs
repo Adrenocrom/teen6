@@ -6,7 +6,10 @@ use crate::model::{AdamMoments, DeepParams, Exec, Params, Q8AdamMoments, ADAM_Q8
 use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
-pub const DEEP_STORAGE_BUFFERS: u32 = 28;
+/// Storage buffers bound per deep pass: bindings 0..=28 are storage, 29 is
+/// the uniform block. The ssd spine adds one workspace buffer (ssd_ws) over
+/// the 28 the minGRU spines use; the adapter gate asks for this count.
+pub const DEEP_STORAGE_BUFFERS: u32 = 29;
 const UNI_WORDS: usize = 65;
 const CUR_WORDS: usize = 16;
 const STEP_WORDS: usize = 8;
@@ -18,7 +21,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 48] = [
+    pub const ENTRY_POINTS: [&'static str; 70] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -67,6 +70,28 @@ impl DeepPipelines {
         "k_scan_grad_bias",
         "k_scan_grad_norm",
         "k_scan_grad_embed",
+        "k_ssd_proj_bc",
+        "k_ssd_proj_x",
+        "k_ssd_proj_a",
+        "k_ssd_scan_init",
+        "k_ssd_scan_step",
+        "k_ssd_scan_emit",
+        "k_ssd_m",
+        "k_ssd_g",
+        "k_ssd_state_traj",
+        "k_ssd_y",
+        "k_ssd_layer_next",
+        "k_ssd_commit_layer",
+        "k_ssd_seed_dy",
+        "k_ssd_bwd_layer_init",
+        "k_ssd_bwd_t_init",
+        "k_ssd_bwd_t_next",
+        "k_ssd_bwd_dstate",
+        "k_ssd_bwd_dval",
+        "k_ssd_bwd_proj_bc",
+        "k_ssd_bwd_proj_x",
+        "k_ssd_bwd_dx",
+        "k_ssd_grad_dskip",
     ];
 
     pub fn new(gpu: &Gpu) -> DeepPipelines {
@@ -230,10 +255,13 @@ pub struct DeepGpuEngine {
     pub b_scan0: wgpu::Buffer,
     pub b_scan1: wgpu::Buffer,
     pub b_aux: wgpu::Buffer,
+    pub b_ssd_ws: wgpu::Buffer,
     pub n: usize,
     pub layers: usize,
     pub chunk: usize,
     pub scan: bool,
+    pub ssd: bool,
+    pub dstate: usize,
     pub param_count: u64,
     pub adam_format: AdamFormat,
     pub q8_nblocks: usize,
@@ -252,20 +280,30 @@ pub struct DeepGpuEngine {
     rng_pipe: RngPipeline,
 }
 
-fn state_words_of(n: usize, state: StateMatter) -> usize {
+/// Per-layer recurrent-state word count: n on the minGRU spines, p·n on the
+/// ssd spine (the p×n state matrix S).
+pub fn state_words_per_layer(spd: bool, n: usize, p: usize) -> usize {
+    if spd {
+        p * n
+    } else {
+        n
+    }
+}
+
+fn state_words_of(words: usize, state: StateMatter) -> usize {
     let bytes = match state {
         StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * n,
-        StateMatter::Int8Sr => n + (n + 63) / 64,
+        StateMatter::Fp16Sr => 2 * words,
+        StateMatter::Int8Sr => words + (words + 63) / 64,
     };
     (bytes + 3) / 4
 }
 
-fn state_bytes_of(n: usize, state: StateMatter) -> usize {
+fn state_bytes_of(words: usize, state: StateMatter) -> usize {
     match state {
         StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * n,
-        StateMatter::Int8Sr => n + (n + 63) / 64,
+        StateMatter::Fp16Sr => 2 * words,
+        StateMatter::Int8Sr => words + (words + 63) / 64,
     }
 }
 
@@ -351,15 +389,51 @@ impl DeepGpuEngine {
         u[33] = 512;
         u[34] = 768;
         u[35] = 0;
-        u[36] = state_bytes_of(self.n, self.state) as u32;
+        u[36] = state_bytes_of(self.state_words(), self.state) as u32;
         u[37] = self.param_count as u32;
         u[38] = STEP_WORDS as u32;
         u[39] = DESC_WORDS as u32;
         u[40] = (1.0f32 - ADAM_B1).to_bits();
         u[41] = (1.0f32 - ADAM_B2).to_bits();
         u[42] = self.q8_nblocks as u32;
-        // u[43..65] stay zero: the 22-word Mamba-2/SSD scalar budget.
+        // ---- Mamba-2/SSD scalar budget (law 10): indices 43..64 ----
+        let p = self.dstate as u32;
+        let sw = self.state_words() as u32;
+        u[43] = p;
+        u[44] = sw;
+        u[45] = if self.ssd { 7 } else { 6 };
+        if self.ssd {
+            let cc = c * c;
+            let clp = c * l * p;
+            u[46] = 0; // M base
+            u[47] = cc; // G base
+            u[48] = 2 * cc; // A_t base
+            u[49] = 2 * cc + c; // a_t base
+            u[50] = 2 * cc + c + clp; // B_t base
+            u[51] = 2 * cc + c + 2 * clp; // C_t base
+            u[52] = 2 * cc + c + 3 * clp; // X_t base
+            u[53] = 2 * cc + c + 3 * clp + c * l * n; // dD base
+            u[54] = 2 * cc + c + 3 * clp + c * l * n + l * n; // bwd scratch base
+            u[55] = 2 * cc + c + 3 * clp + c * l * n + l * n
+                + (p * n + n + 3 * p + 2); // S trajectory base
+        }
         u
+    }
+
+    /// Per-layer recurrent-state word count (n on 26/27, p·n on 28).
+    pub fn state_words(&self) -> usize {
+        state_words_per_layer(self.ssd, self.n, self.dstate)
+    }
+
+    /// Total recurrent-state words across all layers.
+    pub fn total_state_words(&self) -> usize {
+        self.layers * self.state_words()
+    }
+
+    /// RNG window capacity: params + per-layer state words (the state
+    /// writeback SR draws per state word).
+    pub fn rng_cap(&self) -> u64 {
+        self.param_count + self.total_state_words() as u64
     }
 
     pub fn new(
@@ -375,11 +449,14 @@ impl DeepGpuEngine {
         let n = deep.nh;
         let layers = deep.layers;
         let scan = deep.scan;
+        let ssd = deep.ssd;
+        let dstate = deep.dstate;
         let chunk = chunk.max(1);
         let (packed, layout): (deep_pack::PackedDeep, DeepLayout) =
             deep_pack::pack_params(deep, exec.state, &exec.h_q_layers);
         let pc = layout.param_count;
-        let state_words = state_words_of(n, exec.state);
+        let sw = state_words_per_layer(ssd, n, dstate);
+        let state_words = state_words_of(sw, exec.state);
         let adam_format = adam.format();
         let q8_nblocks = Q8AdamMoments::nblocks(pc);
         let (m_words, v_words, q8_m_words, q8_v_words) = match adam_format {
@@ -405,10 +482,10 @@ impl DeepGpuEngine {
                 (vec![0u32; 1], vec![0u32; 1], qm, qv)
             }
         };
-        let mut h_state = vec![0.0f32; layers * n];
+        let mut h_state = vec![0.0f32; layers * sw];
         for l in 0..layers {
             if let Some(h) = exec.h_layers.get(l) {
-                h_state[l * n..(l + 1) * n].copy_from_slice(&h[..n]);
+                h_state[l * sw..(l + 1) * sw].copy_from_slice(&h[..sw]);
             }
         }
         let mut param_lr = vec![0u32; pc];
@@ -423,7 +500,7 @@ impl DeepGpuEngine {
                 }
             }
         }
-        let mut layer_tensors = Vec::with_capacity(layers * 6);
+        let mut layer_tensors = Vec::with_capacity(layers * 7);
         for ids in &layout.layer_tensors {
             for &id in ids {
                 layer_tensors.push(id as u32);
@@ -449,7 +526,7 @@ impl DeepGpuEngine {
             &h_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "d.h_state",
         );
-        let b_d_hstate = gpu.words_buffer(&vec![0u32; layers * n], "d.d_hstate");
+        let b_d_hstate = gpu.words_buffer(&vec![0u32; layers * sw], "d.d_hstate");
         let b_scratch = gpu.words_buffer(&vec![0u32; 4 * n], "d.scratch");
         let b_dacts = gpu.words_buffer(&vec![0u32; (layers + 5) * n], "d.dacts");
         let b_acts = gpu.words_buffer(&vec![0u32; 6 * chunk * layers * n], "d.acts");
@@ -458,7 +535,7 @@ impl DeepGpuEngine {
             "d.acts2",
         );
         let b_out = gpu.words_buffer(&vec![0u32; 3 * VOCAB + chunk], "d.out");
-        let b_rngd = gpu.words_buffer(&vec![0u32; pc + layers * n], "d.rngd");
+        let b_rngd = gpu.words_buffer(&vec![0u32; pc + layers * sw], "d.rngd");
         let b_draw_cursor = gpu.words_buffer(&vec![0u32; 1], "d.draw_cursor");
         let b_desc = gpu.words_buffer(&deep_pack::desc_words(&layout), "d.desc");
         let b_row_map = gpu.words_buffer(&layout.row_map, "d.row_map");
@@ -484,6 +561,23 @@ impl DeepGpuEngine {
         let b_scan0 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan0");
         let b_scan1 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan1");
         let b_aux = gpu.words_buffer(&vec![0u32; aux_words], "d.aux");
+        // ssd workspace: M (C·C) + G (C·C) + A (C) + a (C·L) + B (C·L·p) +
+        // C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch (p·n + n + 3p + 2) +
+        // the S trajectory (C·L·p·n).
+        let ssd_ws_words = if ssd {
+            let p = dstate;
+            let cc = chunk * chunk;
+            cc * 2
+                + chunk
+                + chunk * layers * p * 2
+                + chunk * layers * n
+                + layers * n
+                + (p * n + n + 3 * p + 2)
+                + chunk * layers * p * n
+        } else {
+            1
+        };
+        let b_ssd_ws = gpu.words_buffer(&vec![0u32; ssd_ws_words], "d.ssd_ws");
         let bufs: [&wgpu::Buffer; DEEP_STORAGE_BUFFERS as usize] = [
             &b_codes,
             &b_alpha,
@@ -513,6 +607,7 @@ impl DeepGpuEngine {
             &b_scan0,
             &b_scan1,
             &b_aux,
+            &b_ssd_ws,
         ];
         let bind_group = pipes.bind_group(&gpu, &bufs, &b_uni);
         let bufs_swap: [&wgpu::Buffer; DEEP_STORAGE_BUFFERS as usize] = [
@@ -544,6 +639,7 @@ impl DeepGpuEngine {
             &b_scan1,
             &b_scan0,
             &b_aux,
+            &b_ssd_ws,
         ];
         let bind_group_swap = pipes.bind_group(&gpu, &bufs_swap, &b_uni);
         let mut ge = DeepGpuEngine {
@@ -579,10 +675,13 @@ impl DeepGpuEngine {
             b_scan0,
             b_scan1,
             b_aux,
+            b_ssd_ws,
             n,
             layers,
             chunk,
             scan,
+            ssd,
+            dstate,
             param_count: pc as u64,
             adam_format,
             q8_nblocks,
@@ -610,7 +709,7 @@ impl DeepGpuEngine {
     }
 
     fn sync_rng_mirror(&self) {
-        let cap = self.param_count + (self.layers * self.n) as u64;
+        let cap = self.rng_cap();
         let nblocks = cap.div_ceil(16);
         let draw_start = self.rng.true_draws();
         let win = (u64::from(nblocks) * 16).min(cap);
@@ -638,6 +737,9 @@ impl DeepGpuEngine {
         softcap: bool,
         _step_index: u64,
     ) -> Vec<f32> {
+        if self.ssd {
+            return self.step_chunk_ssd(xys, eta_core, eta_out_factor, softcap, _step_index);
+        }
         if self.scan {
             return self.step_chunk_scan(xys, eta_core, eta_out_factor, softcap, _step_index);
         }
@@ -645,7 +747,7 @@ impl DeepGpuEngine {
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
         self.updates += 1;
         let update_index = self.updates;
-        let cap = self.param_count + (self.layers * self.n) as u64;
+        let cap = self.rng_cap();
         crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
         self.sync_rng_mirror();
         let mut step_words = vec![0u32; c * STEP_WORDS];
@@ -673,7 +775,7 @@ impl DeepGpuEngine {
                 label: Some("deep.chunk.pass"),
                 timestamp_writes: None,
             });
-            let pc_lanes = (self.param_count as u32).max((self.layers * self.n) as u32);
+            let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
             self.pipes
@@ -758,7 +860,7 @@ impl DeepGpuEngine {
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
         self.updates += 1;
         let update_index = self.updates;
-        let cap = self.param_count + (self.layers * self.n) as u64;
+        let cap = self.rng_cap();
         crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
         self.sync_rng_mirror();
         let mut step_words = vec![0u32; c * STEP_WORDS];
@@ -793,7 +895,7 @@ impl DeepGpuEngine {
                 label: Some("deep.scan.chunk.pass"),
                 timestamp_writes: None,
             });
-            let pc_lanes = (self.param_count as u32).max((self.layers * self.n) as u32);
+            let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
             self.pipes
@@ -892,6 +994,172 @@ impl DeepGpuEngine {
         ce_w.iter().map(|&w| f32::from_bits(w)).collect()
     }
 
+    /// The ssd spine's chunked-BPTT step: one forward (chunk-parallel through
+    /// the section-27 seam), one reverse walk per layer, ONE Adam update and
+    /// ONE SR writeback.
+    fn step_chunk_ssd(
+        &mut self,
+        xys: &[(u8, u8)],
+        eta_core: f32,
+        eta_out_factor: f32,
+        softcap: bool,
+        _step_index: u64,
+    ) -> Vec<f32> {
+        let c = xys.len();
+        assert!(c >= 1 && c <= self.chunk, "deep chunk size");
+        self.updates += 1;
+        let update_index = self.updates;
+        let cap = self.rng_cap();
+        crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
+        self.sync_rng_mirror();
+        let mut step_words = vec![0u32; c * STEP_WORDS];
+        for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
+            let b = t * STEP_WORDS;
+            step_words[b] = x_t as u32;
+            step_words[b + 1] = x_t1 as u32;
+            step_words[b + 2] = softcap as u32;
+        }
+        self.gpu
+            .queue
+            .write_buffer(&self.b_step_info, 0, &bytewise(&step_words));
+        let (bc1, bc2) = crate::gpu::util::adam_bias_corrections(update_index);
+        let uni = self.uni_words(c, softcap, eta_core, eta_core * eta_out_factor, bc1, bc2);
+        self.gpu.queue.write_buffer(&self.b_uni, 0, &bytewise(&uni));
+        let bg0 = &self.bind_group;
+        let bg1 = &self.bind_group_swap;
+        let mut steps = 0u32;
+        while (1usize << steps) < c {
+            steps += 1;
+        }
+        let n = self.n as u32;
+        let p = self.dstate as u32;
+        let c_u = c as u32;
+        let pn = p * n;
+        let mut enc = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("deep.ssd.chunk"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("deep.ssd.chunk.pass"),
+                timestamp_writes: None,
+            });
+            let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
+            self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
+            let total_rows = (self.layout.row_map.len() / 2) as u32;
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_decode", total_rows, 64);
+            // ---- forward: embed → per-layer (norm, projections, A/M/G,
+            // state trajectory, y) → final norm → logits → softmax
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_embed", c_u * n, 64);
+            for _ in 0..self.layers {
+                self.pipes.dispatch(&mut pass, bg0, "k_scan_norm", c_u, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_proj_bc", c_u * p, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_proj_x", c_u * n, 64);
+                self.pipes.dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u, 64);
+                // A_t = Π_{r≤t} a_r via the section-27 prefix-scan machinery
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_scan_init", c_u, 64);
+                let mut swapped = false;
+                for _ in 0..steps {
+                    self.pipes.dispatch(&mut pass, bg0, "k_scan_set_d", 1, 1);
+                    let bg_cur = if swapped { bg1 } else { bg0 };
+                    self.pipes
+                        .dispatch(&mut pass, bg_cur, "k_ssd_scan_step", c_u, 64);
+                    swapped = !swapped;
+                }
+                let bg_cur = if swapped { bg1 } else { bg0 };
+                self.pipes
+                    .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
+                self.pipes.dispatch(&mut pass, bg0, "k_ssd_m", c_u, 64);
+                self.pipes.dispatch(&mut pass, bg0, "k_ssd_g", c_u, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
+                self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
+            }
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_final_norm", c_u, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_logits", c_u * VOCAB as u32, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_softmax", c_u, 64);
+            // ---- backward: head/final-norm (shared scan kernels), then the
+            // per-layer reverse walk
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_bwd_out", c_u * n, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_bwd_final_norm", c_u, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_grad_out_norm", n, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_grad_wout", VOCAB as u32 * n, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_scan_grad_bout", VOCAB as u32, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_ssd_seed_dy", c_u * n, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_ssd_bwd_layer_init", 1, 1);
+            for _ in 0..self.layers {
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_t_init", 1, 1);
+                for _ in 0..c {
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dstate", p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", n, 64);
+                    self.pipes.dispatch(&mut pass, bg0, "k_bwd_norm", 1, 1);
+                    if c > 1 {
+                        self.pipes
+                            .dispatch(&mut pass, bg0, "k_ssd_bwd_t_next", 1, 1);
+                    }
+                }
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_grad_dskip", n, 64);
+                // commit AFTER the reverse walk: h_state[l] held S_0 for it
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_commit_layer", pn, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_set_layer_bwd", 1, 1);
+            }
+            if self.adam_format == AdamFormat::Int8 {
+                self.pipes
+                    .dispatch_blocks(&mut pass, bg0, "k_adam_q8", self.q8_nblocks as u32);
+            } else {
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_adam", self.param_count as u32, 64);
+            }
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_writeback", total_rows, 64);
+            self.pipes
+                .dispatch(&mut pass, bg0, "k_state_wb", self.layers as u32, 64);
+        }
+        self.gpu.queue.submit(Some(enc.finish()));
+        let mut ce_w = Vec::new();
+        let mut cur_w = Vec::new();
+        self.gpu.read_ranges(&mut [
+            (&self.b_out, 768, c, &mut ce_w),
+            (&self.b_draw_cursor, 0, 1, &mut cur_w),
+        ]);
+        let consumed = u64::from(cur_w[0]);
+        self.rng.skip_words(consumed);
+        self.stream_pos = self.rng.true_draws();
+        self.wb_writes += self.param_count;
+        ce_w.iter().map(|&w| f32::from_bits(w)).collect()
+    }
+
     pub fn read_adam_q8(&self) -> Q8AdamMoments {
         let nb = self.q8_nblocks;
         let words = nb * 17;
@@ -950,7 +1218,8 @@ impl DeepGpuEngine {
         let mut alpha_w = Vec::new();
         let mut state_w = Vec::new();
         let mut h_w = Vec::new();
-        let state_words = state_words_of(self.n, self.state);
+        let sw = self.state_words();
+        let state_words = state_words_of(sw, self.state);
         self.gpu.read_ranges(&mut [
             (&self.b_codes, 0, self.layout.codes_words, &mut codes_w),
             (
@@ -960,7 +1229,7 @@ impl DeepGpuEngine {
                 &mut alpha_w,
             ),
             (&self.b_hq, 0, self.layers * state_words, &mut state_w),
-            (&self.b_h_state, 0, self.layers * self.n, &mut h_w),
+            (&self.b_h_state, 0, self.layers * sw, &mut h_w),
         ]);
         let (deep, h_q_layers) = deep_pack::unpack_params(
             &self.layout,
@@ -973,7 +1242,7 @@ impl DeepGpuEngine {
         let mut h_layers = Vec::with_capacity(self.layers);
         for l in 0..self.layers {
             h_layers.push(
-                h_w[l * self.n..(l + 1) * self.n]
+                h_w[l * sw..(l + 1) * sw]
                     .iter()
                     .map(|&w| f32::from_bits(w))
                     .collect::<Vec<f32>>(),

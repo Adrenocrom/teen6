@@ -101,10 +101,231 @@ fn malformed_flag_values_exit_1() {
         vec!["train", "--source", "x", "--chunk", "4097"],
         vec!["train", "--source", "x", "--hidden", "99999"],
         vec!["train", "--source", "x", "--slab", "0"],
+        vec!["train", "--source", "x", "--dstate", "0"],
+        vec!["train", "--source", "x", "--dstate", "257"],
+        vec!["train", "--source", "x", "--dstate", "-1"],
+        vec!["train", "--source", "x", "--dstate", "notanumber"],
     ] {
         let out = run(&args.iter().map(|s| *s).collect::<Vec<&str>>());
         assert_eq!(code(&out), 1, "args={args:?}: stderr was {}", text(&out.stderr));
     }
+}
+
+// ------------------------------------------------------------- ssd flags
+
+#[test]
+fn ssd_scan_conflict_exits_1() {
+    // --ssd and --scan are mutually exclusive spines (sections 28 and 27).
+    let out = run(&["train", "--source", "x", "--ssd", "--scan"]);
+    assert_eq!(code(&out), 1);
+    let err = text(&out.stderr);
+    assert!(err.contains("--ssd"), "stderr was: {err}");
+    assert!(err.contains("--scan"), "stderr was: {err}");
+    // order does not matter
+    let out = run(&["train", "--source", "x", "--scan", "--ssd"]);
+    assert_eq!(code(&out), 1);
+}
+
+#[test]
+fn dstate_range_is_enforced() {
+    // 0 and 257 are outside 1..=256 → exit 1
+    for bad in ["0", "257", "999"] {
+        let out = run(&["train", "--source", "x", "--dstate", bad]);
+        assert_eq!(code(&out), 1, "--dstate {bad}");
+        assert!(text(&out.stderr).contains("--dstate"));
+    }
+    // 1 and 256 are the lawful bounds; 16 is the default
+    for ok in ["1", "16", "256"] {
+        let out = run(&["train", "--source", "x", "--dstate", ok]);
+        // the run reaches the adapter/source gate, never a usage refusal
+        assert_eq!(code(&out), 2, "--dstate {ok} must parse");
+    }
+}
+
+#[test]
+fn usage_mentions_ssd_flags() {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["train", "--help"],
+    ] {
+        let out = run(&args.iter().map(|s| *s).collect::<Vec<&str>>());
+        assert_eq!(code(&out), 0, "args={args:?}");
+        let txt = text(&out.stdout);
+        assert!(txt.contains("--ssd"), "usage must mention --ssd");
+        assert!(txt.contains("--dstate"), "usage must mention --dstate");
+    }
+}
+
+/// Build a section-28 savefile fixture in-test (host-only, no GPU).
+fn ssd_fixture(dir: &std::path::Path, name: &str, p: usize) -> std::path::PathBuf {
+    let mut rng = teen6::u::SplitMix64::new(0xC0FFEE);
+    let m = teen6::model::Params::new_deep_ssd_ex(
+        8,
+        64,
+        2,
+        teen6::matter::Rung::R0,
+        false,
+        false,
+        true,
+        p,
+        &mut rng,
+    );
+    let mut ex = teen6::model::Exec::new(8, 14);
+    ex.state = teen6::state_matter::StateMatter::Fp32;
+    ex.h_layers = vec![vec![0.0f32; p * 8]; 2];
+    ex.h_q_layers = vec![Vec::new(); 2];
+    let meta = teen6::savefile::EvalMeta {
+        heldout_start: 0,
+        eval_shift: 14,
+        seed_chain: 7,
+        gen_seed: 0,
+        runlog_digest: 0,
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, teen6::savefile::save(&m, &ex, &meta)).unwrap();
+    path
+}
+
+#[test]
+fn eval_and_gen_on_a_section28_savefile() {
+    // A section-28 fixture built via crate::savefile::save works host-only:
+    // eval walks the held tail and gen emits --len bytes.
+    let dir = std::env::temp_dir().join(format!("teen6-it-{}-ssd", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let save = ssd_fixture(&dir, "ssd.bin", 3);
+    // a corpus whose tail is the held slice (heldout_start = 0)
+    let corpus: Vec<u8> = (0..8192u32)
+        .map(|i| b"the quick brown fox jumps over the lazy dog. "[i as usize % 43])
+        .collect();
+    let src = dir.join("corpus.bin");
+    std::fs::write(&src, &corpus).unwrap();
+
+    // eval: host-only, must print at least one tick line
+    let out = run(&[
+        "eval",
+        "--load",
+        save.to_str().unwrap(),
+        "--source",
+        src.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "eval on a section-28 file: {} / {}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stdout).contains("tick"),
+        "eval must print tick lines: {}",
+        text(&out.stdout)
+    );
+
+    // gen: host-only, must emit exactly --len bytes as lowercase hex
+    for len in ["1", "8"] {
+        let out = run(&[
+            "gen",
+            "--load",
+            save.to_str().unwrap(),
+            "--prompt-text",
+            "ROMEO:",
+            "--len",
+            len,
+        ]);
+        assert_eq!(
+            code(&out),
+            0,
+            "gen on a section-28 file: {} / {}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        let hex = text(&out.stdout).trim().to_string();
+        assert_eq!(hex.len(), 2 * len.parse::<usize>().unwrap());
+        assert!(
+            hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "gen prints lowercase hex: {hex}"
+        );
+    }
+    // --raw writes exactly len bytes
+    let out = run(&[
+        "gen",
+        "--load",
+        save.to_str().unwrap(),
+        "--len",
+        "4",
+        "--raw",
+    ]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(out.stdout.len(), 4, "raw gen writes exactly --len bytes");
+
+    // determinism: the same seed generates the same bytes
+    let a = run(&["gen", "--load", save.to_str().unwrap(), "--len", "16"]);
+    let b = run(&["gen", "--load", save.to_str().unwrap(), "--len", "16"]);
+    assert_eq!(text(&a.stdout), text(&b.stdout));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section28_wrong_p_expectation_fails_cleanly() {
+    // A section-28 file whose recorded p does not match its tensor shapes is
+    // a clean exit 3, never a panic.
+    let dir = std::env::temp_dir().join(format!("teen6-it-{}-ssdp", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let save = ssd_fixture(&dir, "ssd-p.bin", 3);
+    let corpus: Vec<u8> = (0..64u32).map(|i| (i % 256) as u8).collect();
+    let src = dir.join("corpus.bin");
+    std::fs::write(&src, &corpus).unwrap();
+
+    // the intact file loads
+    let out = run(&[
+        "eval",
+        "--load",
+        save.to_str().unwrap(),
+        "--source",
+        src.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 0, "the intact section-28 file must eval");
+
+    // doctor the recorded p in the section-28 header (byte 32..40 of the body)
+    let bytes = std::fs::read(&save).unwrap();
+    let mut cur = 8usize;
+    let mut doctored = bytes[..bytes.len() - 4].to_vec();
+    while cur < doctored.len() {
+        let id = u32::from_le_bytes(doctored[cur..cur + 4].try_into().unwrap());
+        let len =
+            u64::from_le_bytes(doctored[cur + 4..cur + 12].try_into().unwrap()) as usize;
+        if id == 28 {
+            doctored[cur + 20 + 32..cur + 20 + 40].copy_from_slice(&16u64.to_le_bytes());
+            break;
+        }
+        cur += 20 + len;
+    }
+    // recompute the section checksum and the trailer
+    let sec_start = cur + 20;
+    let cs = fnv1a32_const(&doctored[sec_start..sec_start + 40]);
+    doctored[sec_start - 4..sec_start].copy_from_slice(&cs.to_le_bytes());
+    let trailer = fnv1a32_const(&doctored);
+    doctored.extend_from_slice(&trailer.to_le_bytes());
+    let bad = dir.join("ssd-bad.bin");
+    std::fs::write(&bad, &doctored).unwrap();
+
+    for verb_args in [
+        vec!["eval".to_string(), "--load".to_string(), bad.to_string_lossy().into_owned(), "--source".to_string(), src.to_string_lossy().into_owned()],
+        vec!["gen".to_string(), "--load".to_string(), bad.to_string_lossy().into_owned(), "--len".to_string(), "4".to_string()],
+    ] {
+        let refs: Vec<&str> = verb_args.iter().map(|s| s.as_str()).collect();
+        let out = run(&refs);
+        assert_eq!(
+            code(&out),
+            3,
+            "a wrong-p section-28 file must exit 3: {} / {}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------- I/O exit codes

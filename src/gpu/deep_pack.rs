@@ -35,12 +35,24 @@ pub struct DeepLayout {
     pub layers: usize,
     pub slab: usize,
     pub scan: bool,
+    pub ssd: bool,
+    pub dstate: usize,
     pub tensors: Vec<TensorDesc>,
     pub codes_words: usize,
     pub alpha_bytes: usize,
     pub param_count: usize,
     pub row_map: Vec<u32>,
-    pub layer_tensors: Vec<[usize; 6]>,
+    /// Per-block tensor slot map. The WGSL `layer_tid(l, k)` indexing must
+    /// agree with this layout:
+    /// - recurrent: [0]=w_in_c [1]=w_in_g [2]=w_rec_c [3]=w_rec_g [4]=b [5]=norm_g
+    /// - scan:      [0]=w_in_c [1]=w_in_g                          [4]=b [5]=norm_g
+    /// - ssd:       [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a [4]=b [5]=norm_g [6]=d_skip
+    ///
+    /// Slots 2/3 are `usize::MAX` on the scan spine (no recurrent matrices)
+    /// and slots 0..4 are `usize::MAX` on the ssd spine for the minGRU
+    /// matrices it does not carry. The array length is 6 on the recurrent and
+    /// scan spines and 7 on the ssd spine (d_skip).
+    pub layer_tensors: Vec<Vec<usize>>,
     pub embed_tid: usize,
     pub out_norm_tid: usize,
     pub w_out_tid: usize,
@@ -120,6 +132,89 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
     );
     let mut layer_tensors = Vec::with_capacity(p.layers);
     for blk in &p.blocks {
+        if p.ssd {
+            // ssd slot map: [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a
+            //               [4]=b [5]=norm_g [6]=d_skip
+            let wb = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                p.dstate,
+                nh,
+                slab,
+                blk.w_ssd_b.rung,
+                false,
+            );
+            let wc = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                p.dstate,
+                nh,
+                slab,
+                blk.w_ssd_c.rung,
+                false,
+            );
+            let wx = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                nh,
+                nh,
+                slab,
+                blk.w_ssd_x.rung,
+                false,
+            );
+            let wa = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                1,
+                nh,
+                slab,
+                blk.w_ssd_a.rung,
+                false,
+            );
+            let b = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                1,
+                nh,
+                slab,
+                Rung::R0,
+                false,
+            );
+            let ng = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                1,
+                nh,
+                slab,
+                Rung::R0,
+                false,
+            );
+            let ds = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                1,
+                nh,
+                slab,
+                Rung::R0,
+                false,
+            );
+            layer_tensors.push(vec![wb, wc, wx, wa, b, ng, ds]);
+            continue;
+        }
         let in_c = push_tensor(
             &mut tensors,
             &mut codes_words,
@@ -192,7 +287,7 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
             Rung::R0,
             false,
         );
-        layer_tensors.push([in_c, in_g, rec_c, rec_g, b, ng]);
+        layer_tensors.push(vec![in_c, in_g, rec_c, rec_g, b, ng]);
     }
     let out_norm_tid = push_tensor(
         &mut tensors,
@@ -239,6 +334,8 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
         layers: p.layers,
         slab,
         scan: p.scan,
+        ssd: p.ssd,
+        dstate: p.dstate,
         tensors,
         codes_words,
         alpha_bytes,
@@ -307,7 +404,20 @@ pub fn pack_params(
         &mut alpha,
     );
     for (l, blk) in p.blocks.iter().enumerate() {
-        let ids = layout.layer_tensors[l];
+        let ids = &layout.layer_tensors[l];
+        if layout.ssd {
+            pack_tensor_into(&blk.w_ssd_b, &layout.tensors[ids[0]], &mut codes, &mut alpha);
+            pack_tensor_into(&blk.w_ssd_c, &layout.tensors[ids[1]], &mut codes, &mut alpha);
+            pack_tensor_into(&blk.w_ssd_x, &layout.tensors[ids[2]], &mut codes, &mut alpha);
+            pack_tensor_into(&blk.w_ssd_a, &layout.tensors[ids[3]], &mut codes, &mut alpha);
+            let bt = u16_tensor(p.nh, p.slab, &blk.b);
+            pack_tensor_into(&bt, &layout.tensors[ids[4]], &mut codes, &mut alpha);
+            let nt = u16_tensor(p.nh, p.slab, &blk.norm_g);
+            pack_tensor_into(&nt, &layout.tensors[ids[5]], &mut codes, &mut alpha);
+            let dt = u16_tensor(p.nh, p.slab, &blk.d_skip);
+            pack_tensor_into(&dt, &layout.tensors[ids[6]], &mut codes, &mut alpha);
+            continue;
+        }
         pack_tensor_into(&blk.w_in_c, &layout.tensors[ids[0]], &mut codes, &mut alpha);
         pack_tensor_into(&blk.w_in_g, &layout.tensors[ids[1]], &mut codes, &mut alpha);
         if !layout.scan {
@@ -403,7 +513,23 @@ pub fn unpack_params(
         &alpha,
     );
     for (l, blk) in p.blocks.iter_mut().enumerate() {
-        let ids = layout.layer_tensors[l];
+        let ids = &layout.layer_tensors[l];
+        if layout.ssd {
+            unpack_tensor(&mut blk.w_ssd_b, &layout.tensors[ids[0]], codes, &alpha);
+            unpack_tensor(&mut blk.w_ssd_c, &layout.tensors[ids[1]], codes, &alpha);
+            unpack_tensor(&mut blk.w_ssd_x, &layout.tensors[ids[2]], codes, &alpha);
+            unpack_tensor(&mut blk.w_ssd_a, &layout.tensors[ids[3]], codes, &alpha);
+            let mut bt = WTensor::new(1, p.nh, p.slab, Rung::R0);
+            unpack_tensor(&mut bt, &layout.tensors[ids[4]], codes, &alpha);
+            blk.b = read_u16_tensor(&bt);
+            let mut nt = WTensor::new(1, p.nh, p.slab, Rung::R0);
+            unpack_tensor(&mut nt, &layout.tensors[ids[5]], codes, &alpha);
+            blk.norm_g = read_u16_tensor(&nt);
+            let mut dt = WTensor::new(1, p.nh, p.slab, Rung::R0);
+            unpack_tensor(&mut dt, &layout.tensors[ids[6]], codes, &alpha);
+            blk.d_skip = read_u16_tensor(&dt);
+            continue;
+        }
         unpack_tensor(&mut blk.w_in_c, &layout.tensors[ids[0]], codes, &alpha);
         unpack_tensor(&mut blk.w_in_g, &layout.tensors[ids[1]], codes, &alpha);
         if !layout.scan {
@@ -429,11 +555,19 @@ pub fn unpack_params(
     let mut bot = WTensor::new(1, VOCAB, p.slab, Rung::R0);
     unpack_tensor(&mut bot, &layout.tensors[layout.b_out_tid], codes, &alpha);
     p.b_out = read_u16_tensor(&bot);
+    // State-size law: n words per layer on the minGRU spines, p·n words on
+    // the ssd spine (the p×n state matrix S).
+    let state_words_per_layer = if layout.ssd {
+        layout.dstate * layout.nh
+    } else {
+        layout.nh
+    };
     let state_len = match state {
         StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * p.nh,
+        StateMatter::Fp16Sr => 2 * state_words_per_layer,
         StateMatter::Int8Sr => {
-            p.nh + (p.nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
+            state_words_per_layer
+                + state_words_per_layer.div_ceil(crate::state_matter::STATE_SLAB)
         }
     };
     let state_bytes = super::pack::bytes_word::unpack_bytes_le(state_words, state_len * p.layers);

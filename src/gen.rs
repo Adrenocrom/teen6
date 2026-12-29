@@ -41,7 +41,7 @@ pub fn deep_bootstrap(
     prompt: &[u8],
     warm: Option<Vec<Vec<f32>>>,
 ) -> (Vec<Vec<f32>>, Vec<f32>) {
-    let mut states = warm.unwrap_or_else(|| vec![vec![0.0f32; p.nh]; p.layers]);
+    let mut states = warm.unwrap_or_else(|| crate::eval::deep_zero_states(p));
     let mut logits = vec![0.0f32; 256];
     for &b in prompt {
         let (s, l) = deep_forward(p, &states, b);

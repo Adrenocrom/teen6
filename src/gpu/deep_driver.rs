@@ -29,6 +29,8 @@ fn deep_pregate(
     chunk: usize,
     adam_format: AdamFormat,
     scan: bool,
+    ssd: bool,
+    dstate: usize,
     max_buffer_size: u64,
 ) -> Result<(), TrainFail> {
     if nh == 0 || nh as u64 > crate::savefile::MAX_LAWFUL_NH {
@@ -42,15 +44,32 @@ fn deep_pregate(
             "train: --layers {layers} is outside the lawful range 1..=64"
         )));
     }
-    let pc = if scan {
+    if ssd && (dstate < crate::model::SSD_DSTATE_MIN || dstate > crate::model::SSD_DSTATE_MAX) {
+        return Err(TrainFail::Usage(format!(
+            "train: --dstate {dstate} is outside the lawful range {}..={} (the ssd state dimension p)",
+            crate::model::SSD_DSTATE_MIN,
+            crate::model::SSD_DSTATE_MAX
+        )));
+    }
+    let pc = if ssd {
+        crate::model::deep_param_count_ssd(nh, layers, dstate)
+    } else if scan {
         deep_param_count_scan(nh, layers)
     } else {
         deep_param_count(nh, layers)
     };
-    let state = layers as u64 * nh as u64;
+    // Per-layer recurrent-state words: n on the minGRU spines, p·n on the
+    // ssd spine (the p×n state matrix S).
+    let sw = if ssd { dstate * nh } else { nh };
+    let state = (layers as u64).saturating_mul(sw as u64);
     if pc.checked_add(state).map_or(true, |v| v >= (1u64 << 32)) {
         return Err(TrainFail::Usage(format!(
-            "train: --hidden {nh} --layers {layers} exceeds the u32 draw-stream ceiling (param_count + layers·n must stay < 2^32)"
+            "train: --hidden {nh} --layers {layers}{} exceeds the u32 draw-stream ceiling (param_count + layers·state_words must stay < 2^32)",
+            if ssd {
+                format!(" --dstate {dstate}")
+            } else {
+                String::new()
+            }
         )));
     }
     let adam_bytes = adam_state_buffer_bytes(adam_format, pc);
@@ -66,7 +85,7 @@ fn deep_pregate(
     let window_bytes = (pc + state).checked_mul(4).unwrap_or(u64::MAX);
     if window_bytes > max_buffer_size {
         return Err(TrainFail::Usage(format!(
-            "train: --hidden {nh} --layers {layers} exceeds the device's lawful widths: rng window (pc + layers·n)·4 = {window_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden or --layers)"
+            "train: --hidden {nh} --layers {layers} exceeds the device's lawful widths: rng window (pc + layers·state_words)·4 = {window_bytes} B > max_buffer_size {max_buffer_size} B (lower --hidden or --layers)"
         )));
     }
     let acts_bytes = 6u64
@@ -113,6 +132,53 @@ fn deep_pregate(
             )));
         }
     }
+    if ssd {
+        // ssd workspace law: M (C·C) + G (C·C) + A (C) + a (C·L) + B (C·L·p)
+        // + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch (p·n + n + 3p + 2)
+        // + the S trajectory (C·L·p·n). Every term is checked; the total
+        // must stay under 2^32 words (u32 offsets) and 4·words bytes.
+        let c = chunk as u64;
+        let l = layers as u64;
+        let n = nh as u64;
+        let p = dstate as u64;
+        let cc = c.checked_mul(c).unwrap_or(u64::MAX);
+        let clp = c
+            .checked_mul(l)
+            .and_then(|v| v.checked_mul(p))
+            .unwrap_or(u64::MAX);
+        let cln_ssd = c
+            .checked_mul(l)
+            .and_then(|v| v.checked_mul(n))
+            .unwrap_or(u64::MAX);
+        let pn = p.checked_mul(n).unwrap_or(u64::MAX);
+        let ws_words = cc
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(c))
+            .and_then(|v| v.checked_add(clp.checked_mul(2).unwrap_or(u64::MAX)))
+            .and_then(|v| v.checked_add(cln_ssd))
+            .and_then(|v| v.checked_add(l.checked_mul(n).unwrap_or(u64::MAX)))
+            .and_then(|v| {
+                v.checked_add(
+                    pn.checked_add(n)
+                        .and_then(|v| v.checked_add(3 * p))
+                        .and_then(|v| v.checked_add(2))
+                        .unwrap_or(u64::MAX),
+                )
+            })
+            .and_then(|v| v.checked_add(clp.checked_mul(n).unwrap_or(u64::MAX)))
+            .unwrap_or(u64::MAX);
+        if ws_words >= (1u64 << 32) {
+            return Err(TrainFail::Usage(format!(
+                "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} exceeds the u32 ssd-workspace ceiling ({ws_words} words ≥ 2^32; lower --chunk, --layers, --hidden or --dstate)"
+            )));
+        }
+        let ws_bytes = ws_words.saturating_mul(4);
+        if ws_bytes > max_buffer_size {
+            return Err(TrainFail::Usage(format!(
+                "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} exceeds the device's lawful widths: ssd workspace {ws_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers, --hidden or --dstate)"
+            )));
+        }
+    }
     if slab == 0 {
         return Err(TrainFail::Usage(
             "train: --slab 0 is outside the lawful range 1..=256".to_string(),
@@ -127,12 +193,11 @@ fn deep_pregate(
 }
 
 fn effective_mid_rung(params: &Params) -> Rung {
-    params
-        .deep
-        .blocks
-        .first()
-        .map(|b| b.w_in_c.rung)
-        .unwrap_or(Rung::R0)
+    let b = params.deep.blocks.first();
+    if params.deep.ssd {
+        return b.map(|b| b.w_ssd_x.rung).unwrap_or(Rung::R0);
+    }
+    b.map(|b| b.w_in_c.rung).unwrap_or(Rung::R0)
 }
 
 pub fn train_stream_gpu_deep(
@@ -233,6 +298,34 @@ pub fn train_stream_gpu_deep(
                 "resume: sidecar/savefile mismatch: --scan vs savefile scan architecture"
                     .to_string(),
             ));
+        }
+        // Spine law: --ssd must match the savefile's section 28 vs 26/27, and
+        // --dstate must match the recorded p (exit 3 on mismatch).
+        if r_params.deep.ssd != deep.ssd {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --ssd {} vs savefile spine {} (section {})",
+                if deep.ssd { "on" } else { "off" },
+                if r_params.deep.ssd {
+                    "ssd"
+                } else if r_params.deep.scan {
+                    "scan"
+                } else {
+                    "recurrent"
+                },
+                if r_params.deep.ssd {
+                    crate::savefile::SSD_SECTION_ID
+                } else if r_params.deep.scan {
+                    crate::savefile::SCAN_SECTION_ID
+                } else {
+                    crate::savefile::DEEP_SECTION_ID
+                }
+            )));
+        }
+        if r_params.deep.ssd && r_params.deep.dstate != deep.dstate {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --dstate {} vs savefile dstate {} (the ssd state dimension p is recorded in section 28)",
+                deep.dstate, r_params.deep.dstate
+            )));
         }
         if ckpt.nh != r_params.nh || ckpt.slab != r_params.slab {
             return Err(TrainFail::Load(format!(
@@ -337,6 +430,12 @@ pub fn train_stream_gpu_deep(
             chunk,
             deep.adam_state,
             deep.scan,
+            deep.ssd,
+            if r_params.deep.ssd {
+                r_params.deep.dstate
+            } else {
+                deep.dstate
+            },
             gpu.device.limits().max_buffer_size,
         )?;
         let updates0 = match ckpt.chunk {
@@ -388,25 +487,30 @@ pub fn train_stream_gpu_deep(
             chunk,
             deep.adam_state,
             deep.scan,
+            deep.ssd,
+            deep.dstate,
             gpu.device.limits().max_buffer_size,
         )?;
         let mut sm = SplitMix64::new(seed);
-        let params = Params::new_deep_ex(
+        let params = Params::new_deep_ssd_ex(
             nh,
             slab,
             layers,
             matter_rung,
             deep.mixed_rungs,
             deep.scan,
+            deep.ssd,
+            deep.dstate,
             &mut sm,
         );
         let mut exec = Exec::new(nh, 14);
         exec.state = state_rung;
-        exec.h_layers = vec![vec![0.0; nh]; layers];
+        let sw = if deep.ssd { deep.dstate * nh } else { nh };
+        exec.h_layers = vec![vec![0.0; sw]; layers];
         let state_len = match state_rung {
             StateMatter::Fp32 => 0,
-            StateMatter::Fp16Sr => 2 * nh,
-            StateMatter::Int8Sr => nh + (nh + 63) / 64,
+            StateMatter::Fp16Sr => 2 * sw,
+            StateMatter::Int8Sr => sw + (sw + 63) / 64,
         };
         exec.h_q_layers = vec![vec![0u8; state_len]; layers];
         let adam = if deep.adam_state == AdamFormat::Int8 {
@@ -420,7 +524,7 @@ pub fn train_stream_gpu_deep(
     let step_rng = &mut ChaCha8::from_u64_seed(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
     let mut ge = DeepGpuEngine::new(gpu, &params, &exec, &adam, step_rng, chunk, updates0);
     if let Some((key, stream_pos)) = resume_key {
-        let cap = ge.param_count + (ge.layers * ge.n) as u64;
+        let cap = ge.rng_cap();
         // A checkpoint stores the key that was live at its cursor. If the next
         // window would cross 2^32, the uninterrupted run reseats before the
         // next chunk; apply that same transition here so resume stays
@@ -477,7 +581,7 @@ pub fn train_stream_gpu_deep(
         } else {
             schedule_eta(t + want as u64, budget_eff, eta_core as f64) as f32
         };
-        let cap = ge.param_count + (ge.layers * ge.n) as u64;
+        let cap = ge.rng_cap();
         if let Some((key, pos)) = crate::gpu::util::stream_reseat(ge.key, ge.rng_true_draws(), cap)
         {
             ge.set_rng_mirror(key, pos);

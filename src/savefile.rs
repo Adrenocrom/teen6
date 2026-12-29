@@ -7,16 +7,33 @@ use crate::u::fnv1a32;
 
 pub const MAGIC: &[u8; 8] = b"TEENV600";
 
-pub const CORE_SECTION_IDS: [u32; 8] = [1, 5, 6, 7, 8, 9, 26, 27];
+/// Core section set: exactly one of {26, 27, 28} must be present (the three
+/// spines are mutually exclusive).
+pub const CORE_SECTION_IDS: [u32; 9] = [1, 5, 6, 7, 8, 9, 26, 27, 28];
 
 pub const DEEP_SECTION_ID: u32 = 26;
 
 pub const SCAN_SECTION_ID: u32 = 27;
 
+/// SSD/Mamba-2 spine payload: self-describing tensors that RECORD the d_state
+/// `p`, so eval/gen/resume can check `--dstate` against the file.
+pub const SSD_SECTION_ID: u32 = 28;
+
 pub const MAX_LAWFUL_NH: u64 = 46148;
 
 type DeepPayload = (crate::model::DeepParams, Vec<Vec<f32>>, Vec<Vec<u8>>);
 type DeepStates = (Vec<Vec<f32>>, Vec<Vec<u8>>);
+
+/// Per-layer recurrent-state word count: the minGRU spines carry one n-vector
+/// per layer; the ssd spine carries the p×n state matrix S per layer
+/// (row-major, S[i·n + j] with i = state dim, j = hidden dim).
+pub fn deep_state_words(d: &crate::model::DeepParams) -> usize {
+    if d.ssd {
+        d.dstate * d.nh
+    } else {
+        d.nh
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum SaveError {
@@ -36,7 +53,7 @@ impl std::fmt::Display for SaveError {
             SaveError::BadMagic => write!(f, "savefile: bad magic (not TEENV600)"),
             SaveError::BadVersion => write!(f, "savefile: bad version/section id"),
             SaveError::LegacyTail => write!(f, "savefile: legacy one-layer sections (20-25) or legacy tails refused: this build is deep-only"),
-            SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 26 27)"),
+            SaveError::UnknownSection => write!(f, "savefile: unknown section id outside the TEENV600 core set (1 5 6 7 8 9 26 27 28)"),
             SaveError::StatePayload => write!(f, "savefile: state payload length wrong for the recorded state rung (min stores state rung on disk)"),
             SaveError::Checksum => write!(f, "savefile: section checksum mismatch"),
             SaveError::Truncated => write!(f, "savefile: truncated payload"),
@@ -207,17 +224,21 @@ fn read_bytes(b: &[u8], o: &mut usize) -> Result<Vec<u8>, SaveError> {
     Ok(v)
 }
 
-fn state_wire_len_of(n: usize, state: StateMatter) -> usize {
+/// Quantized state payload bytes for one layer holding `words` fp32 state
+/// words: fp16 → 2·words, int8 → words + ceil(words/64) (block-scaled
+/// slab-64, one scale byte per 64-word slab).
+fn state_wire_len_words(words: usize, state: StateMatter) -> usize {
     match state {
         StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * n,
-        StateMatter::Int8Sr => n + n.div_ceil(crate::state_matter::STATE_SLAB),
+        StateMatter::Fp16Sr => 2 * words,
+        StateMatter::Int8Sr => words + words.div_ceil(crate::state_matter::STATE_SLAB),
     }
 }
 
 fn deep_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 4 * 8; // layers, mixed, nh, slab
-    let state_wire_len = state_wire_len_of(d.nh, exec.state);
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     len += tensor_blob_len(&d.embed);
     for (l, blk) in d.blocks.iter().enumerate() {
         len += tensor_blob_len(&blk.w_in_c);
@@ -226,8 +247,8 @@ fn deep_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
         len += tensor_blob_len(&blk.w_rec_g);
         len += 8 + 2 * blk.b.len() as u64;
         len += 8 + 2 * blk.norm_g.len() as u64;
-        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(d.nh);
-        let h = if h == d.nh { h } else { d.nh };
+        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(state_words);
+        let h = if h == state_words { h } else { state_words };
         let hq = exec.h_q_layers.get(l).map(|v| v.len()).unwrap_or(0);
         let hq = if hq == state_wire_len {
             hq
@@ -249,7 +270,8 @@ fn put_deep_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
     put_u64(o, d.nh as u64);
     put_u64(o, d.slab as u64);
     put_tensor(o, &d.embed);
-    let state_wire_len = state_wire_len_of(d.nh, exec.state);
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     for (l, blk) in d.blocks.iter().enumerate() {
         put_tensor(o, &blk.w_in_c);
         put_tensor(o, &blk.w_in_g);
@@ -261,9 +283,9 @@ fn put_deep_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
             .h_layers
             .get(l)
             .cloned()
-            .unwrap_or_else(|| vec![0.0; d.nh]);
-        if h.len() != d.nh {
-            h = vec![0.0; d.nh];
+            .unwrap_or_else(|| vec![0.0; state_words]);
+        if h.len() != state_words {
+            h = vec![0.0; state_words];
         }
         put_f32_slice(o, &h);
         let mut hq = exec.h_q_layers.get(l).cloned().unwrap_or_default();
@@ -324,6 +346,7 @@ fn read_deep_payload(
         if h.len() != nh || hq.len() != state_wire_len {
             return Err(SaveError::StatePayload);
         }
+        let mid_rung = w_in_c.rung;
         blocks.push(crate::model::DeepLayer {
             w_in_c,
             w_in_g,
@@ -331,6 +354,11 @@ fn read_deep_payload(
             w_rec_g,
             b: bias,
             norm_g,
+            w_ssd_b: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_ssd_c: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_ssd_x: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_ssd_a: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            d_skip: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -356,6 +384,8 @@ fn read_deep_payload(
         layers,
         mixed_rungs: mixed,
         scan: false,
+        ssd: false,
+        dstate: 0,
         embed,
         blocks,
         out_norm_g,
@@ -367,15 +397,16 @@ fn read_deep_payload(
 
 fn scan_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 4 * 8; // layers, mixed, nh, slab
-    let state_wire_len = state_wire_len_of(d.nh, exec.state);
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     len += tensor_blob_len(&d.embed);
     for (l, blk) in d.blocks.iter().enumerate() {
         len += tensor_blob_len(&blk.w_in_c);
         len += tensor_blob_len(&blk.w_in_g);
         len += 8 + 2 * blk.b.len() as u64;
         len += 8 + 2 * blk.norm_g.len() as u64;
-        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(d.nh);
-        let h = if h == d.nh { h } else { d.nh };
+        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(state_words);
+        let h = if h == state_words { h } else { state_words };
         let hq = exec.h_q_layers.get(l).map(|v| v.len()).unwrap_or(0);
         let hq = if hq == state_wire_len {
             hq
@@ -397,7 +428,8 @@ fn put_scan_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
     put_u64(o, d.nh as u64);
     put_u64(o, d.slab as u64);
     put_tensor(o, &d.embed);
-    let state_wire_len = state_wire_len_of(d.nh, exec.state);
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     for (l, blk) in d.blocks.iter().enumerate() {
         put_tensor(o, &blk.w_in_c);
         put_tensor(o, &blk.w_in_g);
@@ -407,9 +439,9 @@ fn put_scan_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) 
             .h_layers
             .get(l)
             .cloned()
-            .unwrap_or_else(|| vec![0.0; d.nh]);
-        if h.len() != d.nh {
-            h = vec![0.0; d.nh];
+            .unwrap_or_else(|| vec![0.0; state_words]);
+        if h.len() != state_words {
+            h = vec![0.0; state_words];
         }
         put_f32_slice(o, &h);
         let mut hq = exec.h_q_layers.get(l).cloned().unwrap_or_default();
@@ -471,6 +503,11 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
             w_rec_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
             b: bias,
             norm_g,
+            w_ssd_b: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_ssd_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_ssd_x: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_ssd_a: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            d_skip: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -496,6 +533,177 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
         layers,
         mixed_rungs: mixed,
         scan: true,
+        ssd: false,
+        dstate: 0,
+        embed,
+        blocks,
+        out_norm_g,
+        w_out,
+        b_out,
+    };
+    Ok((d, h_layers, h_q_layers))
+}
+
+// ------------------------------------------------------------- ssd (28)
+
+/// Section 28 payload layout (self-describing, mirrors the 26/27 style):
+/// `[layers][mixed][nh][slab][dstate]` (5×u64) then the embedding tensor,
+/// then per layer `w_ssd_b, w_ssd_c, w_ssd_x, w_ssd_a, b, norm_g, d_skip,
+/// S (p·n fp32), S_q (quantized payload)`, then `out_norm_g, w_out, b_out`.
+/// The recorded `dstate` is what eval/gen/resume check `--dstate` against.
+fn ssd_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
+    let mut len = 5 * 8; // layers, mixed, nh, slab, dstate
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
+    len += tensor_blob_len(&d.embed);
+    for (l, blk) in d.blocks.iter().enumerate() {
+        len += tensor_blob_len(&blk.w_ssd_b);
+        len += tensor_blob_len(&blk.w_ssd_c);
+        len += tensor_blob_len(&blk.w_ssd_x);
+        len += tensor_blob_len(&blk.w_ssd_a);
+        len += 8 + 2 * blk.b.len() as u64;
+        len += 8 + 2 * blk.norm_g.len() as u64;
+        len += 8 + 2 * blk.d_skip.len() as u64;
+        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(state_words);
+        let h = if h == state_words { h } else { state_words };
+        let hq = exec.h_q_layers.get(l).map(|v| v.len()).unwrap_or(0);
+        let hq = if hq == state_wire_len {
+            hq
+        } else {
+            state_wire_len
+        };
+        len += 8 + 4 * h as u64;
+        len += 8 + hq as u64;
+    }
+    len += 8 + 2 * d.out_norm_g.len() as u64;
+    len += tensor_blob_len(&d.w_out);
+    len += 8 + 2 * d.b_out.len() as u64;
+    len
+}
+
+fn put_ssd_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) {
+    put_u64(o, d.layers as u64);
+    put_u64(o, d.mixed_rungs as u64);
+    put_u64(o, d.nh as u64);
+    put_u64(o, d.slab as u64);
+    put_u64(o, d.dstate as u64);
+    put_tensor(o, &d.embed);
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
+    for (l, blk) in d.blocks.iter().enumerate() {
+        put_tensor(o, &blk.w_ssd_b);
+        put_tensor(o, &blk.w_ssd_c);
+        put_tensor(o, &blk.w_ssd_x);
+        put_tensor(o, &blk.w_ssd_a);
+        put_u16_vec(o, &blk.b);
+        put_u16_vec(o, &blk.norm_g);
+        put_u16_vec(o, &blk.d_skip);
+        let mut h = exec
+            .h_layers
+            .get(l)
+            .cloned()
+            .unwrap_or_else(|| vec![0.0; state_words]);
+        if h.len() != state_words {
+            h = vec![0.0; state_words];
+        }
+        put_f32_slice(o, &h);
+        let mut hq = exec.h_q_layers.get(l).cloned().unwrap_or_default();
+        if hq.len() != state_wire_len {
+            hq = vec![0u8; state_wire_len];
+        }
+        put_bytes(o, &hq);
+    }
+    put_u16_vec(o, &d.out_norm_g);
+    put_tensor(o, &d.w_out);
+    put_u16_vec(o, &d.b_out);
+}
+
+fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveError> {
+    let mut o = 0usize;
+    let layers = usize::try_from(rd_u64c(b, o)?).map_err(|_| SaveError::RangeViolation)?;
+    let mixed = rd_u64c(b, o + 8)? != 0;
+    let nh = usize::try_from(rd_u64c(b, o + 16)?).map_err(|_| SaveError::RangeViolation)?;
+    let slab = usize::try_from(rd_u64c(b, o + 24)?).map_err(|_| SaveError::RangeViolation)?;
+    let dstate = usize::try_from(rd_u64c(b, o + 32)?).map_err(|_| SaveError::RangeViolation)?;
+    o += 40;
+    if layers == 0 || layers > 64 || nh == 0 || slab == 0 || nh as u64 > MAX_LAWFUL_NH {
+        return Err(SaveError::RangeViolation);
+    }
+    if dstate < crate::model::SSD_DSTATE_MIN || dstate > crate::model::SSD_DSTATE_MAX {
+        return Err(SaveError::RangeViolation);
+    }
+    let embed = read_tensor(b, &mut o, nh, VOCAB, slab)?;
+    if embed.rows != nh || embed.cols != VOCAB {
+        return Err(SaveError::RangeViolation);
+    }
+    let mut blocks = Vec::with_capacity(layers);
+    let mut h_layers = Vec::with_capacity(layers);
+    let mut h_q_layers = Vec::with_capacity(layers);
+    // ssd state law: one p×n fp32 matrix per layer; the quantized payload is
+    // 2·p·n bytes (fp16) or p·n + ceil(p·n/64) bytes (int8).
+    let state_words = dstate * nh;
+    let state_wire_len = state_wire_len_words(state_words, state);
+    for _ in 0..layers {
+        let w_ssd_b = read_tensor(b, &mut o, dstate, nh, slab)?;
+        let w_ssd_c = read_tensor(b, &mut o, dstate, nh, slab)?;
+        let w_ssd_x = read_tensor(b, &mut o, nh, nh, slab)?;
+        let w_ssd_a = read_tensor(b, &mut o, 1, nh, slab)?;
+        for t in [&w_ssd_b, &w_ssd_c, &w_ssd_x, &w_ssd_a] {
+            if t.rows * t.cols == 0 {
+                return Err(SaveError::RangeViolation);
+            }
+        }
+        let bias = read_u16_vec(b, &mut o)?;
+        let norm_g = read_u16_vec(b, &mut o)?;
+        let d_skip = read_u16_vec(b, &mut o)?;
+        if bias.len() != nh || norm_g.len() != nh || d_skip.len() != nh {
+            return Err(SaveError::RangeViolation);
+        }
+        let h = read_f32_slice(b, &mut o)?;
+        let hq = read_bytes(b, &mut o)?;
+        if h.len() != state_words || hq.len() != state_wire_len {
+            return Err(SaveError::StatePayload);
+        }
+        let rec_rung = w_ssd_x.rung;
+        blocks.push(crate::model::DeepLayer {
+            w_in_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_in_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_rec_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_rec_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            b: bias,
+            norm_g,
+            w_ssd_b,
+            w_ssd_c,
+            w_ssd_x,
+            w_ssd_a,
+            d_skip,
+        });
+        h_layers.push(h);
+        h_q_layers.push(hq);
+    }
+    let out_norm_g = read_u16_vec(b, &mut o)?;
+    if out_norm_g.len() != nh {
+        return Err(SaveError::RangeViolation);
+    }
+    let w_out = read_tensor(b, &mut o, VOCAB, nh, slab)?;
+    if w_out.rows != VOCAB || w_out.cols != nh {
+        return Err(SaveError::RangeViolation);
+    }
+    let b_out = read_u16_vec(b, &mut o)?;
+    if b_out.len() != VOCAB {
+        return Err(SaveError::RangeViolation);
+    }
+    if o != b.len() {
+        return Err(SaveError::RangeViolation);
+    }
+    let d = crate::model::DeepParams {
+        nh,
+        slab,
+        layers,
+        mixed_rungs: mixed,
+        scan: false,
+        ssd: true,
+        dstate,
         embed,
         blocks,
         out_norm_g,
@@ -525,22 +733,18 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     section(&mut out, 1, &h1);
 
     let mut s5 = Vec::new();
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * params.nh,
-        StateMatter::Int8Sr => {
-            params.nh
-                + (params.nh + crate::state_matter::STATE_SLAB - 1)
-                    / crate::state_matter::STATE_SLAB
-        }
-    };
+    // s5 law: a bitwise-consistency-checked mirror of the LAST layer's state.
+    // The state size is spine-dependent: n words for the minGRU spines,
+    // p·n words for the ssd spine (the p×n state matrix S).
+    let state_words = deep_state_words(&params.deep);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     let hq_fallback: Vec<u8>;
     let h_fallback: Vec<f32>;
     let h = exec.h_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
-    let h = if h.len() == params.nh {
+    let h = if h.len() == state_words {
         h
     } else {
-        h_fallback = vec![0.0; params.nh];
+        h_fallback = vec![0.0; state_words];
         &h_fallback
     };
     let hq = exec.h_q_layers.last().map(|v| v.as_slice()).unwrap_or(&[]);
@@ -582,7 +786,10 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     {
         let d = &params.deep;
         let mut payload = Vec::new();
-        let id = if d.scan {
+        let id = if d.ssd {
+            put_ssd_payload(&mut payload, d, exec);
+            SSD_SECTION_ID
+        } else if d.scan {
             put_scan_payload(&mut payload, d, exec);
             SCAN_SECTION_ID
         } else {
@@ -599,17 +806,14 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
 
 pub fn model_len(params: &Params, exec: &Exec, _eval_meta: &EvalMeta) -> u64 {
     let d = &params.deep;
-    let state_wire_len = match exec.state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * params.nh,
-        StateMatter::Int8Sr => {
-            params.nh
-                + (params.nh + crate::state_matter::STATE_SLAB - 1)
-                    / crate::state_matter::STATE_SLAB
-        }
-    };
+    let state_words = deep_state_words(d);
+    let state_wire_len = state_wire_len_words(state_words, exec.state);
     let h_len = exec.h_layers.last().map(|v| v.len()).unwrap_or(0);
-    let h_len = if h_len == params.nh { h_len } else { params.nh };
+    let h_len = if h_len == state_words {
+        h_len
+    } else {
+        state_words
+    };
     let hq_len = exec.h_q_layers.last().map(|v| v.len()).unwrap_or(0);
     let hq_len = if hq_len == state_wire_len {
         hq_len
@@ -623,7 +827,9 @@ pub fn model_len(params: &Params, exec: &Exec, _eval_meta: &EvalMeta) -> u64 {
     len += 40; // s7
     len += 8; // s8
     len += 8; // s9
-    len += if d.scan {
+    len += if d.ssd {
+        ssd_payload_len(d, exec)
+    } else if d.scan {
         scan_payload_len(d, exec)
     } else {
         deep_payload_len(d, exec)
@@ -697,14 +903,19 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         cur = bend;
     }
 
+    // Spine exclusivity law: EXACTLY ONE of {26, 27, 28} may be present.
+    // 26+27, 26+28, 27+28 and 26+27+28 are all refused (RangeViolation).
     let has_deep = sections.iter().any(|(i, _)| *i == DEEP_SECTION_ID);
     let has_scan = sections.iter().any(|(i, _)| *i == SCAN_SECTION_ID);
-    if has_deep && has_scan {
+    let has_ssd = sections.iter().any(|(i, _)| *i == SSD_SECTION_ID);
+    let spine_count =
+        usize::from(has_deep) + usize::from(has_scan) + usize::from(has_ssd);
+    if spine_count > 1 {
         return Err(SaveError::RangeViolation);
     }
-    if !has_deep && !has_scan {
-        // deep-only: require a deep payload (26/27); anything that carries only the
-        // legacy one-layer sections is a legacy savefile.
+    if spine_count == 0 {
+        // deep-only: require a deep payload (26/27/28); anything that carries
+        // only the legacy one-layer sections is a legacy savefile.
         if sections
             .iter()
             .any(|(i, _)| matches!(*i, 10 | 20 | 21 | 22 | 23 | 24 | 25))
@@ -751,6 +962,10 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         .iter()
         .find(|(i, _)| *i == SCAN_SECTION_ID)
         .map(|(_, r)| &bytes[r.start..r.end]);
+    let ssd_span = sections
+        .iter()
+        .find(|(i, _)| *i == SSD_SECTION_ID)
+        .map(|(_, r)| &bytes[r.start..r.end]);
     let (params, deep_states): (Params, DeepStates) = if let Some(db) = deep_span {
         let (d, h_layers, h_q_layers) = read_deep_payload(db, state)?;
         if d.nh != nh || d.slab != slab {
@@ -768,6 +983,21 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         )
     } else if let Some(sb) = scan_span {
         let (d, h_layers, h_q_layers) = read_scan_payload(sb, state)?;
+        if d.nh != nh || d.slab != slab {
+            return Err(SaveError::RangeViolation);
+        }
+        (
+            Params {
+                nh,
+                slab,
+                layers: d.layers,
+                mixed_rungs: d.mixed_rungs,
+                deep: d,
+            },
+            (h_layers, h_q_layers),
+        )
+    } else if let Some(sdb) = ssd_span {
+        let (d, h_layers, h_q_layers) = read_ssd_payload(sdb, state)?;
         if d.nh != nh || d.slab != slab {
             return Err(SaveError::RangeViolation);
         }
@@ -811,18 +1041,15 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let s5 = span_of(bytes, &sections, 5)?;
     let h_len64 = rd_u64c(s5, 0)?;
     let hq_len64 = rd_u64c(s5, 8)?;
-    let state_wire_len: usize = match state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * nh,
-        StateMatter::Int8Sr => {
-            nh + (nh + crate::state_matter::STATE_SLAB - 1) / crate::state_matter::STATE_SLAB
-        }
-    };
+    // s5 state-size law: n words per layer on the minGRU spines, p·n words on
+    // the ssd spine (the p×n state matrix S).
+    let state_words = deep_state_words(&params.deep);
+    let state_wire_len = state_wire_len_words(state_words, state);
     let hq_len = state_wire_len;
-    if hq_len64 != state_wire_len as u64 || h_len64 != nh as u64 {
+    if hq_len64 != state_wire_len as u64 || h_len64 != state_words as u64 {
         return Err(SaveError::StatePayload);
     }
-    if s5.len() != 16 + hq_len + 4 * nh {
+    if s5.len() != 16 + hq_len + 4 * state_words {
         return Err(SaveError::RangeViolation);
     }
     // s5 is the last-layer state mirror of the deep payload; both come from the

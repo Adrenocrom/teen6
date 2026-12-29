@@ -22,7 +22,7 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--raw] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--raw] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source",
@@ -35,6 +35,8 @@ const TRAIN_FLAGS: &[&str] = &[
     "--chunk",
     "--mixed-rungs",
     "--scan",
+    "--ssd",
+    "--dstate",
     "--adam-state",
     "--seed",
     "--save-every",
@@ -78,7 +80,9 @@ fn value_slot_ok(v: &str) -> bool {
 }
 
 fn is_bool_flag(verb: &str, tok: &str) -> bool {
-    (verb == "train" && (tok == "--mixed-rungs" || tok == "--scan")) || (verb == "gen" && tok == "--raw")
+    (verb == "train"
+        && (tok == "--mixed-rungs" || tok == "--scan" || tok == "--ssd"))
+        || (verb == "gen" && tok == "--raw")
 }
 
 fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
@@ -348,6 +352,27 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     }
     if argv.args.iter().any(|a| a == "--scan") {
         deep.scan = true;
+    }
+    if argv.args.iter().any(|a| a == "--ssd") {
+        deep.ssd = true;
+    }
+    if let Some(v) = argv.value("--dstate") {
+        let n = pnum::<usize>("--dstate", &v, "an unsigned integer")?;
+        if n < crate::model::SSD_DSTATE_MIN || n > crate::model::SSD_DSTATE_MAX {
+            eprintln!(
+                "--dstate: must be in {}..={} (the ssd state dimension p); got {n}",
+                crate::model::SSD_DSTATE_MIN,
+                crate::model::SSD_DSTATE_MAX
+            );
+            return Err(1);
+        }
+        deep.dstate = n;
+    }
+    if deep.ssd && deep.scan {
+        eprintln!(
+            "--ssd and --scan are mutually exclusive spines (savefile sections 28 and 27); pick one"
+        );
+        return Err(1);
     }
     if let Some(v) = argv.value("--adam-state") {
         deep.adam_state = padam("--adam-state", &v)?;
