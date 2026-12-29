@@ -712,3 +712,77 @@ fn gpu_ssd_q8_int8_state_smoke() {
     }
     common::cleanup_dir(&dir);
 }
+
+/// Round 4 (b1 → S-14): the GPU ssd *committed state* must agree with the
+/// host sequential mirror. Round 3 pinned only a CE parity band on the
+/// output; the committed per-layer p×n states were never compared against
+/// the host recurrence — and this exact comparison found S-14: the commit
+/// kernel read the shared (last-layer) A/M staging after the forward loop,
+/// so every layer l < L−1 carried a wrong state (up to ~1.7% at L=2) that
+/// the CE band could never see. The loaded-weights basis below is what
+/// makes the comparison exact; see the basis note on the run config.
+#[test]
+fn gpu_ssd_state_commits_match_the_host_mirror() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssdstate");
+    let (src, corpus) = common::corpus(4096, "ssdstate");
+    // max_tokens 8 == exactly one chunk of 8 (c > 1), so the committed
+    // states exercise the full chunk path. eta_core is 1e-30 so the single
+    // Adam step is sub-ULP: the chunk committed with its INITIAL weights
+    // and the savefile (post-update) weights are bit-identical to them —
+    // the host walk over the LOADED weights is then the exact comparison
+    // basis (a full-eta run would need the pre-update weights, which the
+    // savefile does not carry).
+    let save = dir.join("ssdstate.bin");
+    let mut cfg = base_cfg(
+        src.to_str().unwrap(),
+        8,
+        Some(save.to_string_lossy().into_owned()),
+    );
+    cfg.eta_core = 1e-30;
+    let report = train_or_panic("ssd state parity", cfg, ssd_opts(2, 8, AdamFormat::Fp32, 4));
+    assert_eq!(report.tokens, 8);
+
+    let bytes = std::fs::read(&save).expect("ssd savefile exists");
+    let (params, exec, _) = teen6::savefile::load(&bytes).expect("ssd savefile loads");
+    assert!(params.deep.ssd);
+    let n = params.deep.nh;
+    let p = params.deep.dstate;
+
+    // The host sequential mirror over the SAME 8 bytes with zero initial
+    // state and the SAME (bit-identical initial) weights — `ssd_block_step`'s
+    // per-step form, the state path the GPU trajectory kernel is bit-matched
+    // to; the copy-commit now writes exactly that slot's final value.
+    let mut host_states = teen6::eval::deep_zero_states(&params.deep);
+    for k in 0..8usize {
+        let (next, _) =
+            teen6::eval::deep_forward(&params.deep, &host_states, corpus[k]);
+        host_states = next;
+    }
+    assert_eq!(host_states.len(), params.deep.layers);
+
+    for l in 0..params.deep.layers {
+        let gpu_state = &exec.h_layers[l];
+        assert_eq!(gpu_state.len(), p * n, "layer {l} carries p·n state words");
+        let host_state = &host_states[l];
+        let max_diff = gpu_state
+            .iter()
+            .zip(host_state.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "layer {l}: GPU committed state deviates from the host sequential mirror by {max_diff} (max word |Δ|) — the trajectory/commit path broke (S-14 class)"
+        );
+        // and the state is not trivially zero (the severed-carry class)
+        assert!(
+            gpu_state.iter().any(|&v| v.abs() > 1e-6),
+            "layer {l}: the committed ssd state is all-zero (severed A-prefix carry class)"
+        );
+    }
+    common::cleanup_dir(&dir);
+}

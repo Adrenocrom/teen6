@@ -469,9 +469,12 @@ The source documents its behavior as law-comments; `tests/` pins them.
    kernel uni table and mirror `src/config.rs` — never changed in one place
    alone.
 10. **Uni table budget.** The uniform block is 65 words: named fields 0..56
-    (14 of them the ssd scalars at 43..56, live only on the `--ssd` spine,
-    where `ssd_p != 0` selects the ssd reads in the shared kernels) plus the
-    in-struct pads 57..60 and the host's trailing words 61..64 reserved.
+    plus the in-struct pads 57..60 and the host's trailing words 61..64
+    reserved. Twelve of the 43..56 words (the ssd scalars and offsets:
+    43, 46..56) live only on the `--ssd` spine, where `ssd_p != 0` selects
+    the ssd reads in the shared kernels; the other two — u[44] (per-layer
+    state words, read by `k_zero`) and u[45] (the layer-tensor stride, read
+    by `layer_tid`) — are written and read on every spine.
     Growing past the pad budget means bumping `UNI_WORDS` and the uniform
     `min_binding_size` together; the dead `state_words`/`adam_fmt`/
     `adam_qblock`/`scan` fields and the 4·n scratch slots were removed in the
@@ -501,7 +504,9 @@ The source documents its behavior as law-comments; `tests/` pins them.
   16): per-token `B_t = W_b·x, C_t = W_c·x, X_t = W_x·x + b` and a scalar
   decay `a_t = sigmoid(w_a·x)`; state law `S_{t+1} = a_t·S_t + B_t ⊗ X_t`
   (row-major p×n); output `y_t = S_{t+1}ᵀ·C_t + D ⊙ X_t`; the chunk-parallel
-  form is exact (prefix products `A_t`, decay matrix `M`, Gram `G`); writes
+  form is exact for the output (prefix products `A_t`, decay matrix `M`,
+  Gram `G`), while the carried state is the per-layer trajectory's final
+  sequential slot (association-exact with the host mirror; S-14); writes
   section 28 recording `p`, which `eval`/`gen`/`--resume` validate.
 - **q8 law.** Adam moments in 64-parameter blocks (one f32 scale per moment
   per block, int8 `m`, u8 `v`, stochastic rounding); the update uses the

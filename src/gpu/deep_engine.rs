@@ -584,7 +584,7 @@ impl DeepGpuEngine {
         // ssd workspace: M (C·C) + G (C·C) + A (C) + a_t cache (C·L·p) +
         // B (C·L·p) + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch
         // (p·n + n + 3p + 2) + the S trajectory (C·L·p·n) + the per-(t,l) dY
-        // stash (C·L·n). All ten regions; the a_t cache and the stash were
+        // stash (C·L·n). All eleven regions; the a_t cache and the stash were
         // missing from the pre-S-3 law.
         let ssd_ws_words = if ssd {
             let p = dstate;
@@ -1099,7 +1099,10 @@ impl DeepGpuEngine {
                 self.pipes
                     .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_m", c_u, 64);
-                self.pipes.dispatch(&mut pass, bg0, "k_ssd_g", c_u, 64);
+                // one lane per (t, s ≤ t) dot: chunk² lanes, upper triangle
+                // idles (k_ssd_g's b2 lane map)
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_g", c_u * c_u, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);

@@ -1,5 +1,165 @@
 # teen6 code review — round 3 (2026-12-29, post SSD-spine landing)
 
+# teen6 code review — round 4 (2026-12-29, second ssd pass + S-14)
+
+## Scope & method
+
+Fresh review round against a tree that already carried the round-3 fixes (verified present:
+uni offset fill, `scan || ssd` sizing, a_t+dY-stash workspace law, stash/cursor kernels,
+u[43] spine-conditional). Suite at review time: build clean, 81 tests green (18 cli_blackbox
++ 18 deep_host + 11 gpu_smoke on real radv hardware + 33 laws). Two independent delegate
+passes (GPU layer A1–A9; core layer B1–B5) re-verified every round-3 fix in source — all OK —
+and hunted for new bugs. Supervisor verification then **refuted one delegate finding** before
+any edit and **empirically resolved a disputed README figure**, and the round's centerpiece
+is a new GPU↔host state-parity pin that found and fixed a real MAJOR defect (S-14) which
+every prior pin class was blind to.
+
+## Verdict
+
+Round 3's fixes are complete and correctly landed. The two round-3 deferred items were both
+acted on: (b1) the GPU-vs-host state parity pin was implementable in ~60 lines of test and
+**immediately found a live state-carry bug** (S-14 below); (b2) the `k_ssd_g` serial-work nit
+was fixed with a bit-exact lane split that re-pins nothing. The delegate batch found no new
+correctness bug but produced 2 DOC slips, 1 robustness gap and 1 refuted dead-code claim;
+the empirically-pinned README table (T-3) now guards the size-reference rows against exactly
+the kind of disagreement the delegates exhibited. Post-fix suite: **84 tests green** (19 cli
++ 18 deep-host + 12 GPU + 36 laws; build clean).
+
+## Findings (this round)
+
+### S-14 [MAJOR] k_ssd_commit_layer read the SHARED A/M staging after the whole forward loop — every layer l < L−1 carried a wrong state — src/gpu/shaders/deep.wgsl (k_ssd_commit_layer), found by the new b1 pin
+
+The commit dispatched after the layer's reverse walk recomputed the chunk form
+`A_{c-1}·S₀ + Σ M[c-1,s]·B⊗X` from `ssd_off_aa`/`ssd_off_m` — *single per-chunk regions with
+no layer index*, rewritten by every forward layer iteration (`k_ssd_scan_emit`/`k_ssd_m`).
+After the forward loop the staging held the LAST forward layer's decay factors, so every
+layer l < L−1 committed `h_state[l]` with another layer's A/M row. Measured by the new
+GPU↔host state pin (probe sweep, fixed numbers):
+
+| L | layer 0 | layer 1 | layer 2 |
+|---|---|---|---|
+| 1 | 2.2e-8 ✓ | — | — |
+| 2 | **0.0167** ✗ | 1.7e-8 ✓ | — |
+| 3 | **0.0081** ✗ | **0.0077** ✗ | 2.2e-8 ✓ |
+
+(η = 1e-30 makes the loaded weights bit-identical to the chunk-initial commit weights; the
+host walk is `eval::deep_forward` over the same 8 tokens with zero initial state.) Why the
+existing suite missed it: the y-path never consumes the commit (`k_ssd_y` reads A/M *inside*
+each layer's own forward iteration — correct), so CE was exact; `is_finite`/CE-band/
+resume-identity pins are all state-insensitive to a *consistent* wrong A row, and
+`gpu_ssd_train_produces_real_gradients_and_ce` even passed its ≥1-moved-value bar since the
+gradients were sound. Layer L−1 was always right, which kept eval/CE appearances healthy.
+Fix (landed): the commit is now a copy of the per-(t,l) S trajectory's FINAL slot
+(`ssd_s_at(c, l)`), staged by `k_ssd_state_traj` from each layer's OWN a_t cache with the
+exact per-step association — association-exact with the host mirror, O(pn) instead of
+O(pn·c), no cross-layer staging, and safe for partial chunks (`uni.chunk = want` per
+dispatch). The walk reads only slots k < c plus h_state at t == 0, so the final slot is
+untouched until the post-walk copy.
+
+### D-1 [DOC] README law 10 claimed all 14 words 43..56 live only on `--ssd`; u[44]/u[45] live on every spine — README.md:471-473, src/gpu/shaders/deep.wgsl:46
+
+`u[44]` (per-layer state words) is read unconditionally by `k_zero`'s d_hstate zeroing and the
+state writeback; `u[45]` (layer_tensors stride) by `layer_tid` on all spines. Only u[43] and
+the offset words 46..56 are spine-conditional. Fixed both wordings (12 of 14 spine-conditional
+now stated); no code change.
+
+### D-2 [DOC] tests/laws.rs crossing comment said ssd is cheaper at p < 2n; the true crossing is p = (3n−2)/2 — tests/laws.rs:993-994
+
+From the file's own pinned formulas: P_rec − P_ssd = L·n·(3n − 2p − 2), so at n=64 the ssd
+spine is dearer already at p = 96..127 despite p < 2n. Comment corrected (assertion values at
+p=16/p=200 were fine).
+
+### D-3 [NIT] the two-carrier `select` in k_bwd_norm / k_ssd_bwd_dstate / k_ssd_bwd_dval evaluates BOTH operands — dead-but-executed stale dacts read on the ssd path — src/gpu/shaders/deep.wgsl:679, 1818, 1843
+
+WGSL has no lazy select: the dacts load also executes on ssd (value discarded). Benign today
+(the ssd kernels are only dispatched under `ssd_p != 0` and the taken side is the stash), but
+any rewrite that flips carrier order would silently inject a stale cross-t value. Comments
+added at all three sites stating the intentional discard and the edit hazard. No behavior
+change.
+
+### D-4 [MINOR] read_f32_slice accepted NaN/±Inf state words; the q8 sidecar refuses non-finite scales — src/savefile.rs:197-216
+
+A crafted TEENV600 file could carry NaN per-layer state → `eval` prints `CE NaN` instead of a
+clean exit 3, asymmetric with the crate's "refused, never ignored" posture (README) and with
+`opt_ckpt.rs:300`'s own finiteness gate. Fixed: `read_f32_slice` now returns
+`SaveError::RangeViolation` on the first non-finite word; pinned by
+`nonfinite_state_words_are_refused` (NaN and +Inf, layer 0's payload, s5 mirror untouched).
+
+### D-5 [DOC] workspace-law comments said "All ten regions"; the law enumerates eleven — src/gpu/deep_engine.rs:587, src/gpu/deep_driver.rs:158
+
+M, G, A, a_t, B, C, X, dD, bwd scratch, S, dY stash. Comments corrected (allocation was
+arithmetically right).
+
+### R-4a [REFUTED] "~17 dead engine kernels retained after the deep-only cut" — FALSE
+
+The GPU delegate enumerated `k_embed`/`k_cell_fwd`/`k_bwd_*`/`k_set_layer_bwd`/… as only ever
+dispatched by a deleted legacy loop. Grep + read shows `step_chunk_recurrent`
+(deep_engine.rs:805-843) dispatches exactly those kernels — that is the live default minGRU
+recurrent spine (`gpu_deep_train_smoke` exercises it every run). Deleting them would have
+removed the crate's default architecture. The delegate's "greps show their only dispatch
+sites were in the deleted legacy loop" was wrong; no action.
+
+### T-3 [RESOLVED empirically] the disputed README n=1024/L=4 savefile figure is EXACT — README.md:176
+
+The two delegates' analytic recomputations disagreed with each other (Δ+48 B vs the review
+brief's own Δ−2048 B). Round 4 settles it by law instead of arithmetic: the new
+`readme_size_reference_rows_recompute` pins `save().len()` at n=256/L=2 = 1,328,056 B and
+n=1024/L=4 = **34,914,232 B** — the README figure is exactly right and both hand deltas were
+slips. The Size-reference table is now guarded by a test.
+
+### T-1 [MINOR→pinned] section-28 loader totality was single-point — tests/laws.rs
+
+`ssd_wrong_p_is_a_clean_save_error` truncated only at len()/2. New
+`ssd_section28_every_truncation_is_clean` truncates the section-28 body at EVERY offset
+(0..len, ~1,000 cuts at the smoke shape) and requires a clean `SaveError` (no panic, no Ok) at
+each — pinning totality across the 5×u64 header, tensor headers, vector boundaries and exact
+span tails in one loop.
+
+### b2 [NIT→landed] k_ssd_g per-row serial dots — src/gpu/shaders/deep.wgsl:1631-1643, deep_engine.rs:1105
+
+The kernel walked `for s in 0..=t { dot(C_t, B_s) }` on one lane per t: worst lane
+(c+1)·p/2 serial FMAs, c lanes busy at c² work. Replaced with one lane per (t, s ≤ t) on the
+chunk² lane map: per-lane critical path is now exactly p, upper-triangle lanes exit
+immediately. Bit-exactness preserved by keeping the dot's ascending-i association and operand
+order — G values are bit-identical, so the resume identity, the host chunk-form band
+(1e-4/1e-5 in deep_host.rs) and the new state pin re-pin nothing. The 2-D dispatch split
+(65535-cap) already covers chunk=4096 (262,144 workgroups → x/y split).
+
+## Checked-and-clean (verified this round, spot-checked by supervisor)
+
+- **Round-3 fix completeness (A1–A9, B1–B5)**: every fix re-verified in source by both
+  delegates; details in the round-3 record, unchanged.
+- **Exit codes / validation order**: S-8 refusal fires pre-adapter (cli.rs:374-382 → driver
+  pregate), `dstate_set` has zero other readers; `--ssd --dstate 3` and
+  `--dstate 3 --ssd` both accepted; duplicate value flags take first match (documented
+  policy, untested — see Open items).
+- **P_ssd formula** re-derived tensor-by-tensor (B5) and length-pinned; n=1024/L=4 save
+  exactly 34,914,232 B (T-3 law).
+- **S-14 fix boundaries**: y-path untouched (A/M read inside the layer's own iteration);
+  backward consumes slots k < c and h_state only at t == 0; final slot never read before the
+  post-walk copy; partial chunks set uni.chunk = want; readback order
+  adam → writeback → state_wb unchanged.
+- **Suite**: 84 green incl. the fixed-kernel GPU runs (resume identity still bit-exact — the
+  fix is inside both compared runs; train CE parity band still met).
+
+## Open items (for later rounds)
+
+- **Gradient-level GPU↔host parity** (S-10's backward complement; would catch the S-4/S-5
+  class that state parity cannot): needs an Adam-freeze + parameter-delta readback or a
+  `read_gradients` accessor — feasible, bigger lift; registered, not sized this round.
+- **Duplicate-value-flag policy** (`--dstate 3 --dstate 9` → first wins; applies to
+  `--seed`, `--save`, `--resume`): real documented-by-behavior contract, zero pins — one
+  cheap cli_blackbox test, not landed to keep this round focused on the S-14 class.
+- **eval exit-2 heldout carve** (`--source` empty file): the
+  `stored == corpus.len()` refusal branch (cli.rs:477-481) is untested for any spine; one
+  line.
+- **D-3**: if the shared dacts carrier is ever routed onto the ssd path, both spines must be
+  re-pinned together (the comments now say so in-source).
+
+---
+
+# teen6 code review — round 3 (2026-12-29, post SSD-spine landing)
+
 ## Scope & method
 
 Since round 2 the SSD/Mamba-2 spine landed: `--ssd`/`--dstate`, savefile section 28,

@@ -990,8 +990,9 @@ fn ssd_param_count_formula() {
     let m = mkparams_ssd(32, 2, Rung::R2, true, 16);
     assert_eq!(m.param_count(), deep_param_count_ssd(32, 2, 16));
     assert_eq!(ssd_tensor_sum(&m), m.param_count());
-    // the ssd spine is cheaper than the recurrent spine at p < 2n and dearer
-    // at p > 2n (it swaps two n×n matrices for two p×n ones).
+    // the ssd spine is cheaper than the recurrent spine at p < (3n−2)/2 and
+    // dearer at p ≥ (3n−2)/2: P_rec − P_ssd = L·n·(3n − 2p − 2), so the real
+    // crossing sat at p = 95 for n = 64 — NOT p = 2n (the pre-round-4 claim).
     let rec = deep_param_count(64, 2);
     assert!(deep_param_count_ssd(64, 2, 16) < rec);
     assert!(deep_param_count_ssd(64, 2, 200) > rec);
@@ -1446,5 +1447,121 @@ fn ssd_rng_window_capacity_law() {
     // the formula itself is u64-safe at absurd shapes (saturating, no panic)
     let _ = deep_param_count_ssd(46148, 64, 256);
     let _ = deep_param_count_ssd(usize::MAX / 2, 64, 256);
+}
+
+// ------------------------------------------------------------ round 4 (T-1/T-2/T-3)
+
+#[test]
+fn ssd_section28_every_truncation_is_clean() {
+    // T-1: totality over the crafted-input class at every cut point, not
+    // just len()/2: parsing a section-28 body truncated at EVERY offset must
+    // be a clean SaveError and never a panic (the 5×u64 header, tensor
+    // headers, vector boundaries, the state payloads and the exact-span
+    // tail all refuse; nothing hangs or UBs on a short buffer).
+    let (nh, l, p) = (8usize, 2usize, 4usize);
+    let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+    let ex = mkexec_ssd(l, nh, p, StateMatter::Fp32);
+    let good = teen6::savefile::save(&m, &ex, &mkmeta(4096));
+    let secs = parse_frame(&good);
+    let original = secs.iter().find(|(id, _)| *id == 28).unwrap().1.len();
+    for cut in 0..original {
+        let mut truncated = secs.clone();
+        let s28 = truncated
+            .iter_mut()
+            .find(|(id, _)| *id == 28)
+            .unwrap();
+        s28.1.truncate(cut);
+        let frame = build_frame(&truncated);
+        match teen6::savefile::load(&frame) {
+            Err(SaveError::RangeViolation
+            | SaveError::Truncated
+            | SaveError::StatePayload
+            | SaveError::Checksum) => {}
+            Err(e) => panic!("cut {cut}: unexpected error variant {e:?}"),
+            Ok(_) => panic!("cut {cut}: a truncated section 28 must be refused"),
+        }
+    }
+    // sanity: the intact body loads
+    assert!(teen6::savefile::load(&good).is_ok());
+}
+
+#[test]
+fn nonfinite_state_words_are_refused() {
+    // T-2: a crafted fp32 state payload carrying NaN/±Inf must be a clean
+    // RangeViolation (exit 3), not a loadable model that prints `CE NaN` at
+    // eval. The q8 sidecar already refuses non-finite scales — the savefile
+    // loader now holds the same line (round 4). Layer 0's state is doctored
+    // (s5 mirrors the LAST layer, so the mirror law is not the gate here).
+    let (nh, l, p) = (8usize, 2usize, 4usize);
+    let m = mkparams_ssd(nh, l, Rung::R0, false, p);
+    let ex = mkexec_ssd(l, nh, p, StateMatter::Fp32);
+    let good = teen6::savefile::save(&m, &ex, &mkmeta(4096));
+    assert!(teen6::savefile::load(&good).is_ok());
+
+    // Walk section 28's body to the first layer's S payload:
+    // 5×u64 header, the embed tensor (R0 codes 2 B/value, one alpha byte
+    // per slab-64 row), then per layer the four ssd tensors, three u16
+    // vectors and the f32 slice (8-byte length prefix + words·4 B).
+    let secs = parse_frame(&good);
+    let s28_body = &secs.iter().find(|(id, _)| *id == 28).unwrap().1;
+    let slab = 64usize;
+    let per_row = |cols: usize| cols.div_ceil(slab);
+    let blob = |rows: usize, cols: usize| 7 * 8 + rows * cols * 2 + rows * per_row(cols);
+    let words = ssd_state_words(nh, p);
+    let mut o = 5 * 8;
+    o += blob(nh, VOCAB as usize); // embed
+    for (rows, cols) in [(p, nh), (p, nh), (nh, nh), (1, nh)] {
+        o += blob(rows, cols);
+    }
+    o += 3 * (8 + 2 * nh); // b, norm_g, d_skip
+    assert!(o + 8 + 4 * words <= s28_body.len(), "walk in range");
+
+    for (tag, pat) in [("NaN", 0x7FC0_0000u32), ("Inf", 0x7F80_0000)] {
+        let mut tampered = s28_body.clone();
+        let at = o + 8; // skip the f32 length prefix
+        tampered[at..at + 4].copy_from_slice(&pat.to_le_bytes());
+        let mut secs2 = parse_frame(&good);
+        *secs2.iter_mut().find(|(id, _)| *id == 28).unwrap() = (28, tampered);
+        let frame = build_frame(&secs2);
+        match teen6::savefile::load(&frame) {
+            Err(SaveError::RangeViolation) => {}
+            Err(e) => panic!("{tag}: expected RangeViolation, got {e:?}"),
+            Ok(_) => panic!("{tag}: a non-finite state word must be refused"),
+        }
+    }
+    // the intact body still loads
+    assert!(teen6::savefile::load(&good).is_ok());
+}
+
+#[test]
+fn readme_size_reference_rows_recompute() {
+    // T-3: the README's "Size reference" figures are law, not decoration.
+    // Round 4: two review passes produced disagreeing analytic deltas for
+    // the n=1024/L=4 row (Δ+48 B vs Δ−2048 B), so the numbers are pinned
+    // against `save().len()` here instead of re-derived by hand every
+    // round. Shapes: R0/fp32 matter, slab 64, fp32 state (the table's
+    // stated convention).
+    let meta = mkmeta(1 << 20);
+    for (nh, l, want_params, want_save) in [
+        (256usize, 2usize, 656_896u64, 1_328_056u64),
+        (1024, 4, 17_310_976, 34_914_232),
+    ] {
+        let m = mkparams(nh, l, Rung::R0, false, false);
+        assert_eq!(
+            m.param_count(),
+            want_params,
+            "P(n={nh}, L={l}) vs the README param column"
+        );
+        let mut ex = Exec::new(nh, 14);
+        ex.state = StateMatter::Fp32;
+        ex.h_layers = vec![vec![0.0; nh]; l];
+        ex.h_q_layers = vec![Vec::new(); l];
+        let bytes = teen6::savefile::save(&m, &ex, &meta);
+        assert_eq!(
+            bytes.len() as u64,
+            want_save,
+            "savefile len for n={nh} L={l} vs the README table (re-pin the table if the format changed on purpose)"
+        );
+    }
 }
 

@@ -155,7 +155,7 @@ fn deep_pregate(
             .and_then(|v| v.checked_mul(n))
             .unwrap_or(u64::MAX);
         let pn = p.checked_mul(n).unwrap_or(u64::MAX);
-        // ssd workspace law (all ten regions; the a_t cache and the dY stash
+        // ssd workspace law (all eleven regions; the a_t cache and the dY stash
         // were missing pre-S-3, S-3/S-4):
         // M (c²) + G (c²) + A (c) + a_t (c·L·p·3 total with B and C)
         // + X (c·L·n) + dD (L·n) + bwd scratch (p·n+n+3p+2)

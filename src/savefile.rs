@@ -204,9 +204,15 @@ fn read_f32_slice(b: &[u8], o: &mut usize) -> Result<Vec<f32>, SaveError> {
     }
     let mut v = Vec::with_capacity(len);
     for i in 0..len {
-        v.push(f32::from_le_bytes(
-            b[*o + 4 * i..*o + 4 * i + 4].try_into().unwrap(),
-        ));
+        let x = f32::from_le_bytes(b[*o + 4 * i..*o + 4 * i + 4].try_into().unwrap());
+        // Non-finite fp32 in a state/s5 payload is a range violation, not a
+        // downstream NaN: eval would print `CE NaN` instead of a clean exit 3
+        // (the q8 sidecar already refuses non-finite scales — keep the same
+        // posture here; round 4).
+        if !x.is_finite() {
+            return Err(SaveError::RangeViolation);
+        }
+        v.push(x);
     }
     *o = end;
     Ok(v)

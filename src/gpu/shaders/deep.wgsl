@@ -43,10 +43,13 @@ struct Uni {
     one_m_b2: u32,
     adam_nblocks: u32,
     // Mamba-2/SSD scalar budget (law 10): the reserved words at indices
-    // 43..64. 14 are live for the ssd spine (43..56); the in-struct tail
-    // pads 57..60 and the host's trailing uniform words 61..64 stay
-    // reserved. Growing past this budget means bumping UNI_WORDS and the
-    // uniform min_binding_size together.
+    // 43..64. Twelve are ssd-offset/scalar words (43, 46..56, live only on
+    // the ssd spine); u[44] (per-layer state words) and u[45] (the
+    // layer_tensors stride) are written on EVERY spine and read
+    // unconditionally (k_zero, layer_tid); the in-struct tail pads 57..60
+    // and the host's trailing uniform words 61..64 stay reserved. Growing
+    // past this budget means bumping UNI_WORDS and the uniform
+    // min_binding_size together.
     ssd_p: u32,       // 43: d_state p (0 off the ssd spine)
     ssd_sw: u32,      // 44: per-layer state words (n on 26/27, p·n on 28)
     ssd_slots: u32,   // 45: layer_tensors stride (6 on 26/27, 7 on 28)
@@ -675,7 +678,10 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The incoming block-output gradient dY: on the ssd spine it is the
         // per-(t,l) stash entry (S-4); on the recurrent spine the shared
         // dacts slot, written by k_bwd_final_norm (k_scan_bwd_* never calls
-        // this kernel).
+        // this kernel). WGSL select evaluates BOTH operands — the dacts read
+        // also executes on the ssd path, but its (stale, cross-t) value is
+        // discarded; ssd_p selects the TAKEN side, so any edit that flips
+        // the carrier order must re-route both spines, not just one.
         let dy = select(dacts[d_stream_at(l, i)], ssd_ws[ssd_dy_at(t, l, i)], uni.ssd_p != 0u);
         let d_in = dx + dy;
         g[ng_base + i] = g[ng_base + i] + dacts[uni.off_d_normed + i] * x * inv;
@@ -1626,20 +1632,26 @@ fn k_ssd_m(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// G[t,s] = dot(C_t, B_s) for s ≤ t (the C×C Gram matrix).
+// G[t,s] = dot(C_t, B_s) for s ≤ t (the C×C Gram matrix). One lane per
+// (t, s) pair on the square chunk² lane map (upper-triangle lanes exit
+// immediately): each active lane runs exactly one p-word dot, so the
+// per-lane critical path drops from ~(c+1)·p/2 serial FMAs (the pre-round-4
+// per-row walk) to exactly p. The dot keeps its sequential ascending-i
+// association and operand order — every G value stays bit-identical to the
+// pre-b2 kernel (resume identity and the host parity band re-pin nothing).
 @compute @workgroup_size(64)
 fn k_ssd_g(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = lid(gid);
-    if t >= uni.chunk { return; }
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.chunk { return; }
+    let t = lane / uni.chunk;
+    let s = lane % uni.chunk;
+    if s > t { return; }
     let l = cur[10];
-    let gbase = uni.ssd_off_g + t * uni.chunk;
-    for (var s: u32 = 0u; s <= t; s++) {
-        var d: f32 = 0.0;
-        for (var i: u32 = 0u; i < uni.ssd_p; i++) {
-            d = d + ssd_ws[ssd_c_at(t, l, i)] * ssd_ws[ssd_b_at(s, l, i)];
-        }
-        ssd_ws[gbase + s] = d;
+    var d: f32 = 0.0;
+    for (var i: u32 = 0u; i < uni.ssd_p; i++) {
+        d = d + ssd_ws[ssd_c_at(t, l, i)] * ssd_ws[ssd_b_at(s, l, i)];
     }
+    ssd_ws[uni.ssd_off_g + t * uni.chunk + s] = d;
 }
 
 // The full S trajectory (slot k = the state after step k-1, k = 1..chunk).
@@ -1702,9 +1714,18 @@ fn k_ssd_layer_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur[10] = cur[10] + 1u;
 }
 
-// Commit: S_next = A_{C-1}·S_0 + Σ_s M[C-1,s]·(B_s ⊗ X_s) — the chunk form's
-// carried-out state. Dispatched AFTER the layer's reverse walk so h_state[l]
-// still holds S_0 for the whole walk.
+// Commit: S_next = the FINAL slot of the per-(t,l) S trajectory — the
+// sequential recurrence's end state that k_ssd_state_traj staged in
+// ssd_ws[ssd_s_at(c, l, ·, ·)]. The pre-round-4 commit recomputed the chunk
+// form A_{c-1}·S₀ + Σ M[c-1,s]·B⊗X from the SHARED single-chunk A/M staging
+// after the whole forward loop — by then the staging held the LAST layer's
+// decay factors, so every layer l < L-1 committed with another layer's A/M
+// row (L=2: layer 0 off by ~1.7%; only layer L-1 was right; S-14). The
+// trajectory slot is per-(t,l), rewritten per chunk before the walk, and the
+// walk reads slot k (k < c) plus h_state at t == 0 — never the final slot —
+// so the copy is exact, O(pn) instead of O(pn·c), and association-exact
+// with the host sequential form (ssd_block_step). Dispatched AFTER the
+// layer's reverse walk so h_state[l] still holds S_0 for it.
 @compute @workgroup_size(64)
 fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1713,13 +1734,7 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[1];
-    let c = uni.chunk;
-    var s: f32 = ssd_ws[uni.ssd_off_aa + (c - 1u)] * h_state[l * pn + i * uni.n + j];
-    let mbase = uni.ssd_off_m + (c - 1u) * uni.chunk;
-    for (var t: u32 = 0u; t < c; t++) {
-        s = s + ssd_ws[mbase + t] * ssd_ws[ssd_b_at(t, l, i)] * ssd_ws[ssd_x_at(t, l, j)];
-    }
-    h_state[l * pn + i * uni.n + j] = s;
+    h_state[l * pn + i * uni.n + j] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
 }
 
 // ---------------------------------------------------------- ssd backward
@@ -1815,6 +1830,8 @@ fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var db: f32 = 0.0;
     var dc: f32 = 0.0;
     for (var j: u32 = 0u; j < uni.n; j++) {
+        // WGSL select evaluates both operands: the dacts read also executes
+        // on the ssd path but its stale value is discarded (see k_bwd_norm).
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         let ds = d_hstate[l * pn + i * uni.n + j] + cv * dy;
         ssd_ws[ds_base + j] = ds;
@@ -1840,6 +1857,8 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
     if j >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
+    // The dacts side of the select evaluates-but-discards on the ssd path
+    // (see k_bwd_norm's note on the two-carrier select).
     let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
     let ds_tid = layer_tid(l, 6u);
     var dx: f32 = dy * w[du(ds_tid, D_SCRATCH_OFF) + j];
