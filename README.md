@@ -23,15 +23,19 @@ this build is **deep-only**. Every train run — including `--layers 1` — runs
 the same descriptor-driven GPU engine (WGSL `deep.wgsl`): byte embedding →
 `L` pre-RMSNorm residual minGRU blocks (`x = x + minGRU(RMSNorm(x))`, `--chunk
 C` bytes per BPTT chunk and Adam/SR update) → final RMSNorm → 256-way head.
-Savefiles carry a self-describing payload, section **26** (recurrent) or
-**27** (scan), plus metadata sections; legacy savefiles are refused (exit 3).
+Savefiles carry a self-describing payload — section **26** (recurrent), **27**
+(scan) or **28** (ssd/Mamba-2), exactly one of the three — plus metadata
+sections; legacy savefiles are refused (exit 3).
 
 `--scan` opts into the scan-compatible architecture: candidate and gate are
 **input-only** (the two recurrent `n×n` matrices per block are omitted), so
 each chunk is evaluated by an exact parallel prefix scan over per-step affine
-coefficient pairs — not an approximation. This chunk-parallel coefficient
-machinery is the intended integration point for future chunked
-SSD/Mamba-2-style spines (see `memo.md`).
+coefficient pairs — not an approximation. `--ssd` opts into the SSD/Mamba-2
+spine: a scalar decay gate `a_t = sigmoid(w_a·x)` and projections
+`B_t, C_t` (p-wide) plus `X_t`, with a p×n state matrix `S` per layer,
+evaluated chunk-parallel over the same section-27 coefficient machinery
+(`--dstate` sets `p`, default 16, range 1..=256). `--scan` and `--ssd` are
+mutually exclusive.
 
 ## Quickstart
 
@@ -142,11 +146,25 @@ R1/int8; `--adam-state int8` writes a v2 sidecar and is legal at any
 ```
 P(n,L)      = 4L·n² + (2L + 513)·n + 256    (recurrent blocks, section 26)
 P_scan(n,L) = 2L·n² + (2L + 513)·n + 256    (scan blocks, section 27)
+P_ssd(n,L,p) = L·n² + 2L·n·p + 4L·n + 513·n + 256   (ssd blocks, section 28)
 ```
 
 `P_scan` omits the two recurrent `n×n` matrices per block — exactly `2L·n²`
-fewer parameters. `tests/laws.rs` pins both formulas against the tensor
-composition.
+fewer parameters. `P_ssd` carries `w_ssd_b` (p×n), `w_ssd_c` (p×n), `w_ssd_x`
+(n×n), `w_ssd_a` (1×n) and the D skip vector (n) per block. `tests/laws.rs`
+pins all three formulas against the tensor composition.
+
+## CLI spine flags
+
+```sh
+target/release/teen6 train --source shakespeare.txt \
+  --hidden 512 --slab 64 --layers 4 --chunk 32 --ssd --dstate 16 \
+  --max-tokens 65536 --save ssd.bin
+```
+
+`--ssd` is mutually exclusive with `--scan`; `--dstate` (default 16, range
+1..=256) is the SSD state dimension `p` and requires `--ssd`. Evaluation and
+generation need no flags — the spine and `p` are recorded in the savefile.
 
 ## Size reference
 
@@ -193,6 +211,8 @@ Legacy v1/v2 sidecars (`196 + 8·P` and `220 + 136·ceil(P/64)`) still load.
 | `--chunk N` | `1` | Integer in `1..=4096`; bytes per BPTT chunk / optimizer update; 1 = per-byte online. |
 | `--mixed-rungs` | off | Boolean flag (no value): embedding/head/norms R0/fp16, middle matrices forced to R1/int8. |
 | `--scan` | off | Boolean flag (no value): input-only candidate/gate with an exact parallel prefix scan; savefile section 27; must match on `--resume`. |
+| `--ssd` | off | Boolean flag (no value): the SSD/Mamba-2 spine (scalar decay gate, B/C/X projections, D skip; p×n state per layer); savefile section 28; mutually exclusive with `--scan`; must match on `--resume`. |
+| `--dstate N` | `16` | Integer in `1..=256`; the ssd state dimension `p`. Requires `--ssd` (refused off that spine); recorded in section 28 and validated on `--resume`. |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
 
@@ -259,9 +279,11 @@ them (v3 sidecars additionally record chunk geometry and the Adam update
 counter):
 
 - `--hidden`, `--slab` must match the savefile and sidecar header.
-- `--layers`, `--chunk`, `--mixed-rungs`, `--scan`, `--adam-state` must match
-  the deep savefile/sidecar (`--scan` ↔ section 26 vs 27; `--adam-state` ↔
-  fp32 vs q8 sections); `--state-rung` and `--matter-rung` are checked too.
+- `--layers`, `--chunk`, `--mixed-rungs`, `--scan`, `--ssd`, `--adam-state`
+  must match the deep savefile/sidecar (`--scan` ↔ section 26 vs 27 vs 28;
+  `--ssd` ↔ section 28; `--adam-state` ↔ fp32 vs q8 sections);
+  `--state-rung` and `--matter-rung` are checked too. On section-28 files the
+  recorded `--dstate` must match as well (exit 3).
 - Chunk geometry **is stored** in v3 sidecars: a changed `--chunk` is refused
   and the Adam update counter resumes exactly. Legacy v1/v2 sidecars carry
   neither, so they fall back to `ceil(n_tokens / chunk)` and require the
@@ -351,10 +373,14 @@ Common issues:
 - **Legacy savefile (exit 3):** one-layer sections 20–25 or section 10 are
   refused (deep-only), as are the older `THZ0`/`WLAD`/`YNGM`/`VB01` formats.
 - **Impossible width (exit 1):** the pre-gate refuses `--hidden` above 46148
-  and widths whose deep RNG window `(P(n,L) + L·n)·4` B, BPTT activation
+  and widths whose deep RNG window `(P(n,L) + L·n)·4` B (ssd:
+  `(P_ssd(n,L,p) + L·p·n)·4` B), BPTT activation
   cache `6·chunk·L·n·4 + chunk·(L + n + 1 + 256)·4` B, Adam window
-  (fp32 `4·P` or q8 `68·ceil(P/64)` B), or scan workspaces exceed
-  `max_buffer_size`; `--slab` outside 1..=256 too. Lower the offending flag.
+  (fp32 `4·P` or q8 `68·ceil(P/64)` B), scan/aux workspaces
+  (`2·chunk·n + chunk·(n + 256)` words on `--scan` **and** `--ssd`), the ssd
+  workspace (`2·chunk² + chunk + 3·chunk·L·p + 2·chunk·L·n + L·n +
+  (p·n + n + 3p + 2) + chunk·L·p·n` words), or `--slab` outside 1..=256
+  exceed `max_buffer_size`/the u32 ceilings. Lower the offending flag.
 - **Resume mismatch (exit 3):** repeat the saved shape flags; sidecar/savefile
   coherence (counters and parameter count) is checked.
 - **Device loss:** some driver failures are fail-fast panics (often exit 101)
@@ -406,7 +432,8 @@ bit-deterministic.
 The source documents its behavior as law-comments; `tests/` pins them.
 
 1. **RNG stream.** The per-chunk draw window has capacity `P(n,L) + L·n`
-   words (scan: `P_scan(n,L) + L·n`); the cursor advances by the actual
+   words (scan: `P_scan(n,L) + L·n`; ssd: `P_ssd(n,L,p) + L·p·n`); the cursor
+   advances by the actual
    per-chunk draw total. When the next window would cross 2^32 the stream
    reseats to a fresh deterministic key (`restart_fresh` chain, cursor 0), so
    a cursor restart does not replay the same draw prefix; resume applies the
@@ -433,15 +460,18 @@ The source documents its behavior as law-comments; `tests/` pins them.
    chain.
 7. **Savefile integrity.** TEENV600 per-section framing
    `[u32 id][u64 len][u32 0][u32 fnv1a32]` + payload; core set
-   `{1, 5, 6, 7, 8, 9, 26, 27}`; 26/27 mutually exclusive; s5 is a
+   `{1, 5, 6, 7, 8, 9, 26, 27, 28}`; exactly one spine section among
+   {26, 27, 28} (every other combination refused, in any order); s5 is a
    bitwise-consistency-checked mirror of the last layer's state; legacy
    one-layer files are refused.
 8. **No adapter.** Exit 2, one clear line, before partial state exists.
 9. **Adam constants.** `ADAM_B1`/`ADAM_B2` and `GAMMA_CAND = 2/3` live in the
    kernel uni table and mirror `src/config.rs` — never changed in one place
    alone.
-10. **Uni table budget.** The uniform block is 65 words: 43 named fields plus
-    22 reserved pad words (indices 43..64) for the Mamba-2/SSD scalar budget.
+10. **Uni table budget.** The uniform block is 65 words: named fields 0..56
+    (14 of them the ssd scalars at 43..56, live only on the `--ssd` spine,
+    where `ssd_p != 0` selects the ssd reads in the shared kernels) plus the
+    in-struct pads 57..60 and the host's trailing words 61..64 reserved.
     Growing past the pad budget means bumping `UNI_WORDS` and the uniform
     `min_binding_size` together; the dead `state_words`/`adam_fmt`/
     `adam_qblock`/`scan` fields and the 4·n scratch slots were removed in the
@@ -449,10 +479,11 @@ The source documents its behavior as law-comments; `tests/` pins them.
 
 ### Deep-stack contract
 
-- **Architecture.** Embedding → L pre-RMSNorm residual minGRU blocks → final
-  RMSNorm → head; norm scales are trained fp16 parameters; each block's state
-  is the minGRU state, one n-vector per layer (plus the quantized payload for
-  fp16/int8 rungs).
+- **Architecture.** Embedding → L pre-RMSNorm residual blocks → final
+  RMSNorm → head; norm scales are trained fp16 parameters; each block's
+  state is the minGRU state (one n-vector per layer on sections 26/27) or
+  the p×n SSD state matrix (one per layer on section 28; both carry the
+  quantized payload for fp16/int8 rungs).
 - **Chunked BPTT.** `--chunk C` forwards C bytes keeping per-(byte, layer)
   activations, backpropagates in reverse while carrying the recurrent-state
   gradient, then performs **one** Adam update and **one** SR writeback.
@@ -464,7 +495,14 @@ The source documents its behavior as law-comments; `tests/` pins them.
 - **Scan law.** `--scan` selects input-only candidate/gate parameters (no
   recurrent matrices; `P_scan`), evaluates each chunk by an exact parallel
   prefix scan over affine coefficient pairs (doubling steps), writes section
-  27 — the intended seam for chunked SSD/Mamba-2-style spines (`memo.md`).
+  27. The same coefficient machinery carries the `--ssd` spine's scalar decay
+  products (section 28; the memo.md SSD-seam idea, implemented).
+- **ssd law.** `--ssd` selects the SSD/Mamba-2 block (`p = --dstate`, default
+  16): per-token `B_t = W_b·x, C_t = W_c·x, X_t = W_x·x + b` and a scalar
+  decay `a_t = sigmoid(w_a·x)`; state law `S_{t+1} = a_t·S_t + B_t ⊗ X_t`
+  (row-major p×n); output `y_t = S_{t+1}ᵀ·C_t + D ⊙ X_t`; the chunk-parallel
+  form is exact (prefix products `A_t`, decay matrix `M`, Gram `G`); writes
+  section 28 recording `p`, which `eval`/`gen`/`--resume` validate.
 - **q8 law.** Adam moments in 64-parameter blocks (one f32 scale per moment
   per block, int8 `m`, u8 `v`, stochastic rounding); the update uses the
   dequantized just-written moments, so resume continues exactly from the
@@ -472,14 +510,19 @@ The source documents its behavior as law-comments; `tests/` pins them.
   domain-separated bijective mixes (the RNG window never grows); sidecar v3
   sections `{1,4,5,6}` are exactly `236 + 136·ceil(P/64)` bytes (legacy v2:
   `220 + 136·ceil(P/64)`).
-- **RNG window law.** Capacity `P(n,L) + L·n` words; q8 leaves it unchanged.
-- **Savefile law.** Sections 26 (recurrent) or 27 (scan): self-describing
-  tensors, per-layer states, quantized state payloads; 26 + 27 rejected.
+- **RNG window law.** Capacity `P(n,L) + L·n` words (ssd: `P_ssd + L·p·n`);
+  q8 leaves it unchanged.
+- **Savefile law.** Sections 26 (recurrent), 27 (scan) or 28 (ssd): self-
+  describing tensors, per-layer states, quantized state payloads; section 28
+  records `--dstate`; exactly one of the three, in any order (26 + 27, 26 +
+  28, 27 + 28 and 26 + 27 + 28 all rejected).
 - **Resume law.** Repeat `--layers`, `--chunk`, `--mixed-rungs`, `--scan`,
-  `--adam-state`. v3 sidecars record the chunk geometry and the Adam update
+  `--ssd`, `--adam-state` (and `--dstate` on section-28 files). v3 sidecars
+  record the chunk geometry and the Adam update
   counter, so a changed `--chunk` is refused and bias correction resumes
-  exactly; legacy v1/v2 sidecars fall back to `ceil(n_tokens/chunk)`. `--scan`
-  must match section 26 vs 27 and `--adam-state` sidecar v1/v2 vs v3.
+  exactly; legacy v1/v2 sidecars fall back to `ceil(n_tokens/chunk)`.
+  `--scan` must match section 26 vs 27 vs 28, `--ssd` the recorded `p`, and
+  `--adam-state` sidecar v1/v2 vs v3.
 - **Library entry point.** `train_stream_gpu(cfg)` delegates to
   `train_stream_gpu_ex(cfg, DeepOptions::default())` (layers 1, chunk 1, fp32
   Adam, no scan); deep runs pass `DeepOptions { layers, chunk, mixed_rungs,
@@ -513,8 +556,8 @@ The repo was cut to the **deep-only** layout:
 - Byte-compatible where it matters: the `TEENV600` magic, per-section
   framing, sections 1/5/6/7/8/9 semantics of deep files, the 26/27 payloads
   and sidecar v1/v2 formats are unchanged (v3 adds the update counter and
-  chunk geometry). The GPU adapter gate now asks for 28 storage buffers
-  (previously 33).
+  chunk geometry). The GPU adapter gate asked for 28 storage buffers at the
+  cut (33 before); the ssd spine added one workspace buffer, for today's 29.
 - New integration tests: `tests/laws.rs`, `tests/deep_host.rs`,
   `tests/cli_blackbox.rs`, `tests/gpu_smoke.rs` (GPU tests skip cleanly
   without an adapter).

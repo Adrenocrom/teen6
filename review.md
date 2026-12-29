@@ -1,4 +1,281 @@
-# teen6 code review — 2026-12-28 (post deep-only cut)
+# teen6 code review — round 3 (2026-12-29, post SSD-spine landing)
+
+## Scope & method
+
+Since round 2 the SSD/Mamba-2 spine landed: `--ssd`/`--dstate`, savefile section 28,
+`P_ssd`, per-layer p×n fp32 state, a chunk-parallel forward (per-token projections, scalar
+gate a_t, prefix products A_t, decay matrix M, Gram G) via the section-27 seam, a reverse
+walk backward, ~24 `k_ssd_*` kernels, a host recurrent mirror (`eval::ssd_block_step`),
+resume gates and a full law-pinned test set. Round-2 findings F-1..F-15 were verified
+implemented (fresh-key reseat, uni hygiene, sidecar v3 chunk/updates, validate-before-
+allocate, dead-API removal, doc fixes) and are not re-listed.
+
+Method: two independent delegate passes (GPU layer, non-GPU layer), then supervisor
+verification — every MAJOR re-read in source; the arithmetic re-derived from code
+constants. Two delegate claims were corrected during verification and are recorded under
+"Corrected during verification"; the round-2 refuted-candidates discipline was kept. Two
+mid-implementation self-corrections are folded into the findings (the S-4 stash-guard
+condition and one dD-width slip in the S-3 offset chain), both caught before landing by
+re-deriving the region sizes; the GPU findings share a root cause with the round-2 uni-
+table cleanup (the offset fill was compressed one slot too far), and the ssd buffer
+sizing was inherited from the `scan`-only precondition that used to be true.
+
+## Verdict
+
+**The ssd spine's math (forward, chunk form, backward algebra, savefile laws, param laws,
+resume gates) is sound** — verified at c=2/p=2 by hand against the host recurrence and the
+chunk-form identity. **GPU training on the new spine does not produce valid gradients and
+the reported CE is garbage** until the engine-level fixes below land: the ssd buffer map
+under-allocates the shared scan/aux carry buffers five ways (one of which severs every
+ssd gradient at the source), the uni acts2/out_buf offsets are left-rotated by one slot
+(corrupting the *recurrent* head as well), the backward dY carrier has no per-t slot and
+races, the backward layer cursor is never initialized, and the a_t cache is missing from
+the workspace law (S trajectory writes OOB). All are small, surgical fixes; none require
+redesign or savefile changes. After fixes, the missing piece is parity/staleness pins —
+the GPU suite currently cannot catch this class (it asserts `is_finite` on a value that
+was identically 0.0/garbage).
+
+## Findings
+
+### S-1 [MAJOR] uni acts2/out_buf offset fill is left-rotated by one slot — src/gpu/deep_engine.rs:384-391
+
+```rust
+u[28] = c * l;   u[29] = c * l + c * n;   u[30] = c * l + c * n + c;   u[31] = 0;
+u[32] = 256;     u[33] = 512;             u[34] = 768;                u[35] = 0;
+```
+
+The struct field order is `off_a_inv(28), off_a_final_normed(29), off_a_final_inv(30),
+off_a_resid(31), off_logits(32), off_resid(33), off_p(34), off_ce(35)` with lawful region
+sizes `inv = c·l`, `final_normed = c·n`, `final_inv = c`, `resid = c·256` (acts2), and
+`logits/resid/p = 256` each, `ce = c` (out_buf, which is `3·VOCAB + chunk = 768 + chunk`
+words). The correct bases are `[0, c·l, c·l+c·n, c·l+c·n+c]` and `[0, 256, 512, 768]`;
+what is written is each sequence **left-rotated by one**, i.e. the 0-base of each family
+wrapped onto the last field of the family (that of the pre-cleanup table, which had four
+extra dead slots). Consequences (all personally verified in the kernels):
+
+- `uni.off_ce = 0` while the host reads CE from `out_buf[768..768+c]`
+  (deep_engine.rs:1149) → ssd/scan runs report the p-region (`out_buf[768+k]`) as CE:
+  garbage in (0,1], and for the recurrent path a CE that reads as 0.0 when the softmax's
+  p-writes are bounds-clipped.
+- `uni.off_p = 768` overflows the `768+c`-word out_buf for `c < 256`: most p values are
+  dropped, `pk` reads 0, and the head gradient becomes `(0−y)·jac` — wrong gradients on
+  **every spine** at chunk < 256.
+- `uni.off_a_resid = 0` makes the CE-residual region `[0, 256c)` overlap `inv`
+  (`[c·l, 2c·l)`) and `final_normed`/`final_inv` for every lawful `L ≤ 64`; softmax
+  clobbers the norm stats that `k_bwd_norm`, `k_scan_bwd_final_norm` and
+  `k_scan_grad_wout` read → garbage norm/head gradients on scan and ssd.
+
+Fix (host-only, struct and kernels untouched): `u[28]=0; u[29]=c*l; u[30]=c*l+c*n;
+u[31]=c*l+c*n+c; u[32]=0; u[33]=256; u[34]=512; u[35]=768;` — then the four acts2 regions
+partition the buffer disjointly and the out_buf readback matches `off_ce = 768`. Add a
+smoke pin that `ce_window` is a real CE (≈ ln 256 for a fresh model), not ≡ 0.
+
+### S-2 [MAJOR] ssd path under-allocates the shared scan/aux buffers — src/gpu/deep_engine.rs:555-558
+
+```rust
+let (scan_words, aux_words) = if scan { (2*chunk*n, chunk*n + chunk*VOCAB) } else { (1, 1) };
+```
+
+The condition keys on `scan` alone, but `step_chunk_ssd` dispatches the shared scan
+kernels: `k_scan_final_norm`/`k_scan_bwd_final_norm`/`k_ssd_y`/`k_ssd_seed_dy`
+(`aux[t·n+i]`), `k_scan_logits`/`k_scan_softmax`/`k_ssd_bwd_out`
+(`aux[c·n + t·256 + k]`), and `k_ssd_scan_init/step/emit` (`scan0/scan1[2·t]`). With
+1-word buffers everything is bounds-clipped: `A_t = 0` for t ≥ 1 (severing the
+cross-chunk state carry and the S₀ term of y), the head dY seed reads 0 → **every ssd
+gradient is exactly zero** (Adam freezes the ssd tensors), and the forward logits read 0.
+The recurrent spine dispatches none of these kernels, which is why `(1,1)` was correct
+there. Fix: `if scan || ssd { (2*chunk*n, chunk*n + chunk*VOCAB) } else { (1,1) }` —
+folded with the mirrored pregate arm (S-7).
+
+### S-3 [MAJOR] the ssd workspace law omits the a_t cache — S trajectory writes out of bounds — src/gpu/deep_engine.rs:564-577, src/gpu/deep_driver.rs:135-179, uni u[49..55]
+
+The uni offset chain (u[46..55]) contains NINE regions — M (c²), G (c²), A (c), **a_t
+(c·L·p)**, B (c·L·p), C (c·L·p), X (c·L·n), dD (L·n), scratch (p·n+n+3p+2), S
+(c·L·p·n) — but the allocation and the pregate sum only EIGHT (the a_t cache is missing;
+B/C/X/dD/scratch/S then hang one `c·L·p` block too early). Recount at any shape: required
+`2c² + c + 3cLp + cLn + Ln + (pn+n+3p+2) + cLpn` vs allocated `…+ 2cLp + …` — short by
+`c·L·p` words. At the smoke shape (n=32, L=2, p=4, c=8): 2,102 required, 2,038 allocated —
+the S trajectory's slot k=4 of layer 1 writes past the buffer end per chunk. All ssd
+offsets shift by a constant, so the kernels are unaffected once the size matches. Fix:
+add `chunk * layers * p` to `ssd_ws_words` and to the pregate's law sum (and the same
+`c·L·n` dY term from S-5).
+
+### S-4 [MAJOR] the ssd backward dY carrier has no per-t slot; seed write races — src/gpu/shaders/deep.wgsl:1715-1722, 1776, 1805
+
+`k_ssd_seed_dy` is dispatched with `c·n` lanes and all `c` lanes of a column write the
+same word `dacts[d_stream_at(L−1, j)]` — an unordered race surviving with an arbitrary
+t's value; and `k_ssd_bwd_dstate/dval` read that one shared dY for **every** t of the
+reverse walk. The per-step algebra (ds = dS_carry + C⊗dY; dB = dS·X; dC = S'·dY;
+dD += dY·X) is correct (hand-verified at c=2, p=2), but with a single shared dY, dB, dC,
+dX, dW_a, dD are evaluated against the wrong dY for all t except one, and `dacts` is
+never zeroed on the ssd path (k_zero touches only g/d_hstate/dD), so the first-consumed
+slots are cross-chunk stale. `dacts` is sized `(L+5)·n` — there is no per-(t,l) room;
+this cannot be fixed in place. Fix (implemented): a per-(t,layer) dY stash in `ssd_ws`
+(base u[56], `c·L·n` words): seed writes the stash, `k_ssd_bwd_dstate/dval` read the
+stash, and a new 64-lane `k_ssd_stash_dy` — dispatched after the shared `k_bwd_norm` on
+every walked layer `l ≥ 1` (the host loop index runs `li < L−1`; iteration `li = 0`
+walks layer `L−1`, whose head dY is already in the stash) — stashes `k_bwd_norm`'s
+freshly written `dacts[d_stream_at(l−1)]` into slot `(t, l−1)`. `k_bwd_norm` keeps its
+shared contract by selecting its incoming dY from the stash under `uni.ssd_p != 0`.
+
+### S-5 [MAJOR] the ssd backward layer cursor is never initialized — src/gpu/shaders/deep.wgsl:1724-1730 + src/gpu/deep_engine.rs:1134-1136
+
+`k_ssd_bwd_layer_init` sets only `cur[10]`; every backward ssd kernel reads
+`l = cur[1]`, which is set *after* each layer's walk by `k_set_layer_bwd`. So chunk 1
+walks layer 0 first and every chunk then walks `[0, L−1, …, 1]` instead of
+`[L−1, …, 0]` — layer 0's walk consumes the head dY plus a stale cross-chunk `dacts`
+slot. (The delegate's proposed one-liner — set `cur[1]` in `layer_init` — is
+insufficient: the end-of-loop `k_set_layer_bwd` would then double-decrement and walk the
+wrong layer on iterations 2+.) Fix (implemented): `k_ssd_bwd_t_init` (the *first*
+dispatch of every layer iteration) re-arms `cur[1] = cur[10]` every iteration, and a new
+single-lane `k_ssd_layer_bwd_next` — dispatched by the driver after
+`k_ssd_commit_layer` — is the only place `cur[10]` decrements. `k_set_layer_bwd` leaves
+the ssd dispatch list.
+
+### S-6 [MINOR] `u[43] = p` is written on all spines; the uni contract says 0 off-ssd — src/gpu/deep_engine.rs:399-402
+
+`k_zero`'s `ssd_p != 0` branch then executes on every recurrent/scan chunk, writing
+`L·n` words into the 1-word ssd workspace (harmless but OOB-dropped and contract-
+violating). Fix: `u[43] = if self.ssd { p } else { 0 }` (u[44]/u[45] stay live on all
+spines by design).
+
+### S-7 [MINOR] the pregate's scan-workspace gate is `if scan` — src/gpu/deep_driver.rs:127-140
+
+Once S-2 sizes aux/scan0/scan1 on the ssd path too, the u32-offset and max_buffer_size
+gates must cover them there as well. Fix: `if scan || ssd`.
+
+### S-8 [MINOR] `--dstate` without `--ssd` is silently ignored — src/cli.rs:359-370
+
+The flag parses and range-checks unconditionally, but off the ssd spine the value is dead
+(`Params::new_ssd_ex` records `dstate: if ssd { dstate } else { 0 }`). A user who typo'd
+`--ssd` gets a silently different model, in a crate where no-op flag combos are refused
+(prior round: `--save-every` without `--save`). Fix: refuse with exit 1 and update the
+CLI blackbox pins.
+
+### S-9 [MINOR] `DeepParams::new_ssd_ex` never validates the dstate range — src/model.rs:321-336
+
+`ssd=true, dstate=0` constructs 0-row tensors, a loadable-looking P_ssd, and a savefile
+that can never load (RangeViolation on read). The range is enforced at three entries
+(CLI, pregate, loader) but not the bare constructor. Fix: `debug_assert!` next to the
+exclusivity assert.
+
+### S-10 [MINOR] GPU ssd tests cannot detect the S-1..S-5 class — tests/gpu_smoke.rs:324-560
+
+Every CE assertion is `is_finite()` (passes identically for 0.0/garbage), and resume
+identity compares two identically-broken runs. Fix (implemented as
+`gpu_ssd_train_produces_real_gradients_and_ce`): a host-parity band on the session mean
+CE vs the host fresh-model CE over the same (x, y) pairs (catches the wrong-region
+readback and the zeroed-buffer class), a non-zero committed-state pin (catches a severed
+A-carry), and a weights-moved pin vs a fresh seeded model (catches frozen gradients).
+
+### S-11 [MINOR] ssd coverage gaps at the extremes — tests/laws.rs:1055-1146
+
+What is pinned: formula-vs-tensor P_ssd (incl. p=1/p=256 arithmetic), seeding, roundtrip
+over 5 combos incl. int8/fp16 state and R2+mixed, s5 p·n mirror tamper → StatePayload,
+26/27+28 refusals, wrong/truncated p, sidecar v3 with non-block-multiple P_ssd values,
+7-slot pack roundtrip, RNG window law. Not pinned: layers=64 × ssd, p=256 roundtrip,
+slab 1/256 × ssd. Fix: extend the roundtrip table (host-only, cheap).
+
+### S-12 [DOC] README's ssd surface is absent and post-spine laws are stale — README.md §§Parameter counts, flag reference, resume law, law 10, 7, changelog; memo.md header
+
+`--ssd`/`--dstate`/`P_ssd`/section-28 appear nowhere in README: the param table lacks
+`P_ssd(n,L,p) = L·n² + 2L·np + 4L·n + 513·n + 256` (pinned by laws.rs:955-991), the flag
+table lacks both rows, the resume law lacks the section-28/`--dstate` gates, law 7
+contradicts the implemented exactly-one-of-{26,27,28} law, law 10 says "22 reserved,
+12 live" while the struct now carries 14 live ssd words (43..56 after S-4), the RNG
+window law lacks the ssd capacity `P_ssd + L·p·n`, the changelog says "28 storage
+buffers" (now 29), and memo.md's header still calls section id 28 "free". Fix: one-line
+edits each.
+
+### S-13 [DOC/NIT] "byte-for-byte" overstates the ssd host-mirror parity — src/eval.rs:24-31
+
+`ssd_block_step` is op-for-op bit-matched to `k_ssd_state_traj` (the state path), but the
+GPU's chunk-form output (`k_ssd_y`) differs by fp32 association by design; the suite pins
+1e-4 equivalence. Scope the wording. (NIT, same round: `k_ssd_g` is O(c²·p) serial work
+on c lanes — the hot loop if chunked ssd gets slow.)
+
+## Corrected during verification
+
+- The S-1 mechanism was first described as "rotated with off_a_inv at c·l" from a struct-
+  order reading; re-derivation from the kernel write sizes (inv c·l, final_normed c·n,
+  final_inv c, resid 256c) shows the first three bases `[c·l, c·l+c·n, c·l+c·n+c]` are
+  exactly the values the *correct* fill assigns to indices 29/30/31 — the defect is
+  purely the left-rotation (the 0-base wrapped onto index 31/35, and every later base
+  shifted up one). The delegate's fix is right; the original wording was ambiguous.
+- The delegate's S-5 fix (arm `cur[1]` in `layer_init`) would walk the wrong layer on
+  iterations 2+ (the end-of-loop `k_set_layer_bwd` re-copies and double-decrements); the
+  implemented protocol re-arms in `t_init` and decrements in a dedicated kernel.
+
+## Refuted during verification
+
+- "the backward scratch region overflows into the S trajectory": no — dx/db/dc/dap/da
+  = p·n + n + 3p + 2 words exactly, matching the comment, the allocation and the uni
+  chain (the *a_t* omission is the real overflow, S-3).
+- "q8 packing mis-blocks on p-width tensors crossing 64-param borders": no — one global
+  param space, exact-length sidecar bodies, resume rechecks the count; exercised with
+  non-multiple P_ssd values.
+- "26+28 exclusivity is order-dependent": no — order-independent `any()` count before
+  any payload parse, all combinations pinned.
+- "A/M built by division (NaN on underflow)": no — exact descending running products,
+  underflow-to-0 pinned by test.
+
+## Checked-and-clean (merged, spot-verified)
+
+- **ssd forward math**: chunk form `y_t = A_t·(S₀ᵀC_t) + Σ_{s≤t} M·G·X + D⊙X` and commit
+  `A_{C−1}·S₀ + Σ M[C−1,s]·B_s⊗X_s` hand-derived at c=2/p=2 against the host recurrence
+  and the host chunk-form identity; `k_ssd_state_traj` is bit-associative with
+  `ssd_block_step`; backward partials each checked against the hand chain rule.
+- **Workspace law**: driver sum = engine allocation = uni chain, word for word (after
+  S-3); every `ssd_at`/scr/S index in-bounds and u32-safe under the gates; gate-rejection
+  extremes identified (e.g. chunk=4096, L=64, p=256 forces n ≤ 63 via the u32 gate).
+- **Length laws**: `model_len == save().len()` over 5 ssd shapes incl. p=1/int8/fp16/
+  R2+mixed; section-28 recomputed end-to-end at n=256/L=2/p=16 = 616,824 B and
+  P_ssd(256,2,16) = 281,088 (README numbers to be added in S-12); byte-identical
+  section-28 reconstruction; F-5 validate-before-allocate applies to ssd tensors and is
+  exercised by the doctored-p tests.
+- **Resume gates**: spine/dstate equality exit-3-pinned; chunk/updates validation shared
+  with the scan path; dstate persisted in section 28 (not the sidecar) — correct.
+- **RNG/window/reseat under P_ssd**: `rng_cap = P_ssd + L·p·n` matches consumption;
+  `stream_reseat`/`restart_fresh` treat ssd runs like any other, including the
+  once-at-resume transition.
+- **Uniform budget**: no spill past index 55→60 (after S-4 the ssd words are 43..56,
+  struct 62 fields ≤ 65-word binding); no readers of the deleted dead fields;
+  `min_binding_size == UNI_WORDS·4` preserved; DEEP_STORAGE_BUFFERS = 29 consistent
+  across BGL, bind groups and the adapter pre-gate.
+- **Buffer sizing**: h_state/d_hstate/b_rngd at L·p·n; hq at the fp16/int8 wire lens
+  matching the savefile law; `k_state_wb` strides off `uni.ssd_sw`.
+- **Sequencers**: `k_ssd_bwd_t_init/t_next` reload step_info and keep `cur[11] ≥ 1`;
+  the A-scan ping-pong binds correctly (c=1 reads `a_0` under bg0); M/G/A/S caches are
+  rewritten per (t,l) before consumption — no cross-chunk stale reads outside `dacts`
+  (fixed by S-4).
+- **CLI contract**: `--ssd`/`--scan` mutual exclusion exit-1-pinned in both orders;
+  dstate range enforced pre-adapter; usage string carries both flags.
+- **eval/gen isolation**: section-28 files select the ssd block step host-only; warm
+  states p·n; gen seed chain spine-agnostic.
+
+## Action plan (implemented in this round)
+
+1. S-1: uni fill `[0, cl, cl+cn, cl+cn+c | 0, 256, 512, 768]` + u[43] spine-conditional.
+2. S-2/S-3/S-7: size scan/aux on `scan || ssd`; add the a_t and dY terms to the ssd
+   workspace law (engine + pregate).
+3. S-4/S-5: dY stash (uni field 56, seed/stash/read kernels, `k_ssd_stash_dy`),
+   `t_init` re-arm + `k_ssd_layer_bwd_next` decrement, `k_set_layer_bwd` off the ssd list.
+4. S-6: u[43] conditional (in 1); S-8: `--dstate` refusal; S-9: constructor debug_assert.
+5. S-10/S-11: GPU parity pins (host-CE band, non-zero state, weights moved) + ssd
+   extreme roundtrips (L=64, p=256, slab 1/256).
+6. S-12/S-13: README rows (P_ssd, flags, resume, laws 7/10, RNG/ssd window, changelog),
+   memo.md header line, eval.rs wording.
+
+Post-fix suite state: build clean, 81 tests green (19 cli-blackbox + 18 deep-host +
+11 GPU on real hardware + 33 laws; the added pins and extreme roundtrips included).
+Two items remain open for follow-up rounds, both noted in the findings: a
+GPU-vs-host state-trajectory parity pin at c>1 would close the last gap in S-10's
+class coverage, and S-13's `k_ssd_g` O(c²·p) hot loop is a perf nit, not correctness.
+
+---
+
+# teen6 code review — round 2 (2026-12-28, post deep-only cut)
+
 
 ## Scope & method
 

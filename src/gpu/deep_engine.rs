@@ -21,7 +21,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 70] = [
+    pub const ENTRY_POINTS: [&'static str; 72] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -83,9 +83,11 @@ impl DeepPipelines {
         "k_ssd_layer_next",
         "k_ssd_commit_layer",
         "k_ssd_seed_dy",
+        "k_ssd_stash_dy",
         "k_ssd_bwd_layer_init",
         "k_ssd_bwd_t_init",
         "k_ssd_bwd_t_next",
+        "k_ssd_layer_bwd_next",
         "k_ssd_bwd_dstate",
         "k_ssd_bwd_dval",
         "k_ssd_bwd_proj_bc",
@@ -381,14 +383,20 @@ impl DeepGpuEngine {
         u[25] = 3 * cln;
         u[26] = 4 * cln;
         u[27] = 5 * cln;
-        u[28] = c * l;
-        u[29] = c * l + c * n;
-        u[30] = c * l + c * n + c;
-        u[31] = 0;
-        u[32] = 256;
-        u[33] = 512;
-        u[34] = 768;
-        u[35] = 0;
+        // acts2/out_buf region bases (S-1). The four acts2 regions are inv
+        // (c·l), final_normed (c·n), final_inv (c) and the CE residual
+        // (c·256), a disjoint partition of the c·(l+n+1+256)-word buffer;
+        // out_buf holds residuals (256), probabilities (256), logits (256)
+        // and the CE slot (c) — index 35 must stay 768, the fixed offset the
+        // host CE readback uses.
+        u[28] = 0;
+        u[29] = c * l;
+        u[30] = c * l + c * n;
+        u[31] = c * l + c * n + c;
+        u[32] = 0;
+        u[33] = 256;
+        u[34] = 512;
+        u[35] = 768;
         u[36] = state_bytes_of(self.state_words(), self.state) as u32;
         u[37] = self.param_count as u32;
         u[38] = STEP_WORDS as u32;
@@ -399,23 +407,31 @@ impl DeepGpuEngine {
         // ---- Mamba-2/SSD scalar budget (law 10): indices 43..64 ----
         let p = self.dstate as u32;
         let sw = self.state_words() as u32;
-        u[43] = p;
+        // ssd_p is 0 off the ssd spine: k_zero's ssd branch and the ssd-only
+        // reads in the shared kernels key on it (S-6).
+        u[43] = if self.ssd { p } else { 0 };
         u[44] = sw;
         u[45] = if self.ssd { 7 } else { 6 };
         if self.ssd {
             let cc = c * c;
             let clp = c * l * p;
-            u[46] = 0; // M base
-            u[47] = cc; // G base
-            u[48] = 2 * cc; // A_t base
-            u[49] = 2 * cc + c; // a_t base
-            u[50] = 2 * cc + c + clp; // B_t base
-            u[51] = 2 * cc + c + 2 * clp; // C_t base
-            u[52] = 2 * cc + c + 3 * clp; // X_t base
-            u[53] = 2 * cc + c + 3 * clp + c * l * n; // dD base
-            u[54] = 2 * cc + c + 3 * clp + c * l * n + l * n; // bwd scratch base
-            u[55] = 2 * cc + c + 3 * clp + c * l * n + l * n
-                + (p * n + n + 3 * p + 2); // S trajectory base
+            let cln = c * l * n;
+            let ln = l * n;
+            // Bwd-scratch size: dS (p·n) + dx (n) + db (p) + dc (p)
+            // + da-row partials (p) + da,·dz (2).
+            let scr = p * n + n + 3 * p + 2;
+            u[46] = 0; // M base (c²)
+            u[47] = cc; // G base (c²)
+            u[48] = 2 * cc; // A_t base (c)
+            u[49] = 2 * cc + c; // a_t cache base (c·l·p; the S-3 fix)
+            u[50] = 2 * cc + c + clp; // B_t base (c·l·p)
+            u[51] = 2 * cc + c + 2 * clp; // C_t base (c·l·p)
+            u[52] = 2 * cc + c + 3 * clp; // X_t base (c·l·n)
+            u[53] = 2 * cc + c + 3 * clp + cln; // dD base (l·n)
+            u[54] = 2 * cc + c + 3 * clp + cln + ln; // bwd scratch base
+            u[55] = 2 * cc + c + 3 * clp + cln + ln + scr; // S traj base (c·l·p·n)
+            // Per-(t,l) dY stash after the S trajectory (c·l·n words, S-4).
+            u[56] = 2 * cc + c + 3 * clp + cln + ln + scr + clp * n;
         }
         u
     }
@@ -553,7 +569,11 @@ impl DeepGpuEngine {
         );
         let b_param_lr = gpu.words_buffer(&param_lr, "d.param_lr");
         let b_uni = gpu.uniform_words_buffer(&vec![0u32; UNI_WORDS], "d.uni");
-        let (scan_words, aux_words) = if scan {
+        let (scan_words, aux_words) = if scan || ssd {
+            // Both chunk-parallel spines run the shared scan head/backward
+            // kernels: aux carries the residual stream (t·n) plus the logits
+            // (t·VOCAB), scan0/scan1 the coefficient pairs (S-2); the
+            // recurrent spine dispatches neither.
             (2 * chunk * n, chunk * n + chunk * VOCAB)
         } else {
             (1, 1)
@@ -561,16 +581,18 @@ impl DeepGpuEngine {
         let b_scan0 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan0");
         let b_scan1 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan1");
         let b_aux = gpu.words_buffer(&vec![0u32; aux_words], "d.aux");
-        // ssd workspace: M (C·C) + G (C·C) + A (C) + a (C·L) + B (C·L·p) +
-        // C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch (p·n + n + 3p + 2) +
-        // the S trajectory (C·L·p·n).
+        // ssd workspace: M (C·C) + G (C·C) + A (C) + a_t cache (C·L·p) +
+        // B (C·L·p) + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch
+        // (p·n + n + 3p + 2) + the S trajectory (C·L·p·n) + the per-(t,l) dY
+        // stash (C·L·n). All ten regions; the a_t cache and the stash were
+        // missing from the pre-S-3 law.
         let ssd_ws_words = if ssd {
             let p = dstate;
             let cc = chunk * chunk;
             cc * 2
                 + chunk
-                + chunk * layers * p * 2
-                + chunk * layers * n
+                + chunk * layers * p * 3
+                + chunk * layers * n * 2
                 + layers * n
                 + (p * n + n + 3 * p + 2)
                 + chunk * layers * p * n
@@ -1106,7 +1128,7 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_ssd_seed_dy", c_u * n, 64);
             self.pipes
                 .dispatch(&mut pass, bg0, "k_ssd_bwd_layer_init", 1, 1);
-            for _ in 0..self.layers {
+            for li in 0..self.layers {
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_t_init", 1, 1);
                 for _ in 0..c {
@@ -1121,6 +1143,15 @@ impl DeepGpuEngine {
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", n, 64);
                     self.pipes.dispatch(&mut pass, bg0, "k_bwd_norm", 1, 1);
+                    if li < self.layers - 1 {
+                        // li = 0 walks layer L-1 (its head dY is already in
+                        // the stash); every walked layer l ≥ 1 leaves
+                        // k_bwd_norm's d_in in dacts[d_stream_at(l-1)] —
+                        // stash it for layer l-1's walk before the t cursor
+                        // steps (S-4)
+                        self.pipes
+                            .dispatch(&mut pass, bg0, "k_ssd_stash_dy", n, 64);
+                    }
                     if c > 1 {
                         self.pipes
                             .dispatch(&mut pass, bg0, "k_ssd_bwd_t_next", 1, 1);
@@ -1132,7 +1163,7 @@ impl DeepGpuEngine {
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_commit_layer", pn, 64);
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_set_layer_bwd", 1, 1);
+                    .dispatch(&mut pass, bg0, "k_ssd_layer_bwd_next", 1, 1);
             }
             if self.adam_format == AdamFormat::Int8 {
                 self.pipes

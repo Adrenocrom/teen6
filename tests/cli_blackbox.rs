@@ -134,11 +134,22 @@ fn dstate_range_is_enforced() {
         assert_eq!(code(&out), 1, "--dstate {bad}");
         assert!(text(&out.stderr).contains("--dstate"));
     }
-    // 1 and 256 are the lawful bounds; 16 is the default
+    // A lawful --dstate without --ssd is refused (S-8: ignored flags are not
+    // allowed to pass silently — a user who typo'd --ssd must not train a
+    // silently different model).
     for ok in ["1", "16", "256"] {
         let out = run(&["train", "--source", "x", "--dstate", ok]);
-        // the run reaches the adapter/source gate, never a usage refusal
-        assert_eq!(code(&out), 2, "--dstate {ok} must parse");
+        assert_eq!(code(&out), 1, "--dstate {ok} without --ssd must be refused");
+        assert!(
+            text(&out.stderr).contains("--ssd"),
+            "refusal must name --ssd; got {}",
+            text(&out.stderr)
+        );
+    }
+    // With --ssd the lawful values parse and reach the adapter/source gate.
+    for ok in ["1", "16", "256"] {
+        let out = run(&["train", "--source", "x", "--ssd", "--dstate", ok]);
+        assert_eq!(code(&out), 2, "--ssd --dstate {ok} must parse");
     }
 }
 

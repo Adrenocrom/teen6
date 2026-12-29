@@ -330,6 +330,11 @@ impl DeepParams {
         rng: &mut SplitMix64,
     ) -> Self {
         debug_assert!(!(scan && ssd), "the scan and ssd spines are exclusive");
+        debug_assert!(
+            !ssd || (crate::model::SSD_DSTATE_MIN..=crate::model::SSD_DSTATE_MAX)
+                .contains(&dstate),
+            "ssd dstate is outside the lawful 1..=256 range (S-9); a p=0 ssd model would save a file no loader may accept"
+        );
         let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
         let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
         let (embed_sigma, embed_anchor) = seed_for_rung(embed_rung);

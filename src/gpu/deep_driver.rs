@@ -113,7 +113,10 @@ fn deep_pregate(
             "train: --chunk {chunk} --layers {layers} --hidden {nh} exceeds the u32 activation-offset ceiling (lower --chunk, --layers or --hidden)"
         )));
     }
-    if scan {
+    if scan || ssd {
+        // Both chunk-parallel spines allocate and drive the shared scan head
+        // kernels, so the u32-offset and max_buffer_size gates cover them
+        // identically (S-2/S-7).
         let scan_words = 2u64
             .checked_mul(chunk as u64)
             .and_then(|v| v.checked_mul(nh as u64))
@@ -133,10 +136,11 @@ fn deep_pregate(
         }
     }
     if ssd {
-        // ssd workspace law: M (C·C) + G (C·C) + A (C) + a (C·L) + B (C·L·p)
-        // + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch (p·n + n + 3p + 2)
-        // + the S trajectory (C·L·p·n). Every term is checked; the total
-        // must stay under 2^32 words (u32 offsets) and 4·words bytes.
+        // ssd workspace law: M (C·C) + G (C·C) + A (C) + a_t cache (C·L·p) +
+        // B (C·L·p) + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch
+        // (p·n + n + 3p + 2) + the S trajectory (C·L·p·n) + the per-(t,l) dY
+        // stash (C·L·n). Every term is checked; the total must stay under
+        // 2^32 words (u32 offsets) and 4·words bytes.
         let c = chunk as u64;
         let l = layers as u64;
         let n = nh as u64;
@@ -151,11 +155,16 @@ fn deep_pregate(
             .and_then(|v| v.checked_mul(n))
             .unwrap_or(u64::MAX);
         let pn = p.checked_mul(n).unwrap_or(u64::MAX);
+        // ssd workspace law (all ten regions; the a_t cache and the dY stash
+        // were missing pre-S-3, S-3/S-4):
+        // M (c²) + G (c²) + A (c) + a_t (c·L·p·3 total with B and C)
+        // + X (c·L·n) + dD (L·n) + bwd scratch (p·n+n+3p+2)
+        // + S trajectory (c·L·p·n) + dY stash (c·L·n).
         let ws_words = cc
             .checked_mul(2)
             .and_then(|v| v.checked_add(c))
-            .and_then(|v| v.checked_add(clp.checked_mul(2).unwrap_or(u64::MAX)))
-            .and_then(|v| v.checked_add(cln_ssd))
+            .and_then(|v| v.checked_add(clp.checked_mul(3).unwrap_or(u64::MAX)))
+            .and_then(|v| v.checked_add(cln_ssd.checked_mul(2).unwrap_or(u64::MAX)))
             .and_then(|v| v.checked_add(l.checked_mul(n).unwrap_or(u64::MAX)))
             .and_then(|v| {
                 v.checked_add(

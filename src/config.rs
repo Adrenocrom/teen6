@@ -56,6 +56,10 @@ pub struct DeepOptions {
     /// d_state `p` for the ssd spine (default 16, lawful range 1..=256).
     /// Ignored off the ssd spine.
     pub dstate: usize,
+    /// `--dstate` was passed explicitly (the CLI refuses the flag off the
+    /// ssd spine; library callers constructing the struct directly are
+    /// trusted, so this defaults false).
+    pub dstate_set: bool,
 }
 
 impl Default for DeepOptions {
@@ -68,6 +72,7 @@ impl Default for DeepOptions {
             scan: false,
             ssd: false,
             dstate: 16,
+            dstate_set: false,
         }
     }
 }

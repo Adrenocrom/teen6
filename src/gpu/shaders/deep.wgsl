@@ -42,10 +42,11 @@ struct Uni {
     one_m_b1: u32,
     one_m_b2: u32,
     adam_nblocks: u32,
-    // Mamba-2/SSD scalar budget (law 10): the 22 reserved words at indices
-    // 43..64. 12 are live for the ssd spine; 10 stay reserved. Growing past
-    // this budget means bumping UNI_WORDS and the uniform min_binding_size
-    // together.
+    // Mamba-2/SSD scalar budget (law 10): the reserved words at indices
+    // 43..64. 14 are live for the ssd spine (43..56); the in-struct tail
+    // pads 57..60 and the host's trailing uniform words 61..64 stay
+    // reserved. Growing past this budget means bumping UNI_WORDS and the
+    // uniform min_binding_size together.
     ssd_p: u32,       // 43: d_state p (0 off the ssd spine)
     ssd_sw: u32,      // 44: per-layer state words (n on 26/27, p·n on 28)
     ssd_slots: u32,   // 45: layer_tensors stride (6 on 26/27, 7 on 28)
@@ -59,11 +60,11 @@ struct Uni {
     ssd_off_dd: u32,  // 53: dD accumulator base, layers·n words
     ssd_off_scr: u32, // 54: backward scratch base, p·n + n + 3p + 2 words
     ssd_off_s: u32,   // 55: S trajectory base, chunk·layers·p·n words
+    ssd_off_dy: u32,  // 56: dY stash base, chunk·layers·n words (S-4)
     pad17: u32,
     pad18: u32,
     pad19: u32,
     pad20: u32,
-    pad21: u32,
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -162,6 +163,15 @@ fn ssd_scr_db() -> u32 { return ssd_scr_dx() + uni.n; }
 fn ssd_scr_dc() -> u32 { return ssd_scr_db() + uni.ssd_p; }
 fn ssd_scr_dap() -> u32 { return ssd_scr_dc() + uni.ssd_p; }
 fn ssd_scr_da() -> u32 { return ssd_scr_dap() + uni.ssd_p; }
+
+// Per-(t,layer) dY stash (S-4): the ssd reverse walk needs dY_t separately
+// for every t, but the shared dacts carrier has one n-vector per layer slot.
+// The head seed writes slot (t, L-1) and k_ssd_stash_dy copies each k_bwd_norm
+// input-gradient write into slot (t, l-1); the walk reads only this stash.
+// All reads are gated on uni.ssd_p != 0, so the minGRU spines are untouched.
+fn ssd_dy_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.ssd_off_dy + (t * uni.layers + l) * uni.n + j;
+}
 
 fn row_len_bytes(rung: u32, cols: u32) -> u32 {
     if rung == 0u { return 2u * cols; }
@@ -662,7 +672,12 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = acts[uni.off_a_in + act_off(t, l, i)];
         let dx = inv * w[ng_base + i] * dacts[uni.off_d_normed + i]
             - inv3 * x / f32(uni.n) * ssum;
-        let d_in = dx + dacts[d_stream_at(l, i)];
+        // The incoming block-output gradient dY: on the ssd spine it is the
+        // per-(t,l) stash entry (S-4); on the recurrent spine the shared
+        // dacts slot, written by k_bwd_final_norm (k_scan_bwd_* never calls
+        // this kernel).
+        let dy = select(dacts[d_stream_at(l, i)], ssd_ws[ssd_dy_at(t, l, i)], uni.ssd_p != 0u);
+        let d_in = dx + dy;
         g[ng_base + i] = g[ng_base + i] + dacts[uni.off_d_normed + i] * x * inv;
         if l == 0u {
             let emb = misc[0];
@@ -1710,14 +1725,27 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------- ssd backward
 
 // Seed dY_t for the last layer from the final-norm backward (aux holds the
-// d_y values after k_scan_bwd_final_norm).
+// d_y values after k_scan_bwd_final_norm) — written into the per-(t,layer)
+// dY stash, one slot per t (the shared dacts slot would race across t, S-4).
 @compute @workgroup_size(64)
 fn k_ssd_seed_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
     if lane >= uni.chunk * uni.n { return; }
     let t = lane / uni.n;
     let j = lane % uni.n;
-    dacts[d_stream_at(uni.layers - 1u, j)] = aux[t * uni.n + j];
+    ssd_ws[ssd_dy_at(t, uni.layers - 1u, j)] = aux[t * uni.n + j];
+}
+
+// Stash the input gradient k_bwd_norm just wrote for layer l-1 into the dY
+// stash slot (t, l-1) (lanes = n; dispatched once per (t, l-1) walk step).
+// On the ssd spine this is the incoming dY of layer l-1's reverse walk.
+@compute @workgroup_size(64)
+fn k_ssd_stash_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let j = lid(gid);
+    if j >= uni.n { return; }
+    let l = cur_layer();
+    let t = cur_t();
+    ssd_ws[ssd_dy_at(t, l - 1u, j)] = dacts[d_stream_at(l - 1u, j)];
 }
 
 // Reset the reverse-walk layer cursor.
@@ -1728,7 +1756,10 @@ fn k_ssd_bwd_layer_init(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Reset the reverse-walk t cursor and load its step_info (k_bwd_norm needs
-// cur_xt for the embedding gradient at l == 0).
+// cur_xt for the embedding gradient at l == 0). As the FIRST dispatch of
+// every layer iteration this is where the layer walk re-arms the layer
+// cursor (cur[1] = cur[10]) — the walk kernels read cur[1], and nothing
+// between t_init calls would otherwise set it (S-5).
 @compute @workgroup_size(1)
 fn k_ssd_bwd_t_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
@@ -1739,6 +1770,7 @@ fn k_ssd_bwd_t_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     cur[11] = t;
     cur[0] = t;
+    cur[1] = cur[10];
 }
 
 // Step the reverse-walk t cursor down by one (dispatched between iterations
@@ -1753,6 +1785,15 @@ fn k_ssd_bwd_t_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     cur[11] = t;
     cur[0] = t;
+}
+
+// Advance the backward layer cursor after a layer's reverse walk + commit
+// (cur[10] -= 1; the next layer's k_ssd_bwd_t_init re-arms cur[1] from it,
+// S-5). k_set_layer_bwd is NOT dispatched on the ssd path.
+@compute @workgroup_size(1)
+fn k_ssd_layer_bwd_next(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if lid(gid) != 0u { return; }
+    cur[10] = cur[10] - 1u;
 }
 
 // Reverse-walk step 1 (lanes = p): dS_{t+1} = dS_carry + C_t ⊗ dY_t, then
@@ -1774,7 +1815,7 @@ fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var db: f32 = 0.0;
     var dc: f32 = 0.0;
     for (var j: u32 = 0u; j < uni.n; j++) {
-        let dy = dacts[d_stream_at(l, j)];
+        let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         let ds = d_hstate[l * pn + i * uni.n + j] + cv * dy;
         ssd_ws[ds_base + j] = ds;
         var s_prev: f32 = h_state[l * pn + i * uni.n + j];
@@ -1799,7 +1840,7 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
     if j >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
-    let dy = dacts[d_stream_at(l, j)];
+    let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
     let ds_tid = layer_tid(l, 6u);
     var dx: f32 = dy * w[du(ds_tid, D_SCRATCH_OFF) + j];
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {

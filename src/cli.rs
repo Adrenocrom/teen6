@@ -367,10 +367,17 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             return Err(1);
         }
         deep.dstate = n;
+        deep.dstate_set = true;
     }
     if deep.ssd && deep.scan {
         eprintln!(
             "--ssd and --scan are mutually exclusive spines (savefile sections 28 and 27); pick one"
+        );
+        return Err(1);
+    }
+    if deep.dstate_set && !deep.ssd {
+        eprintln!(
+            "--dstate: ignored off the ssd spine — add --ssd (the flag names the ssd state dimension p; sections 26/27 carry no dstate)"
         );
         return Err(1);
     }

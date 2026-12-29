@@ -46,6 +46,7 @@ fn deep_opts(layers: usize, chunk: usize, adam_state: AdamFormat, scan: bool) ->
         scan,
         ssd: false,
         dstate: 16,
+        dstate_set: false,
     }
 }
 
@@ -59,6 +60,7 @@ fn ssd_opts(layers: usize, chunk: usize, adam_state: AdamFormat, dstate: usize) 
         scan: false,
         ssd: true,
         dstate,
+        dstate_set: false,
     }
 }
 
@@ -319,6 +321,119 @@ fn gpu_q8_smoke() {
 }
 
 // ==================================================================== ssd
+
+/// S-10: the ssd GPU path must produce a real CE and really move weights.
+/// The pre-fix suite passed with identically-zero gradients (buffer sizing)
+/// and a CE readback of the wrong region, so `is_finite` pins are vacuous:
+/// a fresh byte-level model scores ≈ ln 256 ≈ 5.545 nats, not 0, and one
+/// chunk of Adam on a non-zero gradient must change every seeded ssd tensor.
+#[test]
+fn gpu_ssd_train_produces_real_gradients_and_ce() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if gpu().is_none() {
+        println!("gpu: no adapter; skipping");
+        return;
+    }
+    let dir = common::temp_subdir("ssdgrad");
+    let (src, corpus_bytes) = common::corpus(4096, "ssdgrad");
+    let corpus_bytes = corpus_bytes.clone();
+    let save = dir.join("ssdgrad.bin");
+    let report = train_or_panic(
+        "ssd grad smoke",
+        base_cfg(
+            src.to_str().unwrap(),
+            16,
+            Some(save.to_string_lossy().into_owned()),
+        ),
+        ssd_opts(2, 8, AdamFormat::Fp32, 4),
+    );
+
+    let bytes = std::fs::read(&save).expect("ssd savefile exists");
+    let (params, exec, _) = teen6::savefile::load(&bytes).expect("ssd savefile loads");
+
+    // S-2: the committed ssd state must be non-zero — a severed A-prefix
+    // carry (the mis-sized scan0/scan1 class) leaves every layer's state at
+    // zero for a state-free initial S₀, and the zero-gradients class never
+    // moves it either.
+    let any_state = exec.h_layers.iter().any(|h| h.iter().any(|&v| v != 0.0));
+    assert!(any_state, "ssd state after training is all-zero");
+
+    // S-2..S-5: the weights must have moved. Rebuild a fresh seeded model
+    // (identical seed/shape) and compare tensor values: zero ssd gradients
+    // (the S-2 carrier bug) keep w_ssd_* byte-identical to the seeds.
+    let mut seed_rng = teen6::u::SplitMix64::new(0x5EED6);
+    let fresh = teen6::model::Params::new_deep_ssd_ex(
+        params.deep.nh,
+        params.deep.slab,
+        params.deep.layers,
+        teen6::matter::Rung::R0,
+        false,
+        false,
+        true,
+        params.deep.dstate,
+        &mut seed_rng,
+    );
+    assert_eq!(
+        params.param_count(),
+        fresh.param_count(),
+        "shape drift between the trained and the fresh model"
+    );
+    // The ssd tensors are the ones the zero-gradient bug froze; d_skip
+    // shares X_t's gradient path and must move too. Walk every live ssd
+    // tensor of every block and require at least one changed value overall
+    // (a single-element tensor could legally round back; a frozen carrier
+    // changes none).
+    let mut changed = 0usize;
+    for (trained, seed_blk) in params.deep.blocks.iter().zip(&fresh.deep.blocks) {
+        for (t, s) in [
+            (&trained.w_ssd_b, &seed_blk.w_ssd_b),
+            (&trained.w_ssd_c, &seed_blk.w_ssd_c),
+            (&trained.w_ssd_x, &seed_blk.w_ssd_x),
+            (&trained.w_ssd_a, &seed_blk.w_ssd_a),
+        ] {
+            for i in 0..t.rows {
+                for j in 0..t.cols {
+                    if t.dequant(i, j) != s.dequant(i, j) {
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        for j in 0..trained.d_skip.len() {
+            if trained.d_skip[j] != seed_blk.d_skip[j] {
+                changed += 1;
+            }
+        }
+    }
+    assert!(
+        changed >= params.deep.layers,
+        "only {changed} ssd values moved after 16 trained tokens at eta 1e-4·100: the ssd gradients are frozen (S-2 carrier bug class)"
+    );
+
+    // S-1: the CE must come from out_buf[768..768+c] — compare the session
+    // mean against the host fresh-model CE over the same (x, y) pairs. The
+    // S-1 rotation readback reports the p-region (values in (0,1]) and the
+    // zeroed-buffer S-2 class reports 0.0; the seeded head's b_out spans
+    // e^3..e^7 magnitudes, so the parity band is generous but finite and
+    // nonzero.
+    let session_ce = report.ce_window;
+    assert!(session_ce.is_finite() && session_ce > 0.0, "ce = {session_ce}");
+    let mut host_ce_sum = 0.0f64;
+    let mut host_states = teen6::eval::deep_zero_states(&fresh.deep);
+    for k in 0..16usize {
+        let (next, logits) =
+            teen6::eval::deep_forward(&fresh.deep, &host_states, corpus_bytes[k]);
+        let y = corpus_bytes[k + 1];
+        host_ce_sum += teen6::eval::ce_from_logits(&logits, y) as f64;
+        host_states = next;
+    }
+    let host_ce = host_ce_sum / 16.0;
+    assert!(
+        (session_ce - host_ce).abs() <= 2.0f64.max(0.5 * host_ce),
+        "session ce_window = {session_ce:.4} vs host fresh-model mean CE = {host_ce:.4} over the same 16 pairs — outside the parity band (wrong-region readback or broken forward)"
+    );
+    common::cleanup_dir(&dir);
+}
 
 #[test]
 fn gpu_ssd_train_smoke() {

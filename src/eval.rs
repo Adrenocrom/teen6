@@ -15,10 +15,14 @@ pub fn rmsnorm(x: &[f32], g: &[u16], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-/// One SSD block step (single-step recurrent form, byte-for-byte — no chunk
-/// delay). `u` is the residual-stream input, `s` the carried p×n state
+/// One SSD block step (single-step recurrent form — no chunk delay). `u` is
+/// the residual-stream input, `s` the carried p×n state
 /// (row-major: s[i·n + j], i = state dim, j = hidden dim). Returns
-/// (new state, block output y added onto the residual).
+/// (new state, block output y added onto the residual). The state path
+/// matches the GPU trajectory kernel `k_ssd_state_traj` op for op (bit-equal
+/// association); the GPU's chunk-form output (`k_ssd_y`) differs from this
+/// per-step interleaved accumulation by fp32 association (final ulps), by
+/// design and pinned at 1e-4.
 ///
 /// Law (pinned by tests/deep_host.rs):
 /// - x = RMSNorm(u)·norm_g (the same pre-norm as the other spines)

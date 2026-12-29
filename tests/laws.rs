@@ -36,6 +36,12 @@ fn mkparams_ssd(nh: usize, layers: usize, rung: Rung, mixed: bool, p: usize) -> 
     Params::new_deep_ssd_ex(nh, 64, layers, rung, mixed, false, true, p, &mut rng)
 }
 
+/// ssd-spine model builder with an explicit slab (S-11 extremes).
+fn mkparams_ssd_slab(nh: usize, layers: usize, slab: usize, p: usize) -> Params {
+    let mut rng = SplitMix64::new(0xC0FFEE);
+    Params::new_deep_ssd_ex(nh, slab, layers, Rung::R0, false, false, true, p, &mut rng)
+}
+
 /// Last-layer state wire length under each state rung (the loader's own
 /// accounting: fp32 → none, fp16 → 2·nh, int8 → nh + ceil(nh/64)).
 fn hq_wire_len(nh: usize, state: StateMatter) -> usize {
@@ -1059,6 +1065,12 @@ fn ssd_section28_roundtrip() {
         (32, 3, 5, Rung::R1, false, StateMatter::Int8Sr),
         (48, 2, 16, Rung::R2, true, StateMatter::Fp16Sr),
         (16, 1, 1, Rung::R0, false, StateMatter::Fp32),
+        // S-11 extremes: the max dstate (p=256), a 64-layer ssd stack and
+        // int8 state at layers=64 (host-only, cheap; the GPU gate-reject
+        // extremes are covered by the pregate refusals).
+        (8, 64, 1, Rung::R0, false, StateMatter::Fp16Sr),
+        (8, 2, 256, Rung::R0, false, StateMatter::Fp32),
+        (8, 2, 16, Rung::R1, false, StateMatter::Int8Sr),
     ] {
         let m = mkparams_ssd(nh, l, rung, mixed, p);
         let ex = mkexec_ssd(l, nh, p, state);
@@ -1106,6 +1118,33 @@ fn ssd_section28_roundtrip() {
         assert_eq!(p2.deep.w_out.codes, m.deep.w_out.codes);
         assert_eq!(p2.deep.b_out, m.deep.b_out);
         assert_eq!(p2.param_count(), m.param_count());
+    }
+}
+
+#[test]
+fn ssd_section28_slab_extremes_roundtrip() {
+    // S-11: both slab bounds on the ssd spine — the scale bookkeeping (one
+    // fp8 per ceil(cols/slab) rows) degenerates to one scale per value
+    // column at slab 1 and to L rows total at slab 256; both must round-trip
+    // byte-identically and reconstruct the dstate they record.
+    for slab in [1usize, 256usize] {
+        let (nh, l, p) = (8usize, 2usize, 4usize);
+        let m = mkparams_ssd_slab(nh, l, slab, p);
+        let ex = mkexec_ssd(l, nh, p, StateMatter::Fp32);
+        let meta = mkmeta(4096);
+        let bytes = teen6::savefile::save(&m, &ex, &meta);
+        assert_eq!(
+            teen6::savefile::model_len(&m, &ex, &meta) as usize,
+            bytes.len(),
+            "model_len law for ssd n={nh} L={l} p={p} slab={slab}"
+        );
+        let (p2, _ex2, _meta2) =
+            teen6::savefile::load(&bytes).unwrap_or_else(|e| panic!("load failed: {e:?}"));
+        assert!(p2.deep.ssd);
+        assert_eq!(p2.deep.dstate, p);
+        let bytes2 = teen6::savefile::save(&p2, &_ex2, &_meta2);
+        assert_eq!(bytes, bytes2, "ssd save→load→save identity at slab={slab}");
+        assert_eq!(p2.deep.embed.codes, m.deep.embed.codes, "slab={slab} embed codes");
     }
 }
 

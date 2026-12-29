@@ -4,9 +4,12 @@
 > selected with `--scan`), the chunk flag is `--chunk` (not `--chunk-size`),
 > and there are no `main`/`hector` branches in this tree. The operative idea
 > that survives: keep online learning, run it per chunk, and use the section-27
-> prefix-scan coefficient machinery as the SSD/Mamba-2 seam (section id 28 is
-> free for a future payload). `ensure_stream_window` and the per-chunk RNG
-> window are the capacity hook. See README.md "Deep-stack contract" for the
+> prefix-scan coefficient machinery as the SSD/Mamba-2 seam. **Update
+> 2026-12-29: the seam is implemented — `--ssd` selects the SSD/Mamba-2 spine
+> and writes savefile section 28, which records `--dstate`; section id 28 is
+> no longer free.** The chunk flag is `--chunk`, and `ensure_stream_window`
+> with the per-chunk RNG window (capacity `P_ssd + L·p·n` on the ssd spine)
+> remains the capacity hook. See README.md "Deep-stack contract" for the
 > current laws.
 
 Lässt sich das in den bestehenden Code integrieren
