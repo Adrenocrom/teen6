@@ -80,6 +80,35 @@ line and exits 0.
 | **scan mode** | Scan-compatible architecture: input-only candidate/gate, exact parallel prefix scan, savefile section 27. |
 | **online training** | Adjacent byte pairs in file order; no shuffling, no epochs, no tokenizer. |
 
+## Throughput (measured, radv/integrated GPU, n=512 L=1 fp32)
+
+The per-chunk training step is one submitted GPU encoder. At the default
+`--chunk 1` that is ~24 dispatches **per byte** (L=1 recurrent spine), so the
+default run is **dispatch-bound**: the GPU idles between the small kernels
+while the host encodes and submits. Measured on this tree (2026-12-30):
+
+1. **The rate "ramps" over the first ticks, then is flat.** The `[train]`
+   line's `tok/s` is an EMA (`0.25·new + 0.75·old`), so early windows print a
+   low smoothed value while the *instantaneous* rate is already steady
+   (measured per-tick instantaneous rates are flat to ±1% after ~15 ticks at
+   20000 tokens; the smoothed line starts ~40% low). This display ramp is
+   **not** a training slowdown: all GPU buffers are allocated once at engine
+   start; nothing grows per token; no snapshot, readback or reseat occurs
+   without its flag.
+2. **Absolute tok/s is raised by chunking.** `--chunk C` amortizes the ~24
+   dispatches and the decode/zero/Adam/writeback chain over C bytes (one Adam
+   update and one SR writeback per chunk — the documented chunk law). Measured
+   at the default width: chunk 16 → **+54%** (887 vs 576 tok/s); the `--ssd`
+   spine at chunk 8 → **+139%** (1379 tok/s). Quality-wise a larger chunk is a
+   mini-batch trade-off; the default stays per-byte online.
+
+Snapshot cadence (`--save-every N`) measured **≈ nil average-rate cost** here
+(561 vs ~561 tok/s at the same 8000 tokens with and without cadence 512):
+each boundary pays one synchronous device readback (~1.3 MB fp32 Adam) and
+the artifact I/O runs on a writer thread (prune included), so slow disks no
+longer stall the loop. Snapshots remain opt-in; the final `--save` pair is
+written once, after the loop, on the main thread.
+
 ## Data preparation
 
 Any **non-empty raw byte file** is a valid corpus; teen6 trains on adjacent

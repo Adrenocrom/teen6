@@ -813,6 +813,7 @@ pub fn model_len(params: &Params, exec: &Exec, _eval_meta: &EvalMeta) -> u64 {
     len
 }
 
+#[derive(Clone, Copy)]
 pub struct EvalMeta {
     pub heldout_start: usize,
     pub eval_shift: u32,
