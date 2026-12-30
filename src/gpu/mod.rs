@@ -279,6 +279,22 @@ impl RngPipeline {
         RngPipeline { pipeline, bgl }
     }
 
+    /// Binds the RNG pipeline into an EXISTING compute pass and dispatches
+    /// the window (the caller owns the pass). Used by the deep chunk step,
+    /// which folds the window regeneration in as the pass's FIRST dispatch:
+    /// the chunk pass's implicit inter-dispatch barriers order these rngd
+    /// writes before every k_decode/k_writeback/k_state_wb read.
+    pub fn dispatch_into(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        wgs: u32,
+    ) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(wgs, 1, 1);
+    }
+
     pub fn dispatch(
         &self,
         gpu: &Gpu,

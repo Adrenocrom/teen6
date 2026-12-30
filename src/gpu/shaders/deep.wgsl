@@ -354,6 +354,15 @@ fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+// Workgroup-shared scratch for the widened single-row kernels
+// (k_rmsnorm_fwd / k_final_norm / softmax / bwd_final_norm / bwd_norm):
+// one row reduction per dispatch, one 64-lane workgroup. Tree reductions
+// mirror k_adam_q8's red_m/red_v pattern; red_inv relays lane 0's published
+// inv to every lane (recurrent spine only: the scan head's k_scan_norm is
+// untouched and the scan/ln(2) band holds — see k_scan_norm above).
+var<workgroup> ss_red: array<f32, 64>;
+var<workgroup> red_inv: f32;
+
 @compute @workgroup_size(64)
 fn k_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = lid(gid);
@@ -379,27 +388,60 @@ fn k_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
     acts[uni.off_a_in + act_off(cur_t(), 0u, i)] = v;
 }
 
-@compute @workgroup_size(1)
+// Widened to a 64-lane workgroup (pre-round-5: single-lane serial, the
+// launch-latency bottleneck at every (t, l)): phase 1 is a strided/shared
+// x² sum with the k_adam_q8-style tree reduce (max-only reductions keep
+// values; the + partials here are reordered associativity-wise — lawful,
+// see the k_softmax header note; the reduction is deterministic per shape
+// so resume byte-identity holds), phase 2 is the same
+// strided per-element store loop — identical per-element expressions, no
+// RNG change (the ssd spine's k_bwd_norm input-gradient math is untouched).
+@compute @workgroup_size(64)
 fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if lid(gid) != 0u { return; }
+    let lane = lid(gid);
+    if lane >= 64u { return; } // ahead of every barrier: uniform
     let l = cur_layer();
     let t = cur_t();
-    var ss: f32 = 0.0;
-    for (var i: u32 = 0u; i < uni.n; i++) {
+    var acc: f32 = 0.0;
+    var i: u32 = lane;
+    loop {
+        if i >= uni.n { break; }
         let x = scratch[uni.off_stream + i];
-        ss = ss + x * x;
+        acc = acc + x * x;
+        i = i + 64u;
     }
-    let inv = 1.0 / sqrt(ss / f32(uni.n) + bitcast<f32>(uni.eps));
-    acts2[uni.off_a_inv + t * uni.layers + l] = inv;
+    ss_red[lane] = acc;
+    // Tree reduce: strides stay uniform over all 64 lanes, so every lane
+    // reaches each barrier (`if lane < stride` guards only the update).
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u {
+        let inv = 1.0 / sqrt(ss_red[0] / f32(uni.n) + bitcast<f32>(uni.eps));
+        acts2[uni.off_a_inv + t * uni.layers + l] = inv;
+        red_inv = inv;
+    }
+    workgroupBarrier();
     let ng = layer_tid(l, 5u);
     let ng_base = du(ng, D_SCRATCH_OFF);
-    for (var i: u32 = 0u; i < uni.n; i++) {
+    let inv = red_inv;
+    i = lane;
+    loop {
+        if i >= uni.n { break; }
         let gv = w[ng_base + i];
         let nv = scratch[uni.off_stream + i] * inv * gv;
         scratch[uni.off_normed + i] = nv;
         acts[uni.off_a_normed + act_off(t, l, i)] = nv;
         acts[uni.off_a_in + act_off(t, l, i)] = scratch[uni.off_stream + i];
         acts[uni.off_a_hprev + act_off(t, l, i)] = h_state[l * uni.n + i];
+        i = i + 64u;
     }
 }
 
@@ -443,23 +485,48 @@ fn k_cell_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     acts[uni.off_a_hprev + act_off(t, l, i)] = hp;
 }
 
-@compute @workgroup_size(1)
+// Widened to 64 lanes like k_rmsnorm_fwd (same shared reduction, same
+// expressions; the scan head's k_scan_final_norm keeps its own serial loop).
+@compute @workgroup_size(64)
 fn k_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if lid(gid) != 0u { return; }
+    let lane = lid(gid);
+    if lane >= 64u { return; }
     let t = cur_t();
-    var ss: f32 = 0.0;
-    for (var i: u32 = 0u; i < uni.n; i++) {
+    var acc: f32 = 0.0;
+    var i: u32 = lane;
+    loop {
+        if i >= uni.n { break; }
         let x = scratch[uni.off_stream + i];
-        ss = ss + x * x;
+        acc = acc + x * x;
+        i = i + 64u;
     }
-    let inv = 1.0 / sqrt(ss / f32(uni.n) + bitcast<f32>(uni.eps));
-    acts2[uni.off_a_final_inv + t] = inv;
+    ss_red[lane] = acc;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u {
+        let inv = 1.0 / sqrt(ss_red[0] / f32(uni.n) + bitcast<f32>(uni.eps));
+        acts2[uni.off_a_final_inv + t] = inv;
+        red_inv = inv;
+    }
+    workgroupBarrier();
     let ng = misc[1];
     let ng_base = du(ng, D_SCRATCH_OFF);
-    for (var i: u32 = 0u; i < uni.n; i++) {
+    let inv = red_inv;
+    i = lane;
+    loop {
+        if i >= uni.n { break; }
         let nv = scratch[uni.off_stream + i] * inv * w[ng_base + i];
         scratch[uni.off_final_normed + i] = nv;
         acts2[uni.off_a_final_normed + t * uni.n + i] = nv;
+        i = i + 64u;
     }
 }
 
@@ -480,23 +547,76 @@ fn k_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_buf[uni.off_logits + k] = s;
 }
 
-@compute @workgroup_size(1)
+// Widened to 64 lanes (the pre-round-5 softmax was single-lane over VOCAB
+// = 256, three serial passes): (a) strided max → tree max, (b) strided
+// e-stores + local z sum → tree sum, (c) strided pk/jac/resid/a_resid with
+// the lane whose current k == y writing the CE word. exp/log/max/clamp on
+// each k are per-k pure functions and max is order-insensitive, so mx is
+// bit-identical to the serial walk; the + sums (the z total and the strided
+// lane partials) are REORDERED associativity-wise, which is lawful here —
+// the recurrent-spine intermediates carry no host-parity pin, and the
+// reduction stays deterministic for a fixed shape, so gpu_resume_identity's
+// byte-identity law still bounds both halves of the resume pair identically
+// (and the ssd spine's k_scan_softmax keeps its own serial walks).
+@compute @workgroup_size(64)
 fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if lid(gid) != 0u { return; }
+    let lane = lid(gid);
+    if lane >= 64u { return; }
     let t = cur_t();
+    // (a) strided max over the logits
     var mx: f32 = out_buf[uni.off_logits];
-    for (var k: u32 = 1u; k < VOCAB; k++) {
+    var k: u32 = max(lane, 1u);
+    loop {
+        if k >= VOCAB { break; }
         mx = max(mx, out_buf[uni.off_logits + k]);
+        k = k + 64u;
     }
+    ss_red[lane] = mx;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = max(ss_red[lane], ss_red[lane + stride]);
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u { red_inv = ss_red[0]; }
+    workgroupBarrier();
+    mx = red_inv;
+    // (b) strided exp-stores + local z sum
     var z: f32 = 0.0;
-    for (var k: u32 = 0u; k < VOCAB; k++) {
+    k = lane;
+    loop {
+        if k >= VOCAB { break; }
         let e = exp(out_buf[uni.off_logits + k] - mx);
         out_buf[uni.off_p + k] = e;
         z = z + e;
+        k = k + 64u;
     }
+    ss_red[lane] = z;
+    workgroupBarrier();
+    stride = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    // No second red_inv publish here: the tree's trailing barrier already
+    // made ss_red[0] (the total z) visible to every lane, and reading it
+    // DIRECTLY keeps the (c) CE write into red_inv race-free — a red_inv
+    // read here and the (c) red_inv write would otherwise be two
+    // unsynchronized same-word accesses between the same pair of barriers.
+    z = ss_red[0];
+    // (c) strided pk/jac/resid; the lane whose current k == y writes the CE
     let y = cur_xt1();
-    var ce: f32 = 0.0;
-    for (var k: u32 = 0u; k < VOCAB; k++) {
+    k = lane;
+    loop {
+        if k >= VOCAB { break; }
         let pk = out_buf[uni.off_p + k] / z;
         out_buf[uni.off_p + k] = pk;
         var jac: f32 = 1.0;
@@ -510,10 +630,17 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_buf[uni.off_resid + k] = r;
         acts2[uni.off_a_resid + t * VOCAB + k] = r;
         if k == y {
-            ce = -log(max(pk, 1.17549435e-38));
+            red_inv = -log(max(pk, 1.17549435e-38));
         }
+        k = k + 64u;
     }
-    out_buf[uni.off_ce + t] = ce;
+    // (c)'s stores are in flight when the loop ends; a barrier publishes
+    // red_inv (written by at most one lane, k == y hits exactly one lane's
+    // first iteration) and orders (c) before the lane-0 CE read.
+    workgroupBarrier();
+    if lane == 0u {
+        out_buf[uni.off_ce + t] = red_inv;
+    }
 }
 
 @compute @workgroup_size(64)
@@ -551,26 +678,50 @@ fn k_bwd_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-@compute @workgroup_size(1)
+// Widened to 64 lanes like k_rmsnorm_fwd: strided ssum sum → tree reduce →
+// strided per-i dx/dacts/g stores with the identical expressions (the
+// recurrent head's backward; no scan/ln(2) pin on this recurrent-only order).
+@compute @workgroup_size(64)
 fn k_bwd_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if lid(gid) != 0u { return; }
+    let lane = lid(gid);
+    if lane >= 64u { return; }
     let t = cur_t();
     let l = uni.layers - 1u;
     let inv = acts2[uni.off_a_final_inv + t];
     let ng = misc[1];
     let ng_base = du(ng, D_SCRATCH_OFF);
-    var ssum: f32 = 0.0;
-    for (var j: u32 = 0u; j < uni.n; j++) {
+    var acc: f32 = 0.0;
+    var j: u32 = lane;
+    loop {
+        if j >= uni.n { break; }
         let x = acts[uni.off_a_in + act_off(t, l, j)] + acts[uni.off_a_cell + act_off(t, l, j)];
-        ssum = ssum + scratch[uni.off_d_final + j] * x * w[ng_base + j];
+        acc = acc + scratch[uni.off_d_final + j] * x * w[ng_base + j];
+        j = j + 64u;
     }
+    ss_red[lane] = acc;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u { red_inv = ss_red[0]; }
+    workgroupBarrier();
+    let ssum = red_inv;
     let inv3 = inv * inv * inv;
-    for (var i: u32 = 0u; i < uni.n; i++) {
-        let x = acts[uni.off_a_in + act_off(t, l, i)] + acts[uni.off_a_cell + act_off(t, l, i)];
-        let dx = inv * w[ng_base + i] * scratch[uni.off_d_final + i]
+    j = lane;
+    loop {
+        if j >= uni.n { break; }
+        let x = acts[uni.off_a_in + act_off(t, l, j)] + acts[uni.off_a_cell + act_off(t, l, j)];
+        let dx = inv * w[ng_base + j] * scratch[uni.off_d_final + j]
             - inv3 * x / f32(uni.n) * ssum;
-        dacts[d_stream_at(l, i)] = dx;
-        g[ng_base + i] = g[ng_base + i] + scratch[uni.off_d_final + i] * x * inv;
+        dacts[d_stream_at(l, j)] = dx;
+        g[ng_base + j] = g[ng_base + j] + scratch[uni.off_d_final + j] * x * inv;
+        j = j + 64u;
     }
 }
 
@@ -657,23 +808,48 @@ fn k_bwd_hstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     d_hstate[l * uni.n + j] = d;
 }
 
-@compute @workgroup_size(1)
+// Widened to 64 lanes like k_rmsnorm_fwd: strided ssum sum → tree reduce →
+// strided per-i d_in writes with the identical expressions, including the
+// l==0 embedding-grad write, the l!=0 dacts write and the ssd select() line
+// EXACTLY as before (this kernel is also dispatched by the ssd spine's
+// reverse walk; semantics unchanged, just widened).
+@compute @workgroup_size(64)
 fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if lid(gid) != 0u { return; }
+    let lane = lid(gid);
+    if lane >= 64u { return; }
     let l = cur_layer();
     let t = cur_t();
     let inv = acts2[uni.off_a_inv + t * uni.layers + l];
     let ng = layer_tid(l, 5u);
     let ng_base = du(ng, D_SCRATCH_OFF);
-    var ssum: f32 = 0.0;
-    for (var j: u32 = 0u; j < uni.n; j++) {
+    var acc: f32 = 0.0;
+    var j: u32 = lane;
+    loop {
+        if j >= uni.n { break; }
         let x = acts[uni.off_a_in + act_off(t, l, j)];
-        ssum = ssum + dacts[uni.off_d_normed + j] * x * w[ng_base + j];
+        acc = acc + dacts[uni.off_d_normed + j] * x * w[ng_base + j];
+        j = j + 64u;
     }
+    ss_red[lane] = acc;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u { red_inv = ss_red[0]; }
+    workgroupBarrier();
+    let ssum = red_inv;
     let inv3 = inv * inv * inv;
-    for (var i: u32 = 0u; i < uni.n; i++) {
-        let x = acts[uni.off_a_in + act_off(t, l, i)];
-        let dx = inv * w[ng_base + i] * dacts[uni.off_d_normed + i]
+    j = lane;
+    loop {
+        if j >= uni.n { break; }
+        let x = acts[uni.off_a_in + act_off(t, l, j)];
+        let dx = inv * w[ng_base + j] * dacts[uni.off_d_normed + j]
             - inv3 * x / f32(uni.n) * ssum;
         // The incoming block-output gradient dY: on the ssd spine it is the
         // per-(t,l) stash entry (S-4); on the recurrent spine the shared
@@ -682,16 +858,17 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         // also executes on the ssd path, but its (stale, cross-t) value is
         // discarded; ssd_p selects the TAKEN side, so any edit that flips
         // the carrier order must re-route both spines, not just one.
-        let dy = select(dacts[d_stream_at(l, i)], ssd_ws[ssd_dy_at(t, l, i)], uni.ssd_p != 0u);
+        let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         let d_in = dx + dy;
-        g[ng_base + i] = g[ng_base + i] + dacts[uni.off_d_normed + i] * x * inv;
+        g[ng_base + j] = g[ng_base + j] + dacts[uni.off_d_normed + j] * x * inv;
         if l == 0u {
             let emb = misc[0];
-            let ebase = du(emb, D_SCRATCH_OFF) + i * VOCAB + cur_xt();
+            let ebase = du(emb, D_SCRATCH_OFF) + j * VOCAB + cur_xt();
             g[ebase] = g[ebase] + d_in;
         } else {
-            dacts[d_stream_at(l - 1u, i)] = d_in;
+            dacts[d_stream_at(l - 1u, j)] = d_in;
         }
+        j = j + 64u;
     }
 }
 
@@ -879,21 +1056,31 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rung = du(tid, D_RUNG);
     let base = du(tid, D_SCRATCH_OFF) + r * cols;
     if rung == 0u {
+        // draw_cursor batching (round-5): the SR draw consumption itself is
+        // word-for-word unchanged (one rngd[base+j] word per element, the
+        // draws_f16 predicate identical); only the cursor bump is batched —
+        // cnt accumulates exactly where the per-element atomicAdd fired, and
+        // the single per-row add lands the same total (integer add is
+        // order-insensitive; the pre-round-5 law held one atomic per SR'd
+        // element on the single hot word draw_cursor[0]).
+        var cnt: u32 = 0u;
         for (var j: u32 = 0u; j < cols; j++) {
             let wv = w[base + j];
             let bits = bitcast<u32>(wv);
             let draw = rngd[base + j];
             if draws_f16(bits) {
-                atomicAdd(&draw_cursor[0], 1u);
+                cnt = cnt + 1u;
             }
             let code = sr_decompose_f32(bits, draw) & 0xFFFFu;
             store_code_f16(tid, r, j, code);
         }
+        atomicAdd(&draw_cursor[0], cnt);
         return;
     }
     if rung == 1u {
         let nslab = du(tid, D_NSLAB);
         let slab = du(tid, D_SLAB);
+        var cnt: u32 = 0u;
         for (var s: u32 = 0u; s < nslab; s++) {
             let lo = s * slab;
             let hi = min(lo + slab, cols);
@@ -905,6 +1092,7 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
             store_alpha_byte(tid, r, s, a_enc);
             let af = bitcast<f32>(e4m3_decode_byte(a_enc));
             if af == 0.0 {
+                // alpha floored to 0: no dequantize path, no draw consumed
                 for (var j = lo; j < hi; j++) {
                     set_code_i8_trit(tid, r, j, 0i);
                 }
@@ -917,7 +1105,7 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if frac < 0.0 { frac = 0.0; }
                     if frac > 0.9999999 { frac = 0.9999999; }
                     let draw = rngd[base + j];
-                    atomicAdd(&draw_cursor[0], 1u);
+                    cnt = cnt + 1u;
                     var up: i32 = 0;
                     if f32(draw >> 8) * 5.960464477539063e-08 < frac { up = 1; }
                     var cc = i32(nn) + up;
@@ -927,8 +1115,13 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
         }
+        atomicAdd(&draw_cursor[0], cnt);
         return;
     }
+    // Rung-2 tail (trit rows consume NO rng draws — the alpha is the
+    // deterministic Kahan mean of the nonzero magnitudes; the pre-round-5
+    // kernel had no cursor bump on this rung and this rewrite keeps it
+    // that way, so cnt would always be 0 here and is simply not kept).
     let nslab = du(tid, D_NSLAB);
     let slab = du(tid, D_SLAB);
     for (var s: u32 = 0u; s < nslab; s++) {
@@ -981,13 +1174,18 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
     if uni.state_rung == 0u { return; }
     let sw = uni.ssd_sw;
     let base_state = uni.rng_state_base + l * sw;
+    // draw_cursor batching (round-5): cnt accumulates exactly where the
+    // per-element atomicAdd fired; the single per-layer add at the end of
+    // the lane's work lands the same total (integer add is order-insensitive).
+    // No barriers here, so the early rung/layers returns stay lawful.
+    var cnt: u32 = 0u;
     if uni.state_rung == 1u {
         for (var i: u32 = 0u; i < sw; i++) {
             let v = h_state[l * sw + i];
             let bits = bitcast<u32>(v);
             let draw = rngd[base_state + i];
             if draws_f16(bits) {
-                atomicAdd(&draw_cursor[0], 1u);
+                cnt = cnt + 1u;
             }
             let code = sr_decompose_f32(bits, draw) & 0xFFFFu;
             let byteoff = l * uni.hq_stride + 2u * i;
@@ -996,6 +1194,7 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
             atomicAnd(&hq[widx], ~(0xFFFFu << shift));
             atomicOr(&hq[widx], code << shift);
         }
+        atomicAdd(&draw_cursor[0], cnt);
         return;
     }
     let ns = (sw + 63u) / 64u;
@@ -1026,7 +1225,7 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if frac < 0.0 { frac = 0.0; }
                 if frac > 0.9999999 { frac = 0.9999999; }
                 let draw = rngd[base_state + k];
-                atomicAdd(&draw_cursor[0], 1u);
+                cnt = cnt + 1u;
                 var up: i32 = 0;
                 if f32(draw >> 8) * 5.960464477539063e-08 < frac { up = 1; }
                 c = i32(nn) + up;
@@ -1040,6 +1239,7 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
             atomicOr(&hq[cwidx], (u32(c) & 0xFFu) << csh);
         }
     }
+    atomicAdd(&draw_cursor[0], cnt);
 }
 
 fn scan_ds_dq(r: f32, cand: f32, gate: f32, hp: f32) -> vec2<f32> {
@@ -1048,6 +1248,46 @@ fn scan_ds_dq(r: f32, cand: f32, gate: f32, hp: f32) -> vec2<f32> {
     let ds = dc * bitcast<f32>(uni.gamma) * (1.0 - cand * cand);
     let dq = dg * gate * (1.0 - gate);
     return vec2<f32>(ds, dq);
+}
+
+// Bit-exactness note (round-5, law 4): the (ds, dq) cache below stores the
+// values the three legacy readers recomputed — k_scan_bwd_dnorm per (lane,
+// j), k_scan_grads and k_scan_grad_bias per (lane, t) — from scan_ds_dq
+// called with the SAME arguments (r = scan_src[2·(k·n+i)+1] with
+// k = chunk-1-t, and cand/gate/hp from the emitted a_cand/a_gate/a_hprev
+// acts). f32 is deterministic, so every cached word equals the value the
+// recomputation produced; the downstream f32 sums are unchanged and
+// bit-exactness holds (pinned by the bwd-order tests and gpu_scan_smoke).
+// The cache lives in the grown ping-pong buffers' upper half, word offset
+// 2·chunk·n .. 4·chunk·n, of whichever scan buffer is bound at binding 25:
+// every ping-pong chain access (k_scan_coeffs/step/emit, k_scan_bwd_init,
+// k_ssd_scan_init/step/emit) indexes index = 2·(t·n+i) < 2·chunk·n, so the
+// two regions never collide, and uni carries no scan-buffer-size field (the
+// addressing is absolute).
+fn cache_ds_dq_at(t: u32, j: u32) -> u32 {
+    return 2u * uni.chunk * uni.n + 2u * (t * uni.n + j);
+}
+
+// One lane per (t, i): computes the layer's (ds, dq) pair once and stages it
+// into the cache half of the scan_src buffer (binding 25, current bg).
+// Dispatched with the same bg_cur as k_scan_bwd_dnorm, immediately after the
+// reversed scan-step chain and before dnorm (see step_chunk_scan).
+@compute @workgroup_size(64)
+fn k_scan_ds_dq_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[1];
+    let k = uni.chunk - 1u - t;
+    let r = scan_src[2u * (k * uni.n + i) + 1u];
+    let cand = acts[uni.off_a_cand + act_off(t, l, i)];
+    let gate = acts[uni.off_a_gate + act_off(t, l, i)];
+    let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
+    let dsdq = scan_ds_dq(r, cand, gate, hp);
+    let base = cache_ds_dq_at(t, i);
+    scan_src[base] = dsdq.x;
+    scan_src[base + 1u] = dsdq.y;
 }
 
 @compute @workgroup_size(64)
@@ -1371,20 +1611,22 @@ fn k_scan_bwd_dnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lane / uni.n;
     let i = lane % uni.n;
     let l = cur[1];
-    let k = uni.chunk - 1u - t;
-    let r = scan_src[2u * (k * uni.n + i) + 1u];
+    // The seed read survives only for the t==0 boundary carry below
+    // (d_hstate = r · (1 − gate_0)); the ds/dq chain reads went to the cache.
+    let r = scan_src[2u * ((uni.chunk - 1u - t) * uni.n + i) + 1u];
     let in_c = layer_tid(l, 0u);
     let in_g = layer_tid(l, 1u);
     let ic = du(in_c, D_SCRATCH_OFF);
     let ig = du(in_g, D_SCRATCH_OFF);
     var du_i: f32 = 0.0;
+    // Round-5: the per-j (ds, dq) pairs come from the k_scan_ds_dq_cache
+    // staging (the values this loop recomputed per (lane, j) before — ~2·c²·n
+    // redundant f32 chains removed; the cache is the same-expression product,
+    // so every cached word is bit-identical to what the recompute produced).
     for (var j: u32 = 0u; j < uni.n; j++) {
-        let rj = scan_src[2u * (k * uni.n + j) + 1u];
-        let cj = acts[uni.off_a_cand + act_off(t, l, j)];
-        let gj = acts[uni.off_a_gate + act_off(t, l, j)];
-        let hpj = acts[uni.off_a_hprev + act_off(t, l, j)];
-        let djdq = scan_ds_dq(rj, cj, gj, hpj);
-        du_i = du_i + w[ic + j * uni.n + i] * djdq.x + w[ig + j * uni.n + i] * djdq.y;
+        let ds_j = scan_src[cache_ds_dq_at(t, j)];
+        let dq_j = scan_src[cache_ds_dq_at(t, j) + 1u];
+        du_i = du_i + w[ic + j * uni.n + i] * ds_j + w[ig + j * uni.n + i] * dq_j;
     }
     scan_dst[2u * (t * uni.n + i)] = du_i;
     if t == 0u {
@@ -1429,16 +1671,16 @@ fn k_scan_grads(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ig = du(in_g, D_SCRATCH_OFF);
     var acc_c: f32 = 0.0;
     var acc_g: f32 = 0.0;
+    // Round-5: (ds, dq) for the lane's i come from the k_scan_ds_dq_cache
+    // staging (the t-loop recomputed exactly these per (i, j) lane before —
+    // ~2·n³ scan_ds_dq chain evaluations removed; same expression ⇒ the same
+    // f32 words, so acc_c/acc_g keep their bit-exact per-t order, law 4).
     for (var t: u32 = 0u; t < uni.chunk; t++) {
-        let k = uni.chunk - 1u - t;
-        let r = scan_src[2u * (k * uni.n + i) + 1u];
-        let cand = acts[uni.off_a_cand + act_off(t, l, i)];
-        let gate = acts[uni.off_a_gate + act_off(t, l, i)];
-        let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
-        let dsdq = scan_ds_dq(r, cand, gate, hp);
+        let ds_i = scan_src[cache_ds_dq_at(t, i)];
+        let dq_i = scan_src[cache_ds_dq_at(t, i) + 1u];
         let nv = acts[uni.off_a_normed + act_off(t, l, j)];
-        acc_c = acc_c + dsdq.x * nv;
-        acc_g = acc_g + dsdq.y * nv;
+        acc_c = acc_c + ds_i * nv;
+        acc_g = acc_g + dq_i * nv;
     }
     g[ic + i * uni.n + j] = g[ic + i * uni.n + j] + acc_c;
     g[ig + i * uni.n + j] = g[ig + i * uni.n + j] + acc_g;
@@ -1451,14 +1693,13 @@ fn k_scan_grad_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[1];
     let bt = layer_tid(l, 4u);
     var acc: f32 = 0.0;
+    // Round-5: (ds, dq) for the lane's i from the k_scan_ds_dq_cache staging
+    // (same-expression product; the per-t recompute is gone, the exact f32
+    // accumulation order stays).
     for (var t: u32 = 0u; t < uni.chunk; t++) {
-        let k = uni.chunk - 1u - t;
-        let r = scan_src[2u * (k * uni.n + i) + 1u];
-        let cand = acts[uni.off_a_cand + act_off(t, l, i)];
-        let gate = acts[uni.off_a_gate + act_off(t, l, i)];
-        let hp = acts[uni.off_a_hprev + act_off(t, l, i)];
-        let dsdq = scan_ds_dq(r, cand, gate, hp);
-        acc = acc + dsdq.x + dsdq.y;
+        let ds_i = scan_src[cache_ds_dq_at(t, i)];
+        let dq_i = scan_src[cache_ds_dq_at(t, i) + 1u];
+        acc = acc + ds_i + dq_i;
     }
     g[du(bt, D_SCRATCH_OFF) + i] = g[du(bt, D_SCRATCH_OFF) + i] + acc;
 }

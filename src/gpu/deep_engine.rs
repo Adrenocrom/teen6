@@ -21,7 +21,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 72] = [
+    pub const ENTRY_POINTS: [&'static str; 73] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -65,6 +65,7 @@ impl DeepPipelines {
         "k_scan_grad_bout",
         "k_scan_bwd_init",
         "k_scan_bwd_dnorm",
+        "k_scan_ds_dq_cache",
         "k_scan_bwd_norm",
         "k_scan_grads",
         "k_scan_grad_bias",
@@ -280,6 +281,17 @@ pub struct DeepGpuEngine {
     bind_group: wgpu::BindGroup,
     bind_group_swap: wgpu::BindGroup,
     rng_pipe: RngPipeline,
+    // ---- persistent RNG-window session (round-5): instead of allocating a
+    // fresh key buffer (64 B), uniform (16 B), bind group, encoder and
+    // submit PER CHUNK (RngPipeline::dispatch), the session is created once
+    // in new() and each chunk only rewrites the 16-byte uniform and folds
+    // the ChaCha8 mirror dispatch into the chunk's own compute pass (the
+    // pass's implicit inter-dispatch barriers order the rngd writes before
+    // every later read). 3 submits/chunk → 2.
+    rng_key_buf: wgpu::Buffer,
+    rng_uni_buf: wgpu::Buffer,
+    rng_bg: wgpu::BindGroup,
+    rng_wgs: u32,
 }
 
 /// Per-layer recurrent-state word count: n on the minGRU spines, p·n on the
@@ -572,9 +584,14 @@ impl DeepGpuEngine {
         let (scan_words, aux_words) = if scan || ssd {
             // Both chunk-parallel spines run the shared scan head/backward
             // kernels: aux carries the residual stream (t·n) plus the logits
-            // (t·VOCAB), scan0/scan1 the coefficient pairs (S-2); the
-            // recurrent spine dispatches neither.
-            (2 * chunk * n, chunk * n + chunk * VOCAB)
+            // (t·VOCAB), scan0/scan1 the coefficient pairs (S-2). Round-5:
+            // the buffers are doubled to 4·chunk·n — the upper half at word
+            // offset 2·chunk·n holds the per-(t,i) (ds, dq) cache the
+            // k_scan_bwd_dnorm / k_scan_grads / k_scan_grad_bias readers
+            // consume (see deep.wgsl's cache-aliasing note: every
+            // ping-pong/ssd access stays < 2·chunk·n, so the two regions
+            // never collide).
+            (4 * chunk * n, chunk * n + chunk * VOCAB)
         } else {
             (1, 1)
         };
@@ -664,6 +681,33 @@ impl DeepGpuEngine {
             &b_ssd_ws,
         ];
         let bind_group_swap = pipes.bind_group(&gpu, &bufs_swap, &b_uni);
+        // Persistent RNG-window session (round-5): the bind-group entry
+        // types mirror RngPipeline::new's BGL exactly (word 0 = a 64-byte
+        // read-only key storage, 1 = the b_rngd mirror, 2 = a 16-byte
+        // uniform) and are created once; only the 16-byte window uniform is
+        // rewritten per chunk (prep_rng_window). The key buffer starts
+        // zeroed — ge.write_key_into_session() (below) fills it from the
+        // constructed engine's live key before the first chunk.
+        let rng_key_buf = gpu.words_buffer(&vec![0u32; 16], "d.rng_session.key");
+        let rng_uni_buf = gpu.uniform_words_buffer(&[0u32; 4], "d.rng_session.uni");
+        let rng_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("d.rng_session.bg"),
+            layout: &rng_pipe.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: rng_key_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b_rngd.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: rng_uni_buf.as_entire_binding(),
+                },
+            ],
+        });
         let mut ge = DeepGpuEngine {
             gpu,
             pipes,
@@ -698,6 +742,10 @@ impl DeepGpuEngine {
             b_scan1,
             b_aux,
             b_ssd_ws,
+            rng_key_buf,
+            rng_uni_buf,
+            rng_bg,
+            rng_wgs: 1,
             n,
             layers,
             chunk,
@@ -726,17 +774,46 @@ impl DeepGpuEngine {
             .restore_from(rng.key_snapshot(), rng.counter(), rng.buf_pos());
         ge.key = ge.rng.key_snapshot();
         ge.stream_pos = ge.rng.true_draws();
-        ge.sync_rng_mirror();
+        // Seed the session's key buffer once (the exact bytes
+        // RngPipeline::dispatch's per-call key_buf build used: kb[..8] =
+        // key, trailing 8 zero words) and prep the first chunk's window.
+        ge.write_key_into_session();
+        ge.prep_rng_window();
         ge
     }
 
-    fn sync_rng_mirror(&self) {
+    /// Pushes the engine's live key into the persistent session's key buffer
+    /// (16 words: the 8 key words then 8 zero words, as the ChaCha8 kernel's
+    /// KeyBuf vec4 layout expects).
+    fn write_key_into_session(&self) {
+        let mut kb = [0u32; 16];
+        kb[..8].copy_from_slice(&self.key);
+        self.gpu
+            .queue
+            .write_buffer(&self.rng_key_buf, 0, &bytewise(&kb));
+    }
+
+    /// prep_rng_window (round-5): rewrites the 16-byte window uniform —
+    /// cap/nblocks/draw_start/win/s exactly as the old sync_rng_mirror
+    /// formulas — and remembers the dispatch span. NON-SUBMITTING: the
+    /// chunk pass's FIRST dispatch (rng_pipe.dispatch_into, see the step
+    /// methods) consumes the window (3 submits/chunk → 2, and zero
+    /// per-chunk buffer/bind-group reallocations).
+    fn prep_rng_window(&mut self) {
         let cap = self.rng_cap();
         let nblocks = cap.div_ceil(16);
         let draw_start = self.rng.true_draws();
         let win = (u64::from(nblocks) * 16).min(cap);
-        self.rng_pipe
-            .dispatch(&self.gpu, &self.key, draw_start, win as u32, &self.b_rngd);
+        crate::gpu::util::ensure_stream_window(draw_start, win);
+        // verbatim RngPipeline::dispatch: nblocks.div_ceil(16) under the
+        // device's max_compute_workgroups_per_dimension, clamped ≥ 1.
+        let m = self.gpu.device.limits().max_compute_workgroups_per_dimension as u64;
+        let s: u32 = m.min(u64::from(nblocks).div_ceil(16)).max(1) as u32;
+        let ub = [draw_start as u32, win as u32, s, 0u32]; // uni.w2 = s (the SLICE-SPAN law)
+        self.gpu
+            .queue
+            .write_buffer(&self.rng_uni_buf, 0, &bytewise(&ub));
+        self.rng_wgs = s;
     }
 
     pub fn set_rng_mirror(&mut self, key: [u32; 8], stream_pos: u64) {
@@ -744,7 +821,8 @@ impl DeepGpuEngine {
         self.stream_pos = stream_pos;
         self.rng = ChaCha8::new(key, 0);
         self.rng.skip_words(stream_pos);
-        self.sync_rng_mirror();
+        self.write_key_into_session();
+        self.prep_rng_window();
     }
 
     pub fn rng_true_draws(&self) -> u64 {
@@ -771,7 +849,7 @@ impl DeepGpuEngine {
         let update_index = self.updates;
         let cap = self.rng_cap();
         crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
-        self.sync_rng_mirror();
+        self.prep_rng_window();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
             let b = t * STEP_WORDS;
@@ -797,6 +875,12 @@ impl DeepGpuEngine {
                 label: Some("deep.chunk.pass"),
                 timestamp_writes: None,
             });
+            // Fold the RNG-window regeneration into the main pass (round-5,
+            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
+            // window into b_rngd; the pass's implicit inter-dispatch
+            // barriers order these writes before every consumer
+            // (k_decode / k_writeback / k_state_wb).
+            self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
@@ -809,14 +893,14 @@ impl DeepGpuEngine {
                     .dispatch(&mut pass, bg, "k_embed", self.n as u32, 64);
                 for _ in 0..self.layers {
                     self.pipes.dispatch(&mut pass, bg, "k_set_layer_fwd", 1, 1);
-                    self.pipes.dispatch(&mut pass, bg, "k_rmsnorm_fwd", 1, 1);
+                    self.pipes.dispatch(&mut pass, bg, "k_rmsnorm_fwd", self.n as u32, 64);
                     self.pipes
                         .dispatch(&mut pass, bg, "k_cell_fwd", self.n as u32, 64);
                 }
-                self.pipes.dispatch(&mut pass, bg, "k_final_norm", 1, 1);
+                self.pipes.dispatch(&mut pass, bg, "k_final_norm", self.n as u32, 64);
                 self.pipes
                     .dispatch(&mut pass, bg, "k_logits", VOCAB as u32, 64);
-                self.pipes.dispatch(&mut pass, bg, "k_softmax", 1, 1);
+                self.pipes.dispatch(&mut pass, bg, "k_softmax", VOCAB as u32, 64);
             }
             self.pipes.dispatch(&mut pass, bg, "k_init_bwd", 1, 1);
             for _ in 0..c {
@@ -830,7 +914,8 @@ impl DeepGpuEngine {
                     (self.n as u32).max(VOCAB as u32),
                     64,
                 );
-                self.pipes.dispatch(&mut pass, bg, "k_bwd_final_norm", 1, 1);
+                self.pipes
+                    .dispatch(&mut pass, bg, "k_bwd_final_norm", self.n as u32, 64);
                 for _ in 0..self.layers {
                     self.pipes.dispatch(&mut pass, bg, "k_set_layer_bwd", 1, 1);
                     self.pipes
@@ -841,7 +926,8 @@ impl DeepGpuEngine {
                         .dispatch(&mut pass, bg, "k_bwd_dnorm", self.n as u32, 64);
                     self.pipes
                         .dispatch(&mut pass, bg, "k_bwd_hstate", self.n as u32, 64);
-                    self.pipes.dispatch(&mut pass, bg, "k_bwd_norm", 1, 1);
+                    self.pipes
+                        .dispatch(&mut pass, bg, "k_bwd_norm", self.n as u32, 64);
                 }
             }
             if self.adam_format == AdamFormat::Int8 {
@@ -884,7 +970,7 @@ impl DeepGpuEngine {
         let update_index = self.updates;
         let cap = self.rng_cap();
         crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
-        self.sync_rng_mirror();
+        self.prep_rng_window();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
             let b = t * STEP_WORDS;
@@ -917,6 +1003,12 @@ impl DeepGpuEngine {
                 label: Some("deep.scan.chunk.pass"),
                 timestamp_writes: None,
             });
+            // Fold the RNG-window regeneration into the main pass (round-5,
+            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
+            // window into b_rngd; the pass's implicit inter-dispatch
+            // barriers order these writes before every consumer
+            // (k_decode / k_writeback / k_state_wb).
+            self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
@@ -975,6 +1067,13 @@ impl DeepGpuEngine {
                     swapped = !swapped;
                 }
                 let bg_cur = if swapped { bg1 } else { bg0 };
+                // The ds/dq cache must be staged from the CURRENT bg (the
+                // same bg_cur dnorm reads): after the last k_scan_step swap
+                // the final coefficients live in bg_cur-bound scan buffer,
+                // and the cache must ride the SAME buffer or dnorm would
+                // read a half-empty cache across the cross-boundary barrier.
+                self.pipes
+                    .dispatch(&mut pass, bg_cur, "k_scan_ds_dq_cache", c_u * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg_cur, "k_scan_bwd_dnorm", c_u * n, 64);
                 self.pipes
@@ -1033,7 +1132,7 @@ impl DeepGpuEngine {
         let update_index = self.updates;
         let cap = self.rng_cap();
         crate::gpu::util::ensure_stream_window(self.rng.true_draws(), cap);
-        self.sync_rng_mirror();
+        self.prep_rng_window();
         let mut step_words = vec![0u32; c * STEP_WORDS];
         for (t, &(x_t, x_t1)) in xys.iter().enumerate() {
             let b = t * STEP_WORDS;
@@ -1068,6 +1167,12 @@ impl DeepGpuEngine {
                 label: Some("deep.ssd.chunk.pass"),
                 timestamp_writes: None,
             });
+            // Fold the RNG-window regeneration into the main pass (round-5,
+            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
+            // window into b_rngd; the pass's implicit inter-dispatch
+            // barriers order these writes before every consumer
+            // (k_decode / k_writeback / k_state_wb).
+            self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
@@ -1145,7 +1250,13 @@ impl DeepGpuEngine {
                         .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n, 64);
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", n, 64);
-                    self.pipes.dispatch(&mut pass, bg0, "k_bwd_norm", 1, 1);
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_bwd_norm",
+                        self.n as u32,
+                        64,
+                    );
                     if li < self.layers - 1 {
                         // li = 0 walks layer L-1 (its head dY is already in
                         // the stash); every walked layer l ≥ 1 leaves

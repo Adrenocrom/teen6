@@ -116,8 +116,12 @@ fn deep_pregate(
     if scan || ssd {
         // Both chunk-parallel spines allocate and drive the shared scan head
         // kernels, so the u32-offset and max_buffer_size gates cover them
-        // identically (S-2/S-7).
-        let scan_words = 2u64
+        // identically (S-2/S-7). Round-5: the ping-pong buffers now carry the
+        // ds/dq cache in their upper half (4·chunk·n words total: the
+        // coefficient pair at 2·(t·n+i) and the pair at
+        // 2·chunk·n + 2·(t·n+i); every chain access stays < 2·chunk·n, so
+        // the cache half never aliases the ping-pong).
+        let scan_words = 4u64
             .checked_mul(chunk as u64)
             .and_then(|v| v.checked_mul(nh as u64))
             .unwrap_or(u64::MAX);
