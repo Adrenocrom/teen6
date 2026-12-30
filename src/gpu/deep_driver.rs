@@ -14,11 +14,51 @@ use crate::model::{
 use crate::state_matter::StateMatter;
 use crate::u::{ChaCha8, SplitMix64};
 
+use std::io::Write as _;
+
 #[doc(hidden)]
 pub fn adam_state_buffer_bytes(fmt: AdamFormat, pc: u64) -> u64 {
     match fmt {
         AdamFormat::Fp32 => pc.saturating_mul(4),
         AdamFormat::Int8 => pc.div_ceil(ADAM_Q8_BLOCK as u64).saturating_mul(68),
+    }
+}
+
+/// Round-6 SIDE-CAR STREAMING: the streaming twin of `write_atomic` (whose
+/// temp+fsync+rename+parent-fsync protocol this mirrors byte-for-byte) for
+/// a sidecar serialized ON THE FLY via `write_bytes` (e.g.
+/// `crate::opt_ckpt::save_moments_to`): the temp file is created and
+/// written incrementally (BufWriter; the sidecar never materializes as a
+/// whole Vec), then fsync + rename + parent-dir fsync. On any error the
+/// temp file is removed before returning. Private to the driver: the
+/// savefile (.bin) path stays on the original write_atomic, out of scope.
+fn write_atomic_stream(
+    path: &std::path::Path,
+    write_bytes: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    let write = || -> std::io::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        {
+            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, &f);
+            write_bytes(&mut bw)?;
+            bw.flush()?;
+        }
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    match write() {
+        Ok(()) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 
@@ -580,6 +620,10 @@ pub fn train_stream_gpu_deep(
     let mut rate_seeded = false;
 
     while t < target {
+        // Round-6 deferral: make ge.rng_true_draws() (and the reseat gate
+        // below) see the PREVIOUS chunk's draw consumption before anything
+        // else of this chunk happens. Idempotent.
+        ge.sync_rng_bookkeeping();
         let want = chunk.min((target - t) as usize);
         let xys: Vec<(u8, u8)> = (0..want)
             .map(|i| {
@@ -599,16 +643,22 @@ pub fn train_stream_gpu_deep(
         {
             ge.set_rng_mirror(key, pos);
         }
-        let ces = ge.step_chunk(&xys, eta_step, eta_out_factor, softcap, t + want as u64);
-        for ce in ces {
-            online_sum += ce as f64;
+        // Round-6 deferral: this is the PREVIOUS chunk's CEs (drained at
+        // this chunk's entry sync). The per-token EMA/online body is
+        // applied to the same values in the same order as the same-chunk
+        // accounting did — one chunk later in wall-clock time. The value
+        // never survives past the iteration (the post-loop drain uses
+        // take_chunk_ces, not prev_ces).
+        let prev_ces = ge.step_chunk(&xys, eta_step, eta_out_factor, softcap, t + want as u64);
+        for ce in prev_ces.iter() {
+            online_sum += *ce as f64;
             online_n += 1;
             ce_ema = if ce_ema.is_nan() {
-                ce
+                *ce
             } else {
-                CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce
+                CE_DECAY * ce_ema + (1.0 - CE_DECAY) * *ce
             };
-            last_ce = ce;
+            last_ce = *ce;
         }
         t += want as u64;
         let tokens_now = t;
@@ -647,18 +697,28 @@ pub fn train_stream_gpu_deep(
                 match write_atomic(std::path::Path::new(&snap_path), &bytes) {
                     Ok(()) => {
                         let opt_path = format!("{snap_path}.opt");
-                        let opt_bytes = crate::opt_ckpt::save_moments(
-                            tokens_now,
-                            budget_eff,
-                            p_f.nh,
-                            p_f.slab,
-                            &adam,
-                            ge.key,
-                            ge.stream_pos,
-                            ge.updates,
-                            chunk as u64,
+                        // Round-6 SIDE-CAR STREAMING: the sidecar is
+                        // serialized straight into the temp file and
+                        // renamed — same bytes as save_moments (the same
+                        // save*_to cores), never materialized as a Vec.
+                        let opt_res = write_atomic_stream(
+                            std::path::Path::new(&opt_path),
+                            |sw| {
+                                crate::opt_ckpt::save_moments_to(
+                                    sw,
+                                    tokens_now,
+                                    budget_eff,
+                                    p_f.nh,
+                                    p_f.slab,
+                                    &adam,
+                                    ge.key,
+                                    ge.stream_pos,
+                                    ge.updates,
+                                    chunk as u64,
+                                )
+                            },
                         );
-                        if let Err(e) = write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
+                        if let Err(e) = opt_res {
                             eprintln!("snapshot sidecar write failed at {tokens_now}: {e}");
                         }
                         prune_snapshots(base, cfg.keep_snapshots);
@@ -670,24 +730,46 @@ pub fn train_stream_gpu_deep(
     }
 
     eprintln!();
+    // Round-6 deferral: the FINAL chunk's CEs + bookkeeping were consumed at
+    // no chunk entry (the loop just ended) — drain them here so the final
+    // sync_to_host sees a clean engine and the final report includes the
+    // last chunk's CE accounting. last_ce is intentionally not updated:
+    // its only reader (the in-loop progress tick) is gone, so the store
+    // would be provably dead here (rustc agrees: unused_assignments).
+    ge.sync_rng_bookkeeping();
+    for ce in ge.take_chunk_ces() {
+        online_sum += ce as f64;
+        online_n += 1;
+        ce_ema = if ce_ema.is_nan() {
+            ce
+        } else {
+            CE_DECAY * ce_ema + (1.0 - CE_DECAY) * ce
+        };
+    }
     let (params_f, mut exec_f) = ge.sync_to_host(&mut adam);
     exec_f.n_tokens = target;
     if let Some(path) = save_path.as_ref() {
         let bytes = crate::savefile::save(&params_f, &exec_f, &provenance);
         write_atomic(std::path::Path::new(path), &bytes).map_err(TrainFail::Io)?;
         let opt_path = format!("{path}.opt");
-        let opt_bytes = crate::opt_ckpt::save_moments(
-            target,
-            budget_eff,
-            params_f.nh,
-            params_f.slab,
-            &adam,
-            ge.key,
-            ge.stream_pos,
-            ge.updates,
-            chunk as u64,
-        );
-        if let Err(e) = write_atomic(std::path::Path::new(&opt_path), &opt_bytes) {
+        // Round-6 SIDE-CAR STREAMING: final sidecar straight into the temp
+        // file, same bytes as save_moments (the same save*_to cores). A
+        // failed final write still surfaces the on-disk-pair-broken error.
+        let opt_res = write_atomic_stream(std::path::Path::new(&opt_path), |sw| {
+            crate::opt_ckpt::save_moments_to(
+                sw,
+                target,
+                budget_eff,
+                params_f.nh,
+                params_f.slab,
+                &adam,
+                ge.key,
+                ge.stream_pos,
+                ge.updates,
+                chunk as u64,
+            )
+        });
+        if let Err(e) = opt_res {
             return Err(TrainFail::Load(format!(
                 "final sidecar write failed after the savefile landed (on-disk pair broken): {e}"
             )));

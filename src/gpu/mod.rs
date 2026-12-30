@@ -17,11 +17,39 @@ pub mod shaders {
 
 use wgpu::util::DeviceExt;
 
+/// Round-6 DEFERRED READBACK ("next-chunk-entry consumption"): one
+/// copy_buffer_to_buffer recorded into the CALLER's command encoder (it
+/// rides inside the chunk's own submission, ordered after the compute
+/// pass) and consumed at flush time. `src` is kept in the record —
+/// unread at flush, but it pins the source buffer's lifetime until the
+/// mapped drain and documents the copy's exact provenance.
+struct DeferredRecord {
+    #[allow(dead_code)] // contract/diagnostic only (see struct doc)
+    src: wgpu::Buffer,
+    #[allow(dead_code)] // provenance record; unread at flush (see struct doc)
+    src_word_off: u64,
+    words: usize,
+    slot_word_base: usize,
+}
+
+/// A chunk's full deferred readback slab: contiguous staging slots in
+/// record order, size-checked against the persistent staging buffer at
+/// defer time.
+struct PendingSlab {
+    slab_bytes: u64,
+    records: Vec<DeferredRecord>,
+}
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: String,
     staging: std::sync::Mutex<Option<wgpu::Buffer>>,
+    /// Pending deferred readback (Gpu::defer_copy → Gpu::flush_deferred).
+    /// The staging map is armed ONLY at flush; between defer and flush the
+    /// staging buffer stays unmapped, so Gpu::read_ranges refuses to run
+    /// while this is Some (see its leading guard).
+    pending: std::sync::Mutex<Option<PendingSlab>>,
 }
 
 impl Gpu {
@@ -77,6 +105,7 @@ impl Gpu {
             queue,
             info,
             staging: std::sync::Mutex::new(None),
+            pending: std::sync::Mutex::new(None),
         })
     }
 
@@ -86,6 +115,147 @@ impl Gpu {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
         bytes
+    }
+
+    /// Whether a deferred readback slab is awaiting its flush. A pending
+    /// slab has NOT armed any staging map (the map happens at flush), but
+    /// it does own staging slots, so read_ranges must refuse to run while
+    /// this is true.
+    pub fn has_deferred(&self) -> bool {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.is_some()
+    }
+
+    /// Round-6 deferred readback, defer half: record one
+    /// `copy_buffer_to_buffer` into the CALLER's encoder (src_word_off is a
+    /// WORD offset; the copy lands at slot_word_base in the persistent
+    /// staging buffer). The copy rides inside the chunk's own submission,
+    /// ordered after its compute pass, so no separate readback encoder or
+    /// second submit is needed. The staging map is armed only at
+    /// flush_deferred. Fail-fast (panic) on any staging-cap overflow —
+    /// the READBACK_CHUNK_WORDS slab law must hold even under deferral.
+    pub fn defer_copy(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        src_word_off: u64,
+        words: usize,
+    ) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slab = pending.get_or_insert_with(|| PendingSlab {
+            slab_bytes: 0,
+            records: Vec::new(),
+        });
+        if slab.records.is_empty() {
+            debug_assert!(
+                slab.slab_bytes == 0,
+                "gpu: deferred slab with slab_bytes but no records"
+            );
+        }
+        let total_words: usize = slab
+            .records
+            .iter()
+            .map(|r| r.words)
+            .sum::<usize>()
+            .checked_add(words)
+            .expect("gpu: deferred readback word count overflows usize");
+        if total_words > Self::STAGING_CAP_WORDS {
+            panic!(
+                "gpu: deferred readback {} words exceeds the staging cap \
+                 {} words (READBACK_CHUNK_WORDS law)",
+                total_words,
+                Self::STAGING_CAP_WORDS
+            );
+        }
+        let slot_word_base = (slab.slab_bytes / 4) as usize;
+        let staging = self.staging_ref();
+        enc.copy_buffer_to_buffer(
+            src,
+            src_word_off * 4,
+            &staging,
+            (slot_word_base * 4) as u64,
+            (words as u64) * 4,
+        );
+        slab.slab_bytes += (words as u64) * 4;
+        slab.records.push(DeferredRecord {
+            src: src.clone(),
+            src_word_off,
+            words,
+            slot_word_base,
+        });
+    }
+
+    /// The persistent staging readback buffer, creating (or recreating at
+    /// the current cap) it under the locked `staging` cache. The lock is
+    /// taken per call and dropped immediately: defer/freeze only records
+    /// copies, and the flush drain does not touch staging through this
+    /// path, so no lock cycle can be held across a map cycle.
+    fn staging_ref(&self) -> wgpu::Buffer {
+        let mut cache = self
+            .staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_staging(&mut cache).clone()
+    }
+
+    /// Round-6 deferred readback, flush half: consume an armed (deferred)
+    /// readback slab. Empty pending ⇒ empty vecs. Otherwise: arm the
+    /// staging map over the slab, poll(Wait) for the chunk's submission
+    /// (the copies are already ordered after its compute pass), drain the
+    /// mapped words slot-by-slot in record order, unmap — exactly the
+    /// map/poll/get_mapped_range/unmap protocol of read_ranges. Returns
+    /// each record's words in record order.
+    pub fn flush_deferred(&self) -> Vec<Vec<u32>> {
+        let slab = match self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(slab) => slab,
+            None => return Vec::new(),
+        };
+        if slab.records.is_empty() {
+            debug_assert!(slab.slab_bytes == 0, "gpu: armed empty deferred slab");
+            return Vec::new();
+        }
+        debug_assert!(slab.slab_bytes > 0 && slab.slab_bytes % 4 == 0);
+        let pass_bytes = slab.slab_bytes;
+        let staging = self.staging_ref();
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, 0..pass_bytes, move |res| {
+            tx.send(res).expect("map callback channel");
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("poll(Wait) after the chunk submit (deferred readback)");
+        rx.recv()
+            .expect("map_async completed")
+            .expect("map ok (deferred readback)");
+        let view = staging
+            .get_mapped_range(0..pass_bytes)
+            .expect("mapped deferred readback view");
+        let mut outs: Vec<Vec<u32>> = Vec::with_capacity(slab.records.len());
+        for rec in slab.records.iter() {
+            let mut rec_words = Vec::with_capacity(rec.words);
+            for j in 0..rec.words {
+                let b = &view[(rec.slot_word_base + j) * 4..(rec.slot_word_base + j) * 4 + 4];
+                rec_words.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+            outs.push(rec_words);
+        }
+        drop(view);
+        staging.unmap();
+        outs
     }
 
     pub fn words_buffer(&self, words: &[u32], label: &'static str) -> wgpu::Buffer {
@@ -117,6 +287,13 @@ impl Gpu {
     const STAGING_CAP_BYTES: u64 = (Self::STAGING_CAP_WORDS * 4) as u64;
 
     pub fn read_ranges(&self, ranges: &mut [(&wgpu::Buffer, u64, usize, &mut Vec<u32>)]) {
+        if self.has_deferred() {
+            panic!(
+                "gpu: read_ranges while a deferred readback is pending (staging law: \
+                 at most one armed map — call Gpu::flush_deferred, e.g. via \
+                 DeepGpuEngine::sync_rng_bookkeeping, before a synchronous readback)"
+            );
+        }
         for r in ranges.iter_mut() {
             r.3.resize(r.2, 0);
         }

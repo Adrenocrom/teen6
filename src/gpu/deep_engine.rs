@@ -292,6 +292,16 @@ pub struct DeepGpuEngine {
     rng_uni_buf: wgpu::Buffer,
     rng_bg: wgpu::BindGroup,
     rng_wgs: u32,
+    // ---- round-6 deferral ("next-chunk-entry consumption"): the CE block
+    // (c words) and draw cursor (1 word) are DEFERRED — recorded into the
+    // chunk's own encoder after its compute pass (Gpu::defer_copy) and
+    // consumed via sync_rng_bookkeeping at the START of the next chunk,
+    // removing the second submit + separate readback encoder per chunk
+    // (2 → 1 submits/chunk). `pending_ces` holds the PREVIOUS chunk's CEs
+    // between its flush and the driver's take; `deferred_c` remembers the
+    // deferred CE block's length (c) until that flush.
+    pending_ces: Option<Vec<f32>>,
+    deferred_c: usize,
 }
 
 /// Per-layer recurrent-state word count: n on the minGRU spines, p·n on the
@@ -768,6 +778,10 @@ impl DeepGpuEngine {
             bind_group,
             bind_group_swap,
             rng_pipe,
+            // Round-6 deferral: a fresh engine starts with no pending
+            // readback (the ctor's prep_rng_window call has no armed map).
+            pending_ces: None,
+            deferred_c: 0,
         };
         ge.rng = ChaCha8::new(rng.key_snapshot(), 0);
         ge.rng
@@ -829,6 +843,59 @@ impl DeepGpuEngine {
         self.rng.true_draws()
     }
 
+    /// Round-6 deferral: the private consumer of a pending deferred CE +
+    /// draw-cursor readback. Exactly ONE flush per chunk (it moves the
+    /// Gpu's staging law forward), and the OLD per-chunk tail applied
+    /// VERBATIM once the mapped words are drained:
+    ///   let consumed = u64::from(cursor); self.rng.skip_words(consumed);
+    ///   self.stream_pos = self.rng.true_draws(); // == ge.rng_true_draws()
+    ///   self.wb_writes += self.param_count;
+    /// (No wb_changes line exists in the three tails — verified: wb_changes
+    /// is only seeded from exec in new() and read back in sync_to_host.)
+    /// The drained CE words land in `pending_ces` for take_chunk_ces().
+    fn consume_deferred_bookkeeping(&mut self) {
+        if !self.gpu.has_deferred() {
+            return;
+        }
+        let outs = self.gpu.flush_deferred();
+        assert_eq!(
+            outs.len(),
+            2,
+            "deep engine: deferred readback must carry exactly two records (CE block, draw cursor)"
+        );
+        assert_eq!(
+            outs[0].len(),
+            self.deferred_c,
+            "deep engine: deferred CE block length != deferred_c (stale engine state)"
+        );
+        assert_eq!(outs[1].len(), 1, "deep engine: deferred cursor is one word");
+        let consumed = u64::from(outs[1][0]);
+        self.rng.skip_words(consumed);
+        self.stream_pos = self.rng.true_draws();
+        self.wb_writes += self.param_count;
+        self.pending_ces = Some(outs[0].iter().map(|&w| f32::from_bits(w)).collect());
+        self.deferred_c = 0;
+    }
+
+    /// Round-6 deferral: consume a pending deferred readback, if any
+    /// (idempotent, no-op otherwise). Called at every step_chunk ENTRY
+    /// (so the previous chunk's draw consumption is skip_words'd BEFORE
+    /// the next prep_rng_window) and before the driver's reseat gate and
+    /// ALL read paths — sync_to_host/read_adam* call it first, so a
+    /// synchronous read_ranges can never race an armed deferred map.
+    pub fn sync_rng_bookkeeping(&mut self) {
+        self.consume_deferred_bookkeeping();
+    }
+
+    /// Round-6 deferral: the PREVIOUS chunk's per-token CEs (empty on the
+    /// first chunk of a session or when everything was already taken).
+    /// The driver applies the EMA/online-sum body to these AFTER the
+    /// step_chunk call, exactly as it did with the same-chunk values — the
+    /// per-session accounting order is unchanged.
+    pub fn take_chunk_ces(&mut self) -> Vec<f32> {
+        self.pending_ces.take().unwrap_or_default()
+    }
+
     pub fn step_chunk(
         &mut self,
         xys: &[(u8, u8)],
@@ -843,6 +910,12 @@ impl DeepGpuEngine {
         if self.scan {
             return self.step_chunk_scan(xys, eta_core, eta_out_factor, softcap, _step_index);
         }
+        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
+        // (its draw consumption is skip_words'd before this chunk's
+        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
+        // in pending_ces for the return below).
+        self.sync_rng_bookkeeping();
+        let out_ces = self.take_chunk_ces();
         let c = xys.len();
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
         self.updates += 1;
@@ -942,18 +1015,17 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg, "k_state_wb", self.layers as u32, 64);
         }
+        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
+        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
+        // recorded after the pass (ordered after k_softmax/k_writeback by
+        // the pass boundary). No map is armed here — flush_deferred arms
+        // it at the next sync (next chunk's entry, a read path or the
+        // driver's final drain).
+        self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
+        self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
+        self.deferred_c = c;
         self.gpu.queue.submit(Some(enc.finish()));
-        let mut ce_w = Vec::new();
-        let mut cur_w = Vec::new();
-        self.gpu.read_ranges(&mut [
-            (&self.b_out, 768, c, &mut ce_w),
-            (&self.b_draw_cursor, 0, 1, &mut cur_w),
-        ]);
-        let consumed = u64::from(cur_w[0]);
-        self.rng.skip_words(consumed);
-        self.stream_pos = self.rng.true_draws();
-        self.wb_writes += self.param_count;
-        ce_w.iter().map(|&w| f32::from_bits(w)).collect()
+        out_ces
     }
 
     fn step_chunk_scan(
@@ -964,6 +1036,12 @@ impl DeepGpuEngine {
         softcap: bool,
         _step_index: u64,
     ) -> Vec<f32> {
+        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
+        // (its draw consumption is skip_words'd before this chunk's
+        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
+        // in pending_ces for the return below).
+        self.sync_rng_bookkeeping();
+        let out_ces = self.take_chunk_ces();
         let c = xys.len();
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
         self.updates += 1;
@@ -1101,18 +1179,17 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg0, "k_state_wb", self.layers as u32, 64);
         }
+        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
+        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
+        // recorded after the pass (ordered after k_scan_softmax/k_writeback
+        // by the pass boundary). No map is armed here — flush_deferred arms
+        // it at the next sync (next chunk's entry, a read path or the
+        // driver's final drain).
+        self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
+        self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
+        self.deferred_c = c;
         self.gpu.queue.submit(Some(enc.finish()));
-        let mut ce_w = Vec::new();
-        let mut cur_w = Vec::new();
-        self.gpu.read_ranges(&mut [
-            (&self.b_out, 768, c, &mut ce_w),
-            (&self.b_draw_cursor, 0, 1, &mut cur_w),
-        ]);
-        let consumed = u64::from(cur_w[0]);
-        self.rng.skip_words(consumed);
-        self.stream_pos = self.rng.true_draws();
-        self.wb_writes += self.param_count;
-        ce_w.iter().map(|&w| f32::from_bits(w)).collect()
+        out_ces
     }
 
     /// The ssd spine's chunked-BPTT step: one forward (chunk-parallel through
@@ -1126,6 +1203,12 @@ impl DeepGpuEngine {
         softcap: bool,
         _step_index: u64,
     ) -> Vec<f32> {
+        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
+        // (its draw consumption is skip_words'd before this chunk's
+        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
+        // in pending_ces for the return below).
+        self.sync_rng_bookkeeping();
+        let out_ces = self.take_chunk_ces();
         let c = xys.len();
         assert!(c >= 1 && c <= self.chunk, "deep chunk size");
         self.updates += 1;
@@ -1291,21 +1374,23 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg0, "k_state_wb", self.layers as u32, 64);
         }
+        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
+        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
+        // recorded after the pass (ordered after k_scan_softmax/k_writeback
+        // by the pass boundary). No map is armed here — flush_deferred arms
+        // it at the next sync (next chunk's entry, a read path or the
+        // driver's final drain).
+        self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
+        self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
+        self.deferred_c = c;
         self.gpu.queue.submit(Some(enc.finish()));
-        let mut ce_w = Vec::new();
-        let mut cur_w = Vec::new();
-        self.gpu.read_ranges(&mut [
-            (&self.b_out, 768, c, &mut ce_w),
-            (&self.b_draw_cursor, 0, 1, &mut cur_w),
-        ]);
-        let consumed = u64::from(cur_w[0]);
-        self.rng.skip_words(consumed);
-        self.stream_pos = self.rng.true_draws();
-        self.wb_writes += self.param_count;
-        ce_w.iter().map(|&w| f32::from_bits(w)).collect()
+        out_ces
     }
 
-    pub fn read_adam_q8(&self) -> Q8AdamMoments {
+    pub fn read_adam_q8(&mut self) -> Q8AdamMoments {
+        // Round-6 deferral: drain a pending deferred readback BEFORE the
+        // synchronous read_ranges (staging law: at most one armed map).
+        self.sync_rng_bookkeeping();
         let nb = self.q8_nblocks;
         let words = nb * 17;
         let mut m_w = Vec::new();
@@ -1332,10 +1417,11 @@ impl DeepGpuEngine {
         q8
     }
 
-    pub fn read_adam(&self) -> (Vec<f32>, Vec<f32>) {
+    pub fn read_adam(&mut self) -> (Vec<f32>, Vec<f32>) {
         if self.adam_format == AdamFormat::Int8 {
             return self.read_adam_q8().dequantize();
         }
+        self.sync_rng_bookkeeping();
         let mut m_w = Vec::new();
         let mut v_w = Vec::new();
         self.gpu.read_ranges(&mut [
@@ -1349,6 +1435,11 @@ impl DeepGpuEngine {
     }
 
     pub fn sync_to_host(&mut self, adam: &mut AdamMoments) -> (Params, Exec) {
+        // Round-6 deferral: drain a pending deferred readback BEFORE any
+        // synchronous read_ranges (staging law: at most one armed map), and
+        // keep the pending_ces stash UNTOUCHED — the driver still applies
+        // the CE EMA body to the final chunk via take_chunk_ces().
+        self.sync_rng_bookkeeping();
         if self.adam_format == AdamFormat::Int8 {
             adam.q8 = Some(self.read_adam_q8());
             adam.m.clear();

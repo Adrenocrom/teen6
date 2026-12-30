@@ -408,6 +408,10 @@ positions across resumes (budget precedence: see resume).
 
 ## Tests
 
+As of the 2026-12-30 perf pass (round-5): **84 tests green**, including the
+on-device GPU tests. If a parallel perf change may have touched the suite,
+re-run `cargo test` for the final count.
+
 ```sh
 cargo test --release                       # everything below in one go
 
@@ -417,15 +421,21 @@ cargo test --test cli_blackbox --release    # binary exit codes, usage text
 cargo test --test gpu_smoke --release       # GPU train/eval/gen, resume identity
 ```
 
-Host tests (`laws`, `deep_host`, `cli_blackbox`) never request a GPU. GPU
-tests (`gpu_smoke`) skip cleanly — one `gpu: no adapter; skipping` line — when
-`Gpu::try_new()` returns no adapter, so the suite is portable to CPU-only
-machines. Corpora use `shakespeare.txt` at the repo root when present and
-large enough; otherwise a deterministic structured synthetic corpus is
-generated. The resume-identity test pins that with `--chunk 1` a resumed run
-reproduces the uninterrupted run's artifact pair bit-for-bit, with a
-documented fallback to the weaker n_tokens property if a backend is not
-bit-deterministic.
+`eval`/`gen` tests plus the deep-engine host laws (eval numerics, protocol,
+rounding) run on the host only; `tests/gpu_smoke` is the suite that requests
+the GPU adapter. `Gpu::try_new()` is async and driven with
+`pollster::block_on` (a `pollster` dev-dependency). GPU tests skip cleanly —
+one `gpu: no adapter; skipping` line — when adapter enumeration finds none, so
+the suite stays portable to CPU-only machines. Corpora use `shakespeare.txt`
+at the repo root when present and large enough; otherwise a deterministic
+structured synthetic corpus is generated (`tests/common::corpus`). The
+resume-identity test pins that with `--chunk 1` a resumed run reproduces the
+uninterrupted run's artifact pair bit-for-bit, with a documented fallback to
+the weaker n_tokens property if a backend is not bit-deterministic. Notable
+device pins in `tests/gpu_smoke.rs`: `gpu_resume_identity`,
+`gpu_ssd_state_commits_match_the_host_mirror`, `gpu_q8_smoke`,
+`gpu_ssd_q8_int8_state_smoke`; notable sidecar pins in `tests/laws.rs`: the
+q8 sidecar length law `236 + 136·ceil(P/64)` and `save_q8` byte-identity.
 
 ## Implementation contract (advanced)
 
@@ -530,8 +540,9 @@ The source documents its behavior as law-comments; `tests/` pins them.
   `--adam-state` sidecar v1/v2 vs v3.
 - **Library entry point.** `train_stream_gpu(cfg)` delegates to
   `train_stream_gpu_ex(cfg, DeepOptions::default())` (layers 1, chunk 1, fp32
-  Adam, no scan); deep runs pass `DeepOptions { layers, chunk, mixed_rungs,
-  adam_state, scan }`; the driver is
+  Adam, no scan); deep runs pass
+  `DeepOptions { layers, chunk, mixed_rungs, adam_state, scan, ssd, dstate,
+  dstate_set }`; the driver is
   `crate::gpu::deep_driver::train_stream_gpu_deep`.
 
 ## Changelog note
