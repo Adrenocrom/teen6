@@ -56,10 +56,14 @@ struct Uni {
     ssd_off_scr: u32, // 54: backward scratch base, p·n + n + 3p + 2 words
     ssd_off_s: u32,   // 55: S trajectory base, chunk·layers·p·n words
     ssd_off_dy: u32,  // 56: dY stash base, chunk·layers·n words (S-4)
-    pad17: u32,
-    pad18: u32,
-    pad19: u32,
-    pad20: u32,
+    ssd_off_rdb: u32, // 57: G3 db staging base, chunk·layers·p words
+    ssd_off_rdc: u32, // 58: G3 dc staging base, chunk·layers·p words
+    ssd_off_rdp: u32, // 59: G3 dap staging base, chunk·layers·p words
+    ssd_off_ds: u32,  // 60: G3 ds-traj base, chunk·layers·p·n words
+    ssd_off_rdx: u32, // 61: G3 per-t dx staging base, chunk·layers·n words
+    ssd_off_dzss: u32, // 62: G3 per-t (dz, ssum) pairs base, 2·chunk·layers words
+    ssd_off_dnm: u32, // 63: G3 per-t dnormed staging base, chunk·layers·n words
+    ssd_off_din: u32, // 64: G3 per-t d_in staging base, chunk·layers·n words
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -148,6 +152,47 @@ fn ssd_scr_da() -> u32 { return ssd_scr_dap() + uni.ssd_p; }
 
 fn ssd_dy_at(t: u32, l: u32, j: u32) -> u32 {
     return uni.ssd_off_dy + (t * uni.layers + l) * uni.n + j;
+}
+
+fn ssd_row_dx_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.ssd_off_rdx + (t * uni.layers + l) * uni.n + j;
+}
+
+fn ssd_ds_at(t: u32, l: u32, i: u32, j: u32) -> u32 {
+    // G3: per-t staged dS values (the elementwise-in-(i,j) recurrence
+    // outputs); same layout as the S trajectory but slots 0..chunk-1. The
+    // S-trajectory carry slot (chunk) is NEVER touched by backward.
+    return uni.ssd_off_ds + (t * uni.layers + l) * uni.ssd_p * uni.n + i * uni.n + j;
+}
+
+fn ssd_dz_at(t: u32, l: u32, idx: u32) -> u32 {
+    // G3: staged per-t (dz, norm-ssum) pairs — 2 words per (t,l).
+    return uni.ssd_off_dzss + 2u * (t * uni.layers + l) + idx;
+}
+
+fn ssd_dnormed_at(t: u32, l: u32, j: u32) -> u32 {
+    // G3: staged per-t dnormed (the k_ssd_bwd_dx output, read by the
+    // chunk-parallel k_bwd_norm work-alike).
+    return uni.ssd_off_dnm + (t * uni.layers + l) * uni.n + j;
+}
+
+fn ssd_din_at(t: u32, l: u32, j: u32) -> u32 {
+    // G3: staged per-t d_in (the k_bwd_norm work-alike output; the
+    // cross-layer dy carrier) — read/written by that kernel's walk lanes.
+    return uni.ssd_off_din + (t * uni.layers + l) * uni.n + j;
+}
+
+
+
+
+fn ssd_row_db_at(t: u32, l: u32, i: u32) -> u32 {
+    return uni.ssd_off_rdb + (t * uni.layers + l) * uni.ssd_p + i;
+}
+fn ssd_row_dc_at(t: u32, l: u32, i: u32) -> u32 {
+    return uni.ssd_off_rdc + (t * uni.layers + l) * uni.ssd_p + i;
+}
+fn ssd_row_dap_at(t: u32, l: u32, i: u32) -> u32 {
+    return uni.ssd_off_rdp + (t * uni.layers + l) * uni.ssd_p + i;
 }
 
 fn row_len_bytes(rung: u32, cols: u32) -> u32 {
@@ -1781,7 +1826,11 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lane >= pn { return; }
     let i = lane / uni.n;
     let j = lane % uni.n;
-    let l = cur[1];
+    // G3: the serial backward per-t cursor (cur[1] = cur[10] set by
+    // k_ssd_bwd_t_init) is gone; commit reads cur[10] (the backward layer
+    // cursor) directly. Same value, same chunk math (state carry slot c of
+    // the S trajectory is preserved, as before).
+    let l = cur[10];
     h_state[l * pn + i * uni.n + j] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
 }
 
@@ -1842,22 +1891,69 @@ fn k_ssd_layer_bwd_next(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = lid(gid);
-    if i >= uni.ssd_p { return; }
-    let l = cur_layer();
-    let t = cur_t();
+fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // G3 hatch (bit-exactness law (1)): the serial state-gradient recurrence
+    // dS_t = dS_{t+1} + C_t ⊙ dY_t (then d_hstate ← a_t⊙dS_t) is a LINEAR
+    // recurrence per (i,j) lane over DESCENDING t. One launch per layer walks
+    // t = chunk-1 → 0 in registers, reproducing the serial per-t kernel's
+    // exact fp32 nesting, op order and d_hstate start value (K_zero's 0.0):
+    //   lane lane(i,j): ds = carry + cv(t)·dy  → stage → ds *= a_t (a_t cache
+    //   untouched) → next iteration. All inputs (dy stash, C_t cache, a_t
+    //   cache, S trajectory incl. the never-written slot 0 → h_state) are
+    //   forward-pass values, identical reads at every t — the walk sees
+    //   exactly the serial values in exactly the serial order.
+    // The dD cross-t SUM (Σ_t dy·X_t, descending-t, in-place per word, from
+    // the K_zero zero) is a cross-t accumulator: per-lane walk reading the
+    // PRE-chunk word then replaying the serial chain is association-identical.
+    let lane = lid(gid);
     let pn = uni.ssd_p * uni.n;
-    let ds_base = uni.ssd_off_scr + i * uni.n;
-    let cv = ssd_ws[ssd_c_at(t, l, i)];
-    let av = ssd_ws[ssd_a_at(t, l)];
+    if lane >= pn { return; }
+    let i = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let cv_base = uni.ssd_off_c + l * uni.ssd_p + i;
+    var carry: f32 = d_hstate[l * pn + i * uni.n + j];
+    var dD: f32 = ssd_ws[uni.ssd_off_dd + l * uni.n + j];
+    var t = uni.chunk;
+    loop {
+        if t == 0u { break; }
+        t = t - 1u;
+        let cv = ssd_ws[cv_base + t * uni.layers * uni.ssd_p];
+        let dy = ssd_ws[ssd_dy_at(t, l, j)];
+        let ds = carry + cv * dy;
+        ssd_ws[ssd_ds_at(t, l, i, j)] = ds;
+        carry = ssd_ws[ssd_a_at(t, l)] * ds;
+        dD = dD + dy * ssd_ws[ssd_x_at(t, l, j)];
+    }
+    // G3: the serial walk's final d_hstate slot value is the carry register
+    // at t=0 for EVERY (i,j) lane — rewritten here (same value, one write).
+    d_hstate[l * pn + i * uni.n + j] = carry;
+    ssd_ws[uni.ssd_off_dd + l * uni.n + j] = dD;
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_bwd_rowsums(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // G3: the three per-(t,i) row sums (dap, db, dc) of the serial dstate
+    // kernel are pure intra-t sums over j — outputs are functions of lane-
+    // local data at (t, l, i) plus read-only forward-pass staging — so they
+    // are trivially chunk-parallel (bit-exactness law (3c)): identical op
+    // order per (t,i), summed over j bottom-up as in the serial kernel.
+    // dS reads use the G3 ds-traj; the S trajectory (and its carry slot) is
+    // read-only here. dY: stash slots (l>0) are pre-written by the layer's
+    // grad-norm walk; the L-1 layer reads dacts[d_stream(l-1)] directly, as
+    // the serial kernel's `select` did.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.ssd_p { return; }
+    let t = lane / uni.ssd_p;
+    let i = lane % uni.ssd_p;
+    let l = cur[10];
+    let pn = uni.ssd_p * uni.n;
     var da_row: f32 = 0.0;
     var db: f32 = 0.0;
     var dc: f32 = 0.0;
     for (var j: u32 = 0u; j < uni.n; j++) {
+        let ds = ssd_ws[ssd_ds_at(t, l, i, j)];
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
-        let ds = d_hstate[l * pn + i * uni.n + j] + cv * dy;
-        ssd_ws[ds_base + j] = ds;
         var s_prev: f32 = h_state[l * pn + i * uni.n + j];
         if t > 0u {
             s_prev = ssd_ws[ssd_s_at(t, l, i, j)];
@@ -1865,107 +1961,297 @@ fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
         da_row = da_row + ds * s_prev;
         db = db + ds * ssd_ws[ssd_x_at(t, l, j)];
         dc = dc + ssd_ws[ssd_s_at(t + 1u, l, i, j)] * dy;
-        d_hstate[l * pn + i * uni.n + j] = av * ds;
     }
-    ssd_ws[ssd_scr_dap() + i] = da_row;
-    ssd_ws[ssd_scr_db() + i] = db;
-    ssd_ws[ssd_scr_dc() + i] = dc;
+    ssd_ws[ssd_row_db_at(t, l, i)] = db;
+    ssd_ws[ssd_row_dc_at(t, l, i)] = dc;
+    ssd_ws[ssd_row_dap_at(t, l, i)] = da_row;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let j = lid(gid);
-    if j >= uni.n { return; }
-    let l = cur_layer();
-    let t = cur_t();
+    // G3: pure per-(t,j) elementwise stage (bit-exactness law (3c)). The
+    // dD cross-t sum moved into the ds-traj walk (association-identical);
+    // dx is staged per t (row-dx) for the g-chain kernels.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
     let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
     let ds_tid = layer_tid(l, 6u);
     var dx: f32 = dy * w[du(ds_tid, D_SCRATCH_OFF) + j];
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
-        dx = dx + ssd_ws[uni.ssd_off_scr + i * uni.n + j] * ssd_ws[ssd_b_at(t, l, i)];
+        dx = dx + ssd_ws[ssd_ds_at(t, l, i, j)] * ssd_ws[ssd_b_at(t, l, i)];
     }
-    ssd_ws[ssd_scr_dx() + j] = dx;
-    ssd_ws[uni.ssd_off_dd + l * uni.n + j] =
-        ssd_ws[uni.ssd_off_dd + l * uni.n + j] + dy * ssd_ws[ssd_x_at(t, l, j)];
+    ssd_ws[ssd_row_dx_at(t, l, j)] = dx;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = lid(gid);
-    if i >= uni.ssd_p { return; }
-    let l = cur_layer();
-    let t = cur_t();
+    // G3: chunk-parallel dz staging — the serial proj_bc `i == 0u` block per
+    // t (the law-checked p-lane dap sum, r ASCENDING 0..p, exactly the
+    // serial association; the p-lane lanes are now per (t,i) but the inner
+    // sum is UNCHANGED) — law (3c): outputs are functions of lane-local
+    // data at (t, l). The Wb/Wc g-word chains live in k_ssd_bwd_proj_x.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.ssd_p { return; }
+    let t = lane / uni.ssd_p;
+    let i = lane % uni.ssd_p;
+    let l = cur[10];
+    if i != 0u { return; }
+    var da: f32 = 0.0;
+    for (var r: u32 = 0u; r < uni.ssd_p; r++) {
+        da = da + ssd_ws[ssd_row_dap_at(t, l, r)];
+    }
+    let a = ssd_ws[ssd_a_at(t, l)];
+    ssd_ws[ssd_dz_at(t, l, 0u)] = da * a * (1.0 - a);
+    ssd_ws[ssd_dz_at(t, l, 1u)] = da;
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_bwd_gwbc(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // G3: one lane per in-use g-word (row i < p, col k of Wb and of Wc),
+    // each walking the FULL descending-t chain for its word (association-
+    // identical to the serial per-t adds — law (2); starts at the pre-chunk
+    // g value, which is k_zero's 0.0).
+    let lane = lid(gid);
+    if lane >= uni.ssd_p * uni.n { return; }
+    let i = lane / uni.n;
+    let k = lane % uni.n;
+    let l = cur[10];
     let tb = layer_tid(l, 0u);
     let tc = layer_tid(l, 1u);
     let bb = du(tb, D_SCRATCH_OFF) + i * uni.n;
     let bc = du(tc, D_SCRATCH_OFF) + i * uni.n;
-    let dbv = ssd_ws[ssd_scr_db() + i];
-    let dcv = ssd_ws[ssd_scr_dc() + i];
-    for (var k: u32 = 0u; k < uni.n; k++) {
-        let xv = acts[uni.off_a_normed + act_off(t, l, k)];
-        g[bb + k] = g[bb + k] + dbv * xv;
-        g[bc + k] = g[bc + k] + dcv * xv;
+    var accb: f32 = 0.0;
+    var accc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        let dbv = ssd_ws[ssd_row_db_at(t2, l, i)];
+        let dcv = ssd_ws[ssd_row_dc_at(t2, l, i)];
+        let xv = acts[uni.off_a_normed + act_off(t2, l, k)];
+        accb = accb + dbv * xv;
+        accc = accc + dcv * xv;
     }
-    if i == 0u {
-        var da: f32 = 0.0;
-        for (var r: u32 = 0u; r < uni.ssd_p; r++) {
-            da = da + ssd_ws[ssd_scr_dap() + r];
-        }
-        let a = ssd_ws[ssd_a_at(t, l)];
-        ssd_ws[ssd_scr_da()] = da;
-        ssd_ws[ssd_scr_da() + 1u] = da * a * (1.0 - a);
-    }
+    g[bb + k] = accb;
+    g[bc + k] = accc;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let j = lid(gid);
-    if j >= uni.n { return; }
-    let l = cur_layer();
-    let t = cur_t();
+    // G3: one lane per in-use g-word, each walking its own DESCENDING-t
+    // chain (association-identical to the serial per-t adds — law (2)):
+    //   (a) lanes [0, n²): word (r, c) — g[Wx_row_r + c]: the serial per-t
+    //       row-r walk adds row_dx[t,r]·normed[t,c], r fixed per row, c
+    //       = 0..n-1; the word's chain is the descending-t replay of its own
+    //       terms (one add per t, serial t-order).
+    //   (b) lanes [n², n²+n): the bias words g[b_bias + j].
+    let lane = lid(gid);
+    let lanes = uni.n * uni.n + uni.n;
+    if lane >= lanes { return; }
+    let l = cur[10];
     let tx = layer_tid(l, 2u);
     let bt = layer_tid(l, 4u);
-    let bx = du(tx, D_SCRATCH_OFF) + j * uni.n;
-    let dxv = ssd_ws[ssd_scr_dx() + j];
-    for (var k: u32 = 0u; k < uni.n; k++) {
-        g[bx + k] = g[bx + k] + dxv * acts[uni.off_a_normed + act_off(t, l, k)];
+    if lane < uni.n * uni.n {
+        let r = lane / uni.n;
+        let c = lane % uni.n;
+        let bx = du(tx, D_SCRATCH_OFF) + r * uni.n + c;
+        var acc: f32 = 0.0;
+        var t2: u32 = uni.chunk;
+        loop {
+            if t2 == 0u { break; }
+            t2 = t2 - 1u;
+            let dxv = ssd_ws[ssd_row_dx_at(t2, l, r)];
+            acc = acc + dxv * acts[uni.off_a_normed + act_off(t2, l, c)];
+        }
+        g[bx] = acc;
+        return;
     }
-    g[du(bt, D_SCRATCH_OFF) + j] = g[du(bt, D_SCRATCH_OFF) + j] + dxv;
+    let j = lane - uni.n * uni.n;
+    let bb = du(bt, D_SCRATCH_OFF) + j;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        acc = acc + ssd_ws[ssd_row_dx_at(t2, l, j)];
+    }
+    g[bb] = acc;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = lid(gid);
+    // G3, two lane families (no barrier needed — disjoint targets):
+    //  (a) lanes [0, c·n): per-(t,k) dnormed staging — the serial
+    //      k_ssd_bwd_dx body VERBATIM per (t,k) (dxv/dbv/dcv/dz now read from
+    //      the G3 stagings; intra-t sums keep the serial j/i order), a pure
+    //      function of staged per-t values (law (3c)).
+    //  (b) lanes [c·n, c·n + n): the W_a g-word chains — descending-t
+    //      replay on the pre-chunk g word (k_zero 0.0), one add per t in
+    //      serial t-order (association identical to the serial per-t adds).
+    let lane = lid(gid);
+    let cn = uni.chunk * uni.n;
+    let l = cur[10];
+    if lane < cn {
+        let t = lane / uni.n;
+        let k = lane % uni.n;
+        let tx = layer_tid(l, 2u);
+        let tb = layer_tid(l, 0u);
+        let tc = layer_tid(l, 1u);
+        let ta = layer_tid(l, 3u);
+        let bxx = du(tx, D_SCRATCH_OFF);
+        let bbb = du(tb, D_SCRATCH_OFF);
+        let bcc = du(tc, D_SCRATCH_OFF);
+        var d: f32 = 0.0;
+        for (var j: u32 = 0u; j < uni.n; j++) {
+            d = d + w[bxx + j * uni.n + k] * ssd_ws[ssd_row_dx_at(t, l, j)];
+        }
+        for (var i: u32 = 0u; i < uni.ssd_p; i++) {
+            d = d + w[bbb + i * uni.n + k] * ssd_ws[ssd_row_db_at(t, l, i)];
+            d = d + w[bcc + i * uni.n + k] * ssd_ws[ssd_row_dc_at(t, l, i)];
+        }
+        let dz = ssd_ws[ssd_dz_at(t, l, 0u)];
+        d = d + w[du(ta, D_SCRATCH_OFF) + k] * dz;
+        ssd_ws[ssd_dnormed_at(t, l, k)] = d;
+        return;
+    }
+    let k = lane - cn;
     if k >= uni.n { return; }
-    let l = cur_layer();
-    let t = cur_t();
-    let tx = layer_tid(l, 2u);
-    let tb = layer_tid(l, 0u);
-    let tc = layer_tid(l, 1u);
-    let ta = layer_tid(l, 3u);
-    let bxx = du(tx, D_SCRATCH_OFF);
-    let bbb = du(tb, D_SCRATCH_OFF);
-    let bcc = du(tc, D_SCRATCH_OFF);
-    var d: f32 = 0.0;
-    for (var j: u32 = 0u; j < uni.n; j++) {
-        d = d + w[bxx + j * uni.n + k] * ssd_ws[ssd_scr_dx() + j];
+    let ba = du(layer_tid(l, 3u), D_SCRATCH_OFF) + k;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        let dz = ssd_ws[ssd_dz_at(t2, l, 0u)];
+        acc = acc + dz * acts[uni.off_a_normed + act_off(t2, l, k)];
     }
-    for (var i: u32 = 0u; i < uni.ssd_p; i++) {
-        d = d + w[bbb + i * uni.n + k] * ssd_ws[ssd_scr_db() + i];
-        d = d + w[bcc + i * uni.n + k] * ssd_ws[ssd_scr_dc() + i];
+    g[ba] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // G3: the serial k_bwd_norm's per-t body (SS tree + the dx/d_in math),
+    // one 64-lane workgroup per t (the tree replication is geometry-
+    // identical: lane-strided acc over j, stride-32..1 tree). dnormed reads
+    // the G3 per-t staging (k_ssd_bwd_dx family (a)); d_in + the
+    // (elementwise) ng-grad input terms are staged for the word-chain
+    // kernel k_ssd_bwd_gnorm. NO cross-t sum lives here (the serial's
+    // per-t ng/embed adds are cross-t per-word sums → they are the gnorm
+    // chains; the l>0 dacts write was an ASSIGNMENT — last write t=0 —
+    // not a sum; the serial dacts[l-1] slot was dead on the ssd spine,
+    // so no dacts write happens at all; see the dy_stash law in
+    // k_ssd_bwd_gnorm).
+    let t = gid.x / 64u;
+    let lane = gid.x % 64u;
+    if t >= uni.chunk { return; }
+    let l = cur[10];
+    let inv = acts2[uni.off_a_inv + t * uni.layers + l];
+    let ng = layer_tid(l, 5u);
+    let ng_base = du(ng, D_SCRATCH_OFF);
+    var acc: f32 = 0.0;
+    var j: u32 = lane;
+    loop {
+        if j >= uni.n { break; }
+        let x = acts[uni.off_a_in + act_off(t, l, j)];
+        acc = acc + ssd_ws[ssd_dnormed_at(t, l, j)] * x * w[ng_base + j];
+        j = j + 64u;
     }
-    let dz = ssd_ws[ssd_scr_da() + 1u];
-    d = d + w[du(ta, D_SCRATCH_OFF) + k] * dz;
-    g[du(ta, D_SCRATCH_OFF) + k] =
-        g[du(ta, D_SCRATCH_OFF) + k] + dz * acts[uni.off_a_normed + act_off(t, l, k)];
-    dacts[uni.off_d_normed + k] = d;
+    ss_red[lane] = acc;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    loop {
+        if stride == 0u { break; }
+        if lane < stride {
+            ss_red[lane] = ss_red[lane] + ss_red[lane + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if lane == 0u { red_inv = ss_red[0]; }
+    workgroupBarrier();
+    let ssum = red_inv;
+    let inv3 = inv * inv * inv;
+    j = lane;
+    loop {
+        if j >= uni.n { break; }
+        let x = acts[uni.off_a_in + act_off(t, l, j)];
+        let dn = ssd_ws[ssd_dnormed_at(t, l, j)];
+        let dx = inv * w[ng_base + j] * dn - inv3 * x / f32(uni.n) * ssum;
+        let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
+        ssd_ws[ssd_din_at(t, l, j)] = dx + dy;
+        j = j + 64u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // G3: one lane per g-word family (association-identical to the serial
+    // per-t adds — law (2); the serial's per-t `g += term` walks had, per
+    // word, exactly c terms in descending-t order on the k_zero 0.0 start):
+    //   (a) lanes [0, n): the w_norm_g words g[ng_base + j] — terms
+    //       dnormed[t,j]·x[t,j]·inv[t].
+    //   (b) lanes [n, 2n) at l > 0: the dY stash copies dy[t,l-1,j] =
+    //       d_in[t,l,j] (elementwise per (t,j) — the serial k_ssd_stash_dy
+    //       read of the just-written dacts slot, staged here; one lane per
+    //       (t,j) is law (3c)).
+    //   (c) lanes [n, 2n) at l == 0: the embedding g-word chains — for row
+    //       j, the serial walked g[emb + j·VOC + x_t] += d_in_t with x_t =
+    //       step_info[t]·; repeated x_t words accumulate their terms in the
+    //       same descending-t order inside one lane's chain (each lane's
+    //       word set is disjoint: j·VOC offset).
+    // Family (b)/(c) are mutually exclusive per layer (same lanes).
+    let lane = lid(gid);
+    if lane >= 2u * uni.n { return; }
+    let l = cur[10];
+    if lane < uni.n {
+        let j = lane;
+        let ng = layer_tid(l, 5u);
+        let ng_base = du(ng, D_SCRATCH_OFF) + j;
+        var acc: f32 = 0.0;
+        var t2: u32 = uni.chunk;
+        loop {
+            if t2 == 0u { break; }
+            t2 = t2 - 1u;
+            let x = acts[uni.off_a_in + act_off(t2, l, j)];
+            acc = acc + ssd_ws[ssd_dnormed_at(t2, l, j)] * x
+                * acts2[uni.off_a_inv + t2 * uni.layers + l];
+        }
+        g[ng_base] = acc;
+        return;
+    }
+    let j = lane - uni.n;
+    if l > 0u {
+        var t2: u32 = uni.chunk;
+        loop {
+            if t2 == 0u { break; }
+            t2 = t2 - 1u;
+            ssd_ws[ssd_dy_at(t2, l - 1u, j)] = ssd_ws[ssd_din_at(t2, l, j)];
+        }
+        return;
+    }
+    let emb = misc[0];
+    let base = du(emb, D_SCRATCH_OFF) + j * VOCAB;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        let xt = step_info[t2 * uni.step_words];
+        g[base + xt] =
+            g[base + xt] + ssd_ws[ssd_din_at(t2, 0u, j)];
+    }
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_grad_dskip(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
     if j >= uni.n { return; }
-    let l = cur_layer();
+    // G3: the serial backward per-t cursor (cur[1], set by k_ssd_bwd_t_init)
+    // is gone; cur[10] (the backward layer cursor) holds the same current
+    // layer index at this point in the chunk build.
+    let l = cur[10];
     let ds = layer_tid(l, 6u);
     g[du(ds, D_SCRATCH_OFF) + j] =
         g[du(ds, D_SCRATCH_OFF) + j] + ssd_ws[uni.ssd_off_dd + l * uni.n + j];

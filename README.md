@@ -99,16 +99,23 @@ while the host encodes and submits. Measured on this tree (2026-12-30):
    dispatches and the decode/zero/Adam/writeback chain over C bytes (one Adam
    update and one SR writeback per chunk — the documented chunk law). Measured
    at the default width: chunk 16 → **+54%** (887 vs 576 tok/s). On the
-   `--ssd` spine the same lever stacks on an already chunk-parallel forward
-   (8192-token sweep, same shape/method, `tests/perf_ssd_sweep.rs`): chunk
-   1/2/4/8/16/32/64 → 542 / 850 / 1139 / 1471 / 1700 / 1865 / **2008 tok/s**
-   (3.5× the recurrent default; per-doubling gain decays +57% → +8% as the
-   token-serial backward dispatch chain grows linearly in C). `--dstate`
-   4/16/64 at chunk 64 → 2052 / 2007 / 1748 tok/s (the default p=16 is within
-   ~2% of optimum; only p=64 pays, −13%). Cross-spine at chunk 64: scan ≫ ssd
-   ≫ recurrent (15389 / 2008 / 928 tok/s — the scan figure is a lower bound,
-   its 0.53 s wall is engine-setup-dominated). Quality-wise a larger chunk is
-   a mini-batch trade-off; the default stays per-byte online.
+   `--ssd` spine the lever compounds with the **chunk-parallel backward**
+   (12 launches per layer, O(1) in C; the per-t ds-recurrence walks t in
+   registers bit-exactly — the CE loss trace and all saved artifacts are
+   byte-identical to the serial backward, pinned by
+   `gpu_ssd_state_commits_match_the_host_mirror`; 8192-token sweep
+   `tests/perf_ssd_sweep.rs`): chunk 1/2/4/8/16/32/64 → 566 / 1104 / 2099 /
+   3844 / 6618 / 9867 / **14833 tok/s** (26× the recurrent default). Past 64
+   the argmax keeps moving: 128/192/256/512 → 23.2k / 28.7k / 32.5k / **35.9k
+   tok/s** (c=1024 sags to 32.7k). `--dstate` p at the sweep argmax → p=4
+   1.07× / p=16 (default) / p=64 0.63×; per-layer cost is now ≈flat, but
+   larger `--layers` still costs (L=2 0.62×, L=4 0.37× at c=512). **Quality
+   caveat, measured:** larger chunk is NOT CE-neutral on this spine at a
+   fixed token budget — argmax-row CE 4.02 @ c=512 vs 3.62 @ c=64 (3.97 @
+   c=1); a chunk retune trades speed for worse CE per token (it is the
+   documented mini-batch trade-off, now with numbers). The default stays
+   per-byte online; cross-spine at c=64 L=1: ssd ≈ scan ≫ recurrent
+   (14834 / 14850 / 922 tok/s).
 
 Snapshot cadence (`--save-every N`) measured **≈ nil average-rate cost** here
 (561 vs ~561 tok/s at the same 8000 tokens with and without cadence 512):

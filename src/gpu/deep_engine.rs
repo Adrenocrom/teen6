@@ -18,7 +18,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 73] = [
+    pub const ENTRY_POINTS: [&'static str; 75] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -83,14 +83,16 @@ impl DeepPipelines {
         "k_ssd_seed_dy",
         "k_ssd_stash_dy",
         "k_ssd_bwd_layer_init",
-        "k_ssd_bwd_t_init",
-        "k_ssd_bwd_t_next",
         "k_ssd_layer_bwd_next",
-        "k_ssd_bwd_dstate",
+        "k_ssd_bwd_ds_traj",
+        "k_ssd_bwd_rowsums",
         "k_ssd_bwd_dval",
         "k_ssd_bwd_proj_bc",
+        "k_ssd_bwd_gwbc",
         "k_ssd_bwd_proj_x",
         "k_ssd_bwd_dx",
+        "k_ssd_bwd_norm",
+        "k_ssd_bwd_gnorm",
         "k_ssd_grad_dskip",
     ];
 
@@ -422,6 +424,16 @@ impl DeepGpuEngine {
             u[54] = 2 * cc + c + 3 * clp + cln + ln; // bwd scratch base
             u[55] = 2 * cc + c + 3 * clp + cln + ln + scr; // S traj base (c·l·p·n)
             u[56] = 2 * cc + c + 3 * clp + cln + ln + scr + clp * n;
+            // G3 staging bases: a running chain after the dY stash (the
+            // uniform now uses all 65 words: u[0..=64] live).
+            u[57] = u[56] + cln; // rdb (row-db staging, clp)
+            u[58] = u[57] + clp; // rdc (row-dc staging, clp)
+            u[59] = u[58] + clp; // rdp (row-dap staging, clp)
+            u[60] = u[59] + clp; // ds-traj staging (clp·n)
+            u[61] = u[60] + clp * n; // rdx (per-t dx staging, cln)
+            u[62] = u[61] + cln; // (dz, ssum) pairs (2·c·l)
+            u[63] = u[62] + 2 * c * l; // dnm (per-t dnormed, cln)
+            u[64] = u[63] + cln; // din (per-t d_in, cln)
         }
         u
     }
@@ -566,13 +578,18 @@ impl DeepGpuEngine {
         let ssd_ws_words = if ssd {
             let p = dstate;
             let cc = chunk * chunk;
+            let clp = chunk * layers * p;
+            // G3: + db/dc/dap row-grad staging (3·c·l·p), per-t dx (c·l·n),
+            // (dz, ssum) pairs (2·c·l), per-t dnormed (c·l·n), per-t d_in
+            // (c·l·n); see the G3 block in uni_words for the exact bases.
             cc * 2
                 + chunk
-                + chunk * layers * p * 3
-                + chunk * layers * n * 2
+                + clp * 6
+                + chunk * layers * n * 5
+                + 2 * chunk * layers
                 + layers * n
                 + (p * n + n + 3 * p + 2)
-                + chunk * layers * p * n
+                + chunk * layers * p * n * 2
         } else {
             1
         };
@@ -1171,36 +1188,34 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_ssd_seed_dy", c_u * n, 64);
             self.pipes
                 .dispatch(&mut pass, bg0, "k_ssd_bwd_layer_init", 1, 1);
-            for li in 0..self.layers {
+            for _li in 0..self.layers {
+                // G3: chunk-parallel backward — 12 launches per layer, O(1)
+                // in c (was 8·c+4 serial launches): the ds recurrence walks
+                // t in registers (bit-exact by construction), the row sums
+                // / dz / dnormed stagings are intra-t, the weight-grad
+                // chains are per-word descending-t replays
+                // (association-identical), and the norm SS tree replicates
+                // the serial geometry per t inside one workgroup. cur[10]
+                // walks the layers descending; dy[(t, l-1)] is stashed from
+                // the per-t d_in staging by the gnorm kernel.
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_t_init", 1, 1);
-                for _ in 0..c {
-                    self.pipes
-                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dstate", p, 64);
-                    self.pipes
-                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", n, 64);
-                    self.pipes
-                        .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", p, 64);
-                    self.pipes
-                        .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n, 64);
-                    self.pipes
-                        .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", n, 64);
-                    self.pipes.dispatch(
-                        &mut pass,
-                        bg0,
-                        "k_bwd_norm",
-                        self.n as u32,
-                        64,
-                    );
-                    if li < self.layers - 1 {
-                        self.pipes
-                            .dispatch(&mut pass, bg0, "k_ssd_stash_dy", n, 64);
-                    }
-                    if c > 1 {
-                        self.pipes
-                            .dispatch(&mut pass, bg0, "k_ssd_bwd_t_next", 1, 1);
-                    }
-                }
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_ds_traj", pn, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_rowsums", c_u * p, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", c_u * n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", c_u * p, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_gwbc", p * n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n * n + n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", c_u * n + n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", c_u * 64, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_gnorm", 2 * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_grad_dskip", n, 64);
                 self.pipes

@@ -317,3 +317,1629 @@ wall/harness note: runs go serially in table order, so later rows see a thermall
 fastest run wall (scan control, dominated by the in-binary engine setup at c=64): 0.536s — consistent with the probe-A in-process upper bound of 0.79s
 
 
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 (limit 16); shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    541.9 |    552.0 |   15.117 |    8192 |   3.9658 |    1.00x |   0.94x
+ssd c=2 p=16         |    850.0 |    892.2 |    9.638 |    8192 |   3.9968 |    1.57x |   1.48x
+ssd c=4 p=16         |   1142.4 |   1198.3 |    7.171 |    8192 |   4.0448 |    2.11x |   1.98x
+ssd c=8 p=16         |   1467.7 |   1571.5 |    5.581 |    8192 |   4.3043 |    2.71x |   2.55x
+ssd c=16 p=16        |   1693.6 |   1825.2 |    4.837 |    8192 |   4.2881 |    3.13x |   2.94x
+ssd c=32 p=16        |   1870.9 |   2008.5 |    4.379 |    8192 |   3.8265 |    3.45x |   3.25x
+ssd c=64 p=16        |   1995.6 |   2165.9 |    4.105 |    8192 |   3.6150 |    3.68x |   3.46x
+
+
+== phase B: dstate at chunk 64 ==
+
+== phase B: --dstate sweep at chunk 64 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=64 p=4         |   2069.1 |   2250.0 |    3.959 |    8192 |   3.6738 |    1.04x |   3.59x
+ssd c=64 p=16        |   1975.7 |   2165.9 |    4.146 |    8192 |   3.6150 |    0.99x |   3.43x
+ssd c=64 p=64        |   1739.3 |   1870.4 |    4.710 |    8192 |   3.7762 |    0.87x |   3.02x
+
+
+== phase C: layers at chunk 64 ==
+
+== phase C: --layers sweep at chunk 64 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=64 p=16 L=1    |   1992.9 |   2164.2 |    4.111 |    8192 |   3.6150 |    1.00x |   3.46x
+ssd c=64 p=16 L=2    |   1074.0 |   1124.1 |    7.627 |    8192 |   3.6870 |    0.54x |   1.86x
+ssd c=64 p=16 L=4    |    554.8 |    571.2 |   14.766 |    8192 |   3.6243 |    0.28x |   0.96x
+
+
+== phase D: spines at chunk 64 ==
+
+== phase D: cross-spine controls at chunk 64 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=64             |    925.2 |    971.6 |    8.854 |    8192 |   3.1462 |    0.46x |   1.61x
+scan c=64            |  15562.3 |  21483.6 |    0.526 |    8192 |   3.2374 |    7.80x |  27.02x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 64 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=64 -> 1995.6 tok/s; vs this sweep's c=1 point 3.68x; vs README recurrent (576) 3.46x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          541.9 [  1.00x,   0.94x]
+  ssd c=2 p=16          850.0 [  1.57x,   1.48x]
+  ssd c=4 p=16         1142.4 [  2.11x,   1.98x]
+  ssd c=8 p=16         1467.7 [  2.71x,   2.55x]
+  ssd c=16 p=16        1693.6 [  3.13x,   2.94x]
+  ssd c=32 p=16        1870.9 [  3.45x,   3.25x]
+  ssd c=64 p=16        1995.6 [  3.68x,   3.46x]
+
+p (dstate, p=16 base) at chunk 64: p=4 2069.1 (faster, 1.04x of p=16) | p=16(A) 1995.6 | p=16(B) 1975.7 | p=64 1739.3 (SLOWER (k_ssd gets heavier), 0.87x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 64: L=1(A) 1995.6 | L=1(C) 1992.9 | L=2 1074.0 (SLOWER (k_ssd gets heavier), 0.54x of L=1) | L=4 554.8 (SLOWER (k_ssd gets heavier), 0.28x of L=1)
+
+spines at c=64: ssd 1995.6 | scan 15562.3 (7.80x) | recurrent 925.2 (0.46x) tok/s; ssd/scan = 0.13x, ssd/recurrent = 2.16x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 1467.7 (1.06x of 1379) | recurrent at c=64 = 925.2 (1.04x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A c=64: 1995.6
+  B p=16: 1975.7
+  C L=1: 1992.9 -> spread 1.0%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 15 runs: min=0.092s avg=0.105s max=0.108s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall (scan control, dominated by the in-binary engine setup at c=64): 0.526s — consistent with the probe-A in-process upper bound of 0.79s
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 (limit 16); shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    566.0 |    576.1 |   14.474 |    8192 |   3.9658 |    1.00x |   0.98x
+ssd c=2 p=16         |   1103.5 |   1145.2 |    7.424 |    8192 |   3.9968 |    1.95x |   1.92x
+ssd c=4 p=16         |   2094.9 |   2302.3 |    3.910 |    8192 |   4.0448 |    3.70x |   3.64x
+ssd c=8 p=16         |   3840.0 |   4604.0 |    2.133 |    8192 |   4.3043 |    6.78x |   6.67x
+ssd c=16 p=16        |   6543.4 |   9039.5 |    1.252 |    8192 |   4.2881 |   11.56x |  11.36x
+ssd c=32 p=16        |   9525.1 |  13224.4 |    0.860 |    8192 |   3.8265 |   16.83x |  16.54x
+ssd c=64 p=16        |  14805.8 |  17286.3 |    0.553 |    8192 |   3.6150 |   26.16x |  25.70x
+
+
+== phase B: dstate at chunk 64 ==
+
+== phase B: --dstate sweep at chunk 64 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=64 p=4         |  15765.3 |  18321.6 |    0.520 |    8192 |   3.6738 |    1.06x |  27.37x
+ssd c=64 p=16        |  14779.5 |  17327.0 |    0.554 |    8192 |   3.6150 |    1.00x |  25.66x
+ssd c=64 p=64        |  14198.4 |  16812.2 |    0.577 |    8192 |   3.7762 |    0.96x |  24.65x
+
+
+== phase C: layers at chunk 64 ==
+
+== phase C: --layers sweep at chunk 64 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=64 p=16 L=1    |  14864.2 |  17493.8 |    0.551 |    8192 |   3.6150 |    1.00x |  25.81x
+ssd c=64 p=16 L=2    |  11104.5 |  13789.8 |    0.738 |    8192 |   3.6870 |    0.75x |  19.28x
+ssd c=64 p=16 L=4    |   7862.4 |  11120.4 |    1.042 |    8192 |   3.6243 |    0.53x |  13.65x
+
+
+== phase D: spines at chunk 64 ==
+
+== phase D: cross-spine controls at chunk 64 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=64             |    921.6 |    974.3 |    8.889 |    8192 |   3.1462 |    0.06x |   1.60x
+scan c=64            |  14849.9 |  18037.6 |    0.552 |    8192 |   3.2374 |    1.00x |  25.78x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 64 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=64 -> 14805.8 tok/s; vs this sweep's c=1 point 26.16x; vs README recurrent (576) 25.70x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          566.0 [  1.00x,   0.98x]
+  ssd c=2 p=16         1103.5 [  1.95x,   1.92x]
+  ssd c=4 p=16         2094.9 [  3.70x,   3.64x]
+  ssd c=8 p=16         3840.0 [  6.78x,   6.67x]
+  ssd c=16 p=16        6543.4 [ 11.56x,  11.36x]
+  ssd c=32 p=16        9525.1 [ 16.83x,  16.54x]
+  ssd c=64 p=16       14805.8 [ 26.16x,  25.70x]
+
+p (dstate, p=16 base) at chunk 64: p=4 15765.3 (faster, 1.06x of p=16) | p=16(A) 14805.8 | p=16(B) 14779.5 | p=64 14198.4 (SLOWER (k_ssd gets heavier), 0.96x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 64: L=1(A) 14805.8 | L=1(C) 14864.2 | L=2 11104.5 (SLOWER (k_ssd gets heavier), 0.75x of L=1) | L=4 7862.4 (SLOWER (k_ssd gets heavier), 0.53x of L=1)
+
+spines at c=64: ssd 14805.8 | scan 14849.9 (1.00x) | recurrent 921.6 (0.06x) tok/s; ssd/scan = 1.00x, ssd/recurrent = 16.06x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3840.0 (2.78x of 1379) | recurrent at c=64 = 921.6 (1.04x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A c=64: 14805.8
+  B p=16: 14779.5
+  C L=1: 14864.2 -> spread 0.6%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 15 runs: min=0.103s avg=0.107s max=0.111s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall (scan control, dominated by the in-binary engine setup at c=64): 0.520s — consistent with the probe-A in-process upper bound of 0.79s
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 6 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256] at p=16 L=1; the G2 (c)/(d) probe: mt=4096 and mt=16384 at the argmax flags + mt=16384 at the OLD argmax c=64) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    569.1 |    576.5 |   14.395 |    8192 |   3.9658 |    1.00x |   0.99x
+ssd c=2 p=16         |   1104.7 |   1150.3 |    7.416 |    8192 |   3.9968 |    1.94x |   1.92x
+ssd c=4 p=16         |   2101.7 |   2302.2 |    3.898 |    8192 |   4.0448 |    3.69x |   3.65x
+ssd c=8 p=16         |   3888.0 |   4575.5 |    2.107 |    8192 |   4.3043 |    6.83x |   6.75x
+ssd c=16 p=16        |   6758.3 |   9122.2 |    1.212 |    8192 |   4.2881 |   11.88x |  11.73x
+ssd c=32 p=16        |  10545.8 |  14586.2 |    0.777 |    8192 |   3.8265 |   18.53x |  18.31x
+ssd c=64 p=16        |  14895.3 |  17401.2 |    0.550 |    8192 |   3.6150 |   26.17x |  25.86x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19568.1 |  24157.7 |    0.419 |    8192 |   3.5686 |   34.38x |  33.97x
+ssd c=128 p=16       |  23743.5 |  30660.1 |    0.345 |    8192 |   3.5243 |   41.72x |  41.22x
+ssd c=192 p=16       |  28697.6 |  40238.8 |    0.285 |    8192 |   3.5321 |   50.43x |  49.82x
+ssd c=256 p=16       |  31978.9 |  46059.0 |    0.256 |    8192 |   3.6444 |   56.19x |  55.52x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=256 -> 31978.9 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          569.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1104.7 [  1.94x,   1.92x]
+  ssd c=4 p=16         2101.7 [  3.69x,   3.65x]
+  ssd c=8 p=16         3888.0 [  6.83x,   6.75x]
+  ssd c=16 p=16        6758.3 [ 11.88x,  11.73x]
+  ssd c=32 p=16       10545.8 [ 18.53x,  18.31x]
+  ssd c=64 p=16       14895.3 [ 26.17x,  25.86x]
+  ssd c=96 p=16       19568.1 [ 34.38x,  33.97x]
+  ssd c=128 p=16      23743.5 [ 41.72x,  41.22x]
+  ssd c=192 p=16      28697.6 [ 50.43x,  49.82x]
+  ssd c=256 p=16      31978.9 [ 56.19x,  55.52x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (14895.3); the continuation argmax over A ∪ A2 is C=256 (31978.9) — the argmax MOVED to 256
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+
+== phase B: dstate at chunk 256 ==
+
+== phase B: --dstate sweep at chunk 256 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=256 p=4        |  33992.1 |  47995.7 |    0.241 |    8192 |   3.8754 |    1.06x |  59.01x
+ssd c=256 p=16       |  32548.6 |  47217.7 |    0.252 |    8192 |   3.6444 |    1.02x |  56.51x
+ssd c=256 p=64       |  23829.5 |  33782.2 |    0.344 |    8192 |   4.1955 |    0.75x |  41.37x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point
+flags                  |    tok/s |   wall_s |  tokens
+----------------------------------------------------
+ssd c=256 p=16 mt=4096 |  32255.6 |    0.254 |    8192
+ssd c=256 p=16 mt=16384 |  32293.7 |    0.254 |    8192
+ssd c=64 p=16 mt=16384 |  14870.0 |    0.551 |    8192
+
+(d) setup_share estimate (wall(T) = setup + gpu·T at FIXED flags, flags ssd c=256 p=16):
+  wall(4096)=0.254s wall(16384)=0.254s
+  -> engine setup ≈ 0.254s | gpu-only ≈ -0.0 µs/token ≈ 1000000000.0 gpu-only tok/s (c-independent by assumption; c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.254s, setup ≈ 100.1% of it (the mt=8192-equivalent wall is interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12k tokens apart — thermal drift and jitter share the residual)
+(c) at mt=16384, c=256: whole-run tok/s 32293.7 (vs the same flags at mt=8192 31978.9, ×1.01x); setup-bound tok/s CEILING at 16384 would be 64485.99602210409
+
+(c) at mt=16384, c=64: whole-run tok/s 14870.0 — gpu-only ≈ 55195.2 tok/s via (wall − setup)/16384 with the (d) setup at c=256 (c-independence of the setup assumed, disclosed above)
+
+
+== phase C: layers at chunk 256 ==
+
+== phase C: --layers sweep at chunk 256 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=256 p=16 L=1   |  33166.8 |  48919.3 |    0.247 |    8192 |   3.6444 |    1.04x |  57.58x
+ssd c=256 p=16 L=2   |  22663.1 |  32283.2 |    0.361 |    8192 |   3.8512 |    0.71x |  39.35x
+ssd c=256 p=16 L=4   |  14293.1 |  19575.7 |    0.573 |    8192 |   3.8694 |    0.45x |  24.81x
+
+
+== phase D: spines at chunk 256 ==
+
+== phase D: cross-spine controls at chunk 256 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=256            |    937.6 |    996.1 |    8.737 |    8192 |   3.2748 |    0.03x |   1.63x
+scan c=256           |  21176.0 |  27434.0 |    0.387 |    8192 |   3.2276 |    0.66x |  36.76x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d4k/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d16k/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64mt16k/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 256 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=256 -> 31978.9 tok/s; vs this sweep's c=1 point 56.19x; vs README recurrent (576) 55.52x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          569.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1104.7 [  1.94x,   1.92x]
+  ssd c=4 p=16         2101.7 [  3.69x,   3.65x]
+  ssd c=8 p=16         3888.0 [  6.83x,   6.75x]
+  ssd c=16 p=16        6758.3 [ 11.88x,  11.73x]
+  ssd c=32 p=16       10545.8 [ 18.53x,  18.31x]
+  ssd c=64 p=16       14895.3 [ 26.17x,  25.86x]
+
+p (dstate, p=16 base) at chunk 256: p=4 33992.1 (faster, 1.06x of p=16) | p=16(A) 31978.9 | p=16(B) 32548.6 | p=64 23829.5 (SLOWER (k_ssd gets heavier), 0.75x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 256: L=1(A) 31978.9 | L=1(C) 33166.8 | L=2 22663.1 (SLOWER (k_ssd gets heavier), 0.71x of L=1) | L=4 14293.1 (SLOWER (k_ssd gets heavier), 0.45x of L=1)
+
+spines at c=256: ssd 31978.9 | scan 21176.0 (0.66x) | recurrent 937.6 (0.03x) tok/s; ssd/scan = 1.51x, ssd/recurrent = 34.11x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3888.0 (2.82x of 1379) | recurrent at c=256 = 937.6 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A c=64: 14895.3
+  B p=16: 32548.6
+  C L=1: 33166.8 -> spread 122.7%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 22 runs: min=0.093s avg=0.109s max=0.122s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall (scan control, dominated by the in-binary engine setup at c=64): 0.241s — consistent with the probe-A in-process upper bound of 0.79s
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO operating points — the G2 argmax c=256 and the pre-G2 argmax c=64 — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    567.3 |    576.4 |   14.441 |    8192 |   3.9658 |    1.00x |   0.98x
+ssd c=2 p=16         |   1105.3 |   1146.1 |    7.412 |    8192 |   3.9968 |    1.95x |   1.92x
+ssd c=4 p=16         |   2108.4 |   2295.9 |    3.885 |    8192 |   4.0448 |    3.72x |   3.66x
+ssd c=8 p=16         |   3913.4 |   4569.3 |    2.093 |    8192 |   4.3043 |    6.90x |   6.79x
+ssd c=16 p=16        |   6665.6 |   9088.2 |    1.229 |    8192 |   4.2881 |   11.75x |  11.57x
+ssd c=32 p=16        |   9831.2 |  13734.3 |    0.833 |    8192 |   3.8265 |   17.33x |  17.07x
+ssd c=64 p=16        |  15012.0 |  17431.5 |    0.546 |    8192 |   3.6150 |   26.46x |  26.06x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19738.7 |  24236.4 |    0.415 |    8192 |   3.5686 |   34.80x |  34.27x
+ssd c=128 p=16       |  23385.1 |  30528.3 |    0.350 |    8192 |   3.5243 |   41.22x |  40.60x
+ssd c=192 p=16       |  29158.7 |  40596.8 |    0.281 |    8192 |   3.5321 |   51.40x |  50.62x
+ssd c=256 p=16       |  33241.2 |  49427.5 |    0.246 |    8192 |   3.6444 |   58.60x |  57.71x
+ssd c=320 p=16       |  33788.2 |  51602.3 |    0.242 |    8192 |   3.7500 |   59.56x |  58.66x
+ssd c=384 p=16       |  34553.1 |  54058.2 |    0.237 |    8192 |   3.8374 |   60.91x |  59.99x
+ssd c=512 p=16       |  36078.1 |  64985.0 |    0.227 |    8192 |   4.0247 |   63.60x |  62.64x
+ssd c=1024 p=16      |  32909.9 | 181492.8 |    0.249 |    8192 |   4.7359 |   58.02x |  57.14x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 36078.1 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          567.3 [  1.00x,   0.98x]
+  ssd c=2 p=16         1105.3 [  1.95x,   1.92x]
+  ssd c=4 p=16         2108.4 [  3.72x,   3.66x]
+  ssd c=8 p=16         3913.4 [  6.90x,   6.79x]
+  ssd c=16 p=16        6665.6 [ 11.75x,  11.57x]
+  ssd c=32 p=16        9831.2 [ 17.33x,  17.07x]
+  ssd c=64 p=16       15012.0 [ 26.46x,  26.06x]
+  ssd c=96 p=16       19738.7 [ 34.80x,  34.27x]
+  ssd c=128 p=16      23385.1 [ 41.22x,  40.60x]
+  ssd c=192 p=16      29158.7 [ 51.40x,  50.62x]
+  ssd c=256 p=16      33241.2 [ 58.60x,  57.71x]
+  ssd c=320 p=16      33788.2 [ 59.56x,  58.66x]
+  ssd c=384 p=16      34553.1 [ 60.91x,  59.99x]
+  ssd c=512 p=16      36078.1 [ 63.60x,  62.64x]
+  ssd c=1024 p=16     32909.9 [ 58.02x,  57.14x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (15012.0); the continuation argmax over A ∪ A2 is C=512 (36078.1) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  38812.6 |  68563.3 |    0.211 |    8192 |   4.2616 |    1.08x |  67.38x
+ssd c=512 p=16       |  36184.0 |  66820.4 |    0.226 |    8192 |   4.0247 |    1.00x |  62.82x
+ssd c=512 p=64       |  22798.5 |  42047.9 |    0.359 |    8192 |   4.7846 |    0.63x |  39.58x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  24567.5 |    0.167 |    4096
+ssd c=256 p=16 mt=16384  |  39458.5 |    0.415 |   16384
+ssd c=64 p=16 mt=4096    |  13188.5 |    0.311 |    4096
+ssd c=64 p=16 mt=16384   |  17418.3 |    0.941 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.167s wall(16384)=0.415s
+  -> engine setup ≈ 0.084s | gpu-only ≈ 20.22 µs/token ≈ 49449.3 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.250s, setup ≈ 33.6% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.311s wall(16384)=0.941s
+  -> engine setup ≈ 0.101s | gpu-only ≈ 51.27 µs/token ≈ 19503.3 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.521s, setup ≈ 19.3% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 39458.5 | c=64 17418.3 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36592.7 |  66885.9 |    0.224 |    8192 |   4.0247 |    1.01x |  63.53x
+ssd c=512 p=16 L=2   |  22324.4 |  41330.8 |    0.367 |    8192 |   4.5417 |    0.62x |  38.76x
+ssd c=512 p=16 L=4   |  13453.6 |  25706.0 |    0.609 |    8192 |   4.4628 |    0.37x |  23.36x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    940.3 |   1876.7 |    8.712 |    8192 |   3.5829 |    0.03x |   1.63x
+scan c=512           |  24110.9 |  39828.5 |    0.340 |    8192 |   3.5010 |    0.67x |  41.86x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 36078.1 tok/s; vs this sweep's c=1 point 63.60x; vs README recurrent (576) 62.64x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          567.3 [  1.00x,   0.98x]
+  ssd c=2 p=16         1105.3 [  1.95x,   1.92x]
+  ssd c=4 p=16         2108.4 [  3.72x,   3.66x]
+  ssd c=8 p=16         3913.4 [  6.90x,   6.79x]
+  ssd c=16 p=16        6665.6 [ 11.75x,  11.57x]
+  ssd c=32 p=16        9831.2 [ 17.33x,  17.07x]
+  ssd c=64 p=16       15012.0 [ 26.46x,  26.06x]
+
+p (dstate, p=16 base) at chunk 512: p=4 38812.6 (faster, 1.08x of p=16) | p=16(A) 36078.1 | p=16(B) 36184.0 | p=64 22798.5 (SLOWER (k_ssd gets heavier), 0.63x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 36078.1 | L=1(C) 36592.7 | L=2 22324.4 (SLOWER (k_ssd gets heavier), 0.62x of L=1) | L=4 13453.6 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 36078.1 | scan 24110.9 (0.67x) | recurrent 940.3 (0.03x) tok/s; ssd/scan = 1.50x, ssd/recurrent = 38.37x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3913.4 (2.84x of 1379) | recurrent at c=512 = 940.3 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies:
+  ssd c=256 p=16 mt=4096: tokens=4096 (expected 8192)
+  ssd c=256 p=16 mt=16384: tokens=16384 (expected 8192)
+  ssd c=64 p=16 mt=4096: tokens=4096 (expected 8192)
+  ssd c=64 p=16 mt=16384: tokens=16384 (expected 8192)
+
+canonical-point repeats (same flags, run order A->C):
+  A c=64: 15012.0
+  B p=16: 36184.0
+  C L=1: 36592.7 -> spread 143.8%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.094s avg=0.110s max=0.121s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall (scan control, dominated by the in-binary engine setup at c=64): 0.167s — consistent with the probe-A in-process upper bound of 0.79s
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO operating points — the G2 argmax c=256 and the pre-G2 argmax c=64 — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    562.0 |    576.6 |   14.577 |    8192 |   3.9658 |    1.00x |   0.98x
+ssd c=2 p=16         |   1107.3 |   1151.5 |    7.398 |    8192 |   3.9968 |    1.97x |   1.92x
+ssd c=4 p=16         |   2122.5 |   2296.6 |    3.860 |    8192 |   4.0448 |    3.78x |   3.68x
+ssd c=8 p=16         |   3823.7 |   4571.5 |    2.142 |    8192 |   4.3043 |    6.80x |   6.64x
+ssd c=16 p=16        |   6733.4 |   9092.1 |    1.217 |    8192 |   4.2881 |   11.98x |  11.69x
+ssd c=32 p=16        |   9913.5 |  13912.9 |    0.826 |    8192 |   3.8265 |   17.64x |  17.21x
+ssd c=64 p=16        |  15024.9 |  17506.1 |    0.545 |    8192 |   3.6150 |   26.73x |  26.08x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  20315.8 |  24347.5 |    0.403 |    8192 |   3.5686 |   36.15x |  35.27x
+ssd c=128 p=16       |  23463.0 |  30616.4 |    0.349 |    8192 |   3.5243 |   41.75x |  40.73x
+ssd c=192 p=16       |  29374.8 |  40807.0 |    0.279 |    8192 |   3.5321 |   52.27x |  51.00x
+ssd c=256 p=16       |  32741.2 |  47697.2 |    0.250 |    8192 |   3.6444 |   58.26x |  56.84x
+ssd c=320 p=16       |  33241.1 |  48875.9 |    0.246 |    8192 |   3.7500 |   59.15x |  57.71x
+ssd c=384 p=16       |  34371.9 |  53070.5 |    0.238 |    8192 |   3.8374 |   61.16x |  59.67x
+ssd c=512 p=16       |  36108.0 |  66908.7 |    0.227 |    8192 |   4.0247 |   64.25x |  62.69x
+ssd c=1024 p=16      |  32594.9 | 181568.3 |    0.251 |    8192 |   4.7359 |   58.00x |  56.59x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 36108.0 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          562.0 [  1.00x,   0.98x]
+  ssd c=2 p=16         1107.3 [  1.97x,   1.92x]
+  ssd c=4 p=16         2122.5 [  3.78x,   3.68x]
+  ssd c=8 p=16         3823.7 [  6.80x,   6.64x]
+  ssd c=16 p=16        6733.4 [ 11.98x,  11.69x]
+  ssd c=32 p=16        9913.5 [ 17.64x,  17.21x]
+  ssd c=64 p=16       15024.9 [ 26.73x,  26.08x]
+  ssd c=96 p=16       20315.8 [ 36.15x,  35.27x]
+  ssd c=128 p=16      23463.0 [ 41.75x,  40.73x]
+  ssd c=192 p=16      29374.8 [ 52.27x,  51.00x]
+  ssd c=256 p=16      32741.2 [ 58.26x,  56.84x]
+  ssd c=320 p=16      33241.1 [ 59.15x,  57.71x]
+  ssd c=384 p=16      34371.9 [ 61.16x,  59.67x]
+  ssd c=512 p=16      36108.0 [ 64.25x,  62.69x]
+  ssd c=1024 p=16     32594.9 [ 58.00x,  56.59x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (15024.9); the continuation argmax over A ∪ A2 is C=512 (36108.0) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  38689.0 |  68217.3 |    0.212 |    8192 |   4.2616 |    1.07x |  67.17x
+ssd c=512 p=16       |  35969.9 |  66263.6 |    0.228 |    8192 |   4.0247 |    1.00x |  62.45x
+ssd c=512 p=64       |  22534.0 |  41734.6 |    0.364 |    8192 |   4.7846 |    0.62x |  39.12x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  24874.9 |    0.165 |    4096
+ssd c=256 p=16 mt=16384  |  39645.4 |    0.413 |   16384
+ssd c=64 p=16 mt=4096    |  13261.2 |    0.309 |    4096
+ssd c=64 p=16 mt=16384   |  17458.6 |    0.938 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.165s wall(16384)=0.413s
+  -> engine setup ≈ 0.082s | gpu-only ≈ 20.23 µs/token ≈ 49428.8 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.248s, setup ≈ 33.0% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.309s wall(16384)=0.938s
+  -> engine setup ≈ 0.099s | gpu-only ≈ 51.24 µs/token ≈ 19517.8 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.519s, setup ≈ 19.1% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 39645.4 | c=64 17458.6 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36219.6 |  66385.9 |    0.226 |    8192 |   4.0247 |    1.00x |  62.88x
+ssd c=512 p=16 L=2   |  23018.2 |  40905.2 |    0.356 |    8192 |   4.5417 |    0.64x |  39.96x
+ssd c=512 p=16 L=4   |  13532.6 |  25671.9 |    0.605 |    8192 |   4.4628 |    0.37x |  23.49x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    939.3 |   1850.4 |    8.721 |    8192 |   3.5829 |    0.03x |   1.63x
+scan c=512           |  24013.4 |  39002.4 |    0.341 |    8192 |   3.5010 |    0.67x |  41.69x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 36108.0 tok/s; vs this sweep's c=1 point 64.25x; vs README recurrent (576) 62.69x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          562.0 [  1.00x,   0.98x]
+  ssd c=2 p=16         1107.3 [  1.97x,   1.92x]
+  ssd c=4 p=16         2122.5 [  3.78x,   3.68x]
+  ssd c=8 p=16         3823.7 [  6.80x,   6.64x]
+  ssd c=16 p=16        6733.4 [ 11.98x,  11.69x]
+  ssd c=32 p=16        9913.5 [ 17.64x,  17.21x]
+  ssd c=64 p=16       15024.9 [ 26.73x,  26.08x]
+
+p (dstate, p=16 base) at chunk 512: p=4 38689.0 (faster, 1.07x of p=16) | p=16(A) 36108.0 | p=16(B) 35969.9 | p=64 22534.0 (SLOWER (k_ssd gets heavier), 0.62x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 36108.0 | L=1(C) 36219.6 | L=2 23018.2 (SLOWER (k_ssd gets heavier), 0.64x of L=1) | L=4 13532.6 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 36108.0 | scan 24013.4 (0.67x) | recurrent 939.3 (0.03x) tok/s; ssd/scan = 1.50x, ssd/recurrent = 38.44x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3823.7 (2.77x of 1379) | recurrent at c=512 = 939.3 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies:
+  ssd c=256 p=16 mt=4096: tokens=4096 (expected 8192)
+  ssd c=256 p=16 mt=16384: tokens=16384 (expected 8192)
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 36108.0
+  B p=16 (same flags): 35969.9
+  C L=1 (same flags): 36219.6 -> spread 0.7%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.094s avg=0.109s max=0.115s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.165s (per the G2 (d) differencing, engine setup ≈ 0.084–0.101 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO operating points — the G2 argmax c=256 and the pre-G2 argmax c=64 — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    558.8 |    572.2 |   14.660 |    8192 |   3.9658 |    1.00x |   0.97x
+ssd c=2 p=16         |   1102.5 |   1147.0 |    7.430 |    8192 |   3.9968 |    1.97x |   1.91x
+ssd c=4 p=16         |   2114.6 |   2299.4 |    3.874 |    8192 |   4.0448 |    3.78x |   3.67x
+ssd c=8 p=16         |   3844.1 |   4586.0 |    2.131 |    8192 |   4.3043 |    6.88x |   6.67x
+ssd c=16 p=16        |   6807.6 |   9086.0 |    1.203 |    8192 |   4.2881 |   12.18x |  11.82x
+ssd c=32 p=16        |   9880.3 |  13833.5 |    0.829 |    8192 |   3.8265 |   17.68x |  17.15x
+ssd c=64 p=16        |  14961.7 |  17464.7 |    0.548 |    8192 |   3.6150 |   26.78x |  25.98x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19658.8 |  24198.5 |    0.417 |    8192 |   3.5686 |   35.18x |  34.13x
+ssd c=128 p=16       |  23542.9 |  30682.6 |    0.348 |    8192 |   3.5243 |   42.13x |  40.87x
+ssd c=192 p=16       |  29347.7 |  41028.8 |    0.279 |    8192 |   3.5321 |   52.52x |  50.95x
+ssd c=256 p=16       |  32301.6 |  46473.7 |    0.254 |    8192 |   3.6444 |   57.81x |  56.08x
+ssd c=320 p=16       |  33310.2 |  49410.0 |    0.246 |    8192 |   3.7500 |   59.61x |  57.83x
+ssd c=384 p=16       |  34812.6 |  54213.0 |    0.235 |    8192 |   3.8374 |   62.30x |  60.44x
+ssd c=512 p=16       |  36053.3 |  66197.7 |    0.227 |    8192 |   4.0247 |   64.52x |  62.59x
+ssd c=1024 p=16      |  32512.1 | 180325.9 |    0.252 |    8192 |   4.7359 |   58.18x |  56.44x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 36053.3 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          558.8 [  1.00x,   0.97x]
+  ssd c=2 p=16         1102.5 [  1.97x,   1.91x]
+  ssd c=4 p=16         2114.6 [  3.78x,   3.67x]
+  ssd c=8 p=16         3844.1 [  6.88x,   6.67x]
+  ssd c=16 p=16        6807.6 [ 12.18x,  11.82x]
+  ssd c=32 p=16        9880.3 [ 17.68x,  17.15x]
+  ssd c=64 p=16       14961.7 [ 26.78x,  25.98x]
+  ssd c=96 p=16       19658.8 [ 35.18x,  34.13x]
+  ssd c=128 p=16      23542.9 [ 42.13x,  40.87x]
+  ssd c=192 p=16      29347.7 [ 52.52x,  50.95x]
+  ssd c=256 p=16      32301.6 [ 57.81x,  56.08x]
+  ssd c=320 p=16      33310.2 [ 59.61x,  57.83x]
+  ssd c=384 p=16      34812.6 [ 62.30x,  60.44x]
+  ssd c=512 p=16      36053.3 [ 64.52x,  62.59x]
+  ssd c=1024 p=16     32512.1 [ 58.18x,  56.44x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (14961.7); the continuation argmax over A ∪ A2 is C=512 (36053.3) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+  (quality note: the chunk lever is NOT CE-neutral — argmax row CE=Some(4.024662) vs the c=64 row CE=Some(3.615016); a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  38190.6 |  67682.2 |    0.215 |    8192 |   4.2616 |    1.06x |  66.30x
+ssd c=512 p=16       |  36737.8 |  67031.1 |    0.223 |    8192 |   4.0247 |    1.02x |  63.78x
+ssd c=512 p=64       |  22571.9 |  41597.9 |    0.363 |    8192 |   4.7846 |    0.63x |  39.19x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  24713.2 |    0.166 |    4096
+ssd c=256 p=16 mt=16384  |  40202.1 |    0.408 |   16384
+ssd c=64 p=16 mt=4096    |  12910.4 |    0.317 |    4096
+ssd c=64 p=16 mt=16384   |  17499.9 |    0.936 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.166s wall(16384)=0.408s
+  -> engine setup ≈ 0.085s | gpu-only ≈ 19.68 µs/token ≈ 50818.9 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.246s, setup ≈ 34.6% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.317s wall(16384)=0.936s
+  -> engine setup ≈ 0.111s | gpu-only ≈ 50.37 µs/token ≈ 19852.4 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.524s, setup ≈ 21.2% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 40202.1 | c=64 17499.9 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36553.3 |  68447.2 |    0.224 |    8192 |   4.0247 |    1.01x |  63.46x
+ssd c=512 p=16 L=2   |  22280.6 |  41195.7 |    0.368 |    8192 |   4.5417 |    0.62x |  38.68x
+ssd c=512 p=16 L=4   |  13472.2 |  25690.8 |    0.608 |    8192 |   4.4628 |    0.37x |  23.39x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    940.8 |   1896.0 |    8.708 |    8192 |   3.5829 |    0.03x |   1.63x
+scan c=512           |  23847.2 |  39374.9 |    0.344 |    8192 |   3.5010 |    0.66x |  41.40x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 36053.3 tok/s; vs this sweep's c=1 point 64.52x; vs README recurrent (576) 62.59x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          558.8 [  1.00x,   0.97x]
+  ssd c=2 p=16         1102.5 [  1.97x,   1.91x]
+  ssd c=4 p=16         2114.6 [  3.78x,   3.67x]
+  ssd c=8 p=16         3844.1 [  6.88x,   6.67x]
+  ssd c=16 p=16        6807.6 [ 12.18x,  11.82x]
+  ssd c=32 p=16        9880.3 [ 17.68x,  17.15x]
+  ssd c=64 p=16       14961.7 [ 26.78x,  25.98x]
+
+p (dstate, p=16 base) at chunk 512: p=4 38190.6 (faster, 1.06x of p=16) | p=16(A) 36053.3 | p=16(B) 36737.8 | p=64 22571.9 (SLOWER (k_ssd gets heavier), 0.63x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 36053.3 | L=1(C) 36553.3 | L=2 22280.6 (SLOWER (k_ssd gets heavier), 0.62x of L=1) | L=4 13472.2 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 36053.3 | scan 23847.2 (0.66x) | recurrent 940.8 (0.03x) tok/s; ssd/scan = 1.51x, ssd/recurrent = 38.32x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3844.1 (2.79x of 1379) | recurrent at c=512 = 940.8 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 36053.3
+  B p=16 (same flags): 36737.8
+  C L=1 (same flags): 36553.3 -> spread 1.9%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.092s avg=0.109s max=0.117s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.166s (per the G2 (d) differencing, engine setup ≈ 0.084–0.101 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO operating points — the G2 argmax c=256 and the pre-G2 argmax c=64 — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    569.1 |    575.6 |   14.394 |    8192 |   3.9658 |    1.00x |   0.99x
+ssd c=2 p=16         |   1103.8 |   1152.6 |    7.421 |    8192 |   3.9968 |    1.94x |   1.92x
+ssd c=4 p=16         |   2099.5 |   2288.5 |    3.902 |    8192 |   4.0448 |    3.69x |   3.65x
+ssd c=8 p=16         |   3919.6 |   4572.0 |    2.090 |    8192 |   4.3043 |    6.89x |   6.80x
+ssd c=16 p=16        |   6617.6 |   9102.9 |    1.238 |    8192 |   4.2881 |   11.63x |  11.49x
+ssd c=32 p=16        |   9867.4 |  14007.0 |    0.830 |    8192 |   3.8265 |   17.34x |  17.13x
+ssd c=64 p=16        |  14833.2 |  17293.9 |    0.552 |    8192 |   3.6150 |   26.06x |  25.75x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19529.0 |  24224.6 |    0.419 |    8192 |   3.5686 |   34.31x |  33.90x
+ssd c=128 p=16       |  23060.6 |  30662.0 |    0.355 |    8192 |   3.5243 |   40.52x |  40.04x
+ssd c=192 p=16       |  28788.7 |  40326.9 |    0.285 |    8192 |   3.5321 |   50.58x |  49.98x
+ssd c=256 p=16       |  32471.3 |  47414.5 |    0.252 |    8192 |   3.6444 |   57.05x |  56.37x
+ssd c=320 p=16       |  33184.7 |  49147.0 |    0.247 |    8192 |   3.7500 |   58.31x |  57.61x
+ssd c=384 p=16       |  34326.9 |  53326.0 |    0.239 |    8192 |   3.8374 |   60.31x |  59.60x
+ssd c=512 p=16       |  35935.1 |  66380.6 |    0.228 |    8192 |   4.0247 |   63.14x |  62.39x
+ssd c=1024 p=16      |  32676.8 | 176651.4 |    0.251 |    8192 |   4.7359 |   57.42x |  56.73x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 35935.1 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          569.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1103.8 [  1.94x,   1.92x]
+  ssd c=4 p=16         2099.5 [  3.69x,   3.65x]
+  ssd c=8 p=16         3919.6 [  6.89x,   6.80x]
+  ssd c=16 p=16        6617.6 [ 11.63x,  11.49x]
+  ssd c=32 p=16        9867.4 [ 17.34x,  17.13x]
+  ssd c=64 p=16       14833.2 [ 26.06x,  25.75x]
+  ssd c=96 p=16       19529.0 [ 34.31x,  33.90x]
+  ssd c=128 p=16      23060.6 [ 40.52x,  40.04x]
+  ssd c=192 p=16      28788.7 [ 50.58x,  49.98x]
+  ssd c=256 p=16      32471.3 [ 57.05x,  56.37x]
+  ssd c=320 p=16      33184.7 [ 58.31x,  57.61x]
+  ssd c=384 p=16      34326.9 [ 60.31x,  59.60x]
+  ssd c=512 p=16      35935.1 [ 63.14x,  62.39x]
+  ssd c=1024 p=16     32676.8 [ 57.42x,  56.73x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (14833.2); the continuation argmax over A ∪ A2 is C=512 (35935.1) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+  (quality note: the chunk lever is NOT CE-neutral — argmax row CE=Some(4.024662) vs the c=64 row CE=Some(3.615016); a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  38434.1 |  68004.1 |    0.213 |    8192 |   4.2616 |    1.07x |  66.73x
+ssd c=512 p=16       |  35995.7 |  66765.9 |    0.228 |    8192 |   4.0247 |    1.00x |  62.49x
+ssd c=512 p=64       |  22892.4 |  42421.5 |    0.358 |    8192 |   4.7846 |    0.64x |  39.74x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  24524.1 |    0.167 |    4096
+ssd c=256 p=16 mt=16384  |  39418.2 |    0.416 |   16384
+ssd c=64 p=16 mt=4096    |  13197.5 |    0.310 |    4096
+ssd c=64 p=16 mt=16384   |  17509.3 |    0.936 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.167s wall(16384)=0.416s
+  -> engine setup ≈ 0.084s | gpu-only ≈ 20.23 µs/token ≈ 49423.4 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.250s, setup ≈ 33.7% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.310s wall(16384)=0.936s
+  -> engine setup ≈ 0.102s | gpu-only ≈ 50.89 µs/token ≈ 19649.1 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.519s, setup ≈ 19.6% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 39418.2 | c=64 17509.3 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36249.3 |  66700.3 |    0.226 |    8192 |   4.0247 |    1.01x |  62.93x
+ssd c=512 p=16 L=2   |  22417.5 |  41264.2 |    0.365 |    8192 |   4.5417 |    0.62x |  38.92x
+ssd c=512 p=16 L=4   |  13447.3 |  25626.8 |    0.609 |    8192 |   4.4628 |    0.37x |  23.35x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    941.9 |   1889.4 |    8.697 |    8192 |   3.5829 |    0.03x |   1.64x
+scan c=512           |  24133.3 |  39550.7 |    0.339 |    8192 |   3.5010 |    0.67x |  41.90x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 35935.1 tok/s; vs this sweep's c=1 point 63.14x; vs README recurrent (576) 62.39x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          569.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1103.8 [  1.94x,   1.92x]
+  ssd c=4 p=16         2099.5 [  3.69x,   3.65x]
+  ssd c=8 p=16         3919.6 [  6.89x,   6.80x]
+  ssd c=16 p=16        6617.6 [ 11.63x,  11.49x]
+  ssd c=32 p=16        9867.4 [ 17.34x,  17.13x]
+  ssd c=64 p=16       14833.2 [ 26.06x,  25.75x]
+
+p (dstate, p=16 base) at chunk 512: p=4 38434.1 (faster, 1.07x of p=16) | p=16(A) 35935.1 | p=16(B) 35995.7 | p=64 22892.4 (SLOWER (k_ssd gets heavier), 0.64x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 35935.1 | L=1(C) 36249.3 | L=2 22417.5 (SLOWER (k_ssd gets heavier), 0.62x of L=1) | L=4 13447.3 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 35935.1 | scan 24133.3 (0.67x) | recurrent 941.9 (0.03x) tok/s; ssd/scan = 1.49x, ssd/recurrent = 38.15x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3919.6 (2.84x of 1379) | recurrent at c=512 = 941.9 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 35935.1
+  B p=16 (same flags): 35995.7
+  C L=1 (same flags): 36249.3 -> spread 0.9%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.092s avg=0.109s max=0.119s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.167s (per the G2 (d) differencing, engine setup ≈ 0.084–0.101 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO fixed operating points — c=256 (a mid-curve ssd point, whatever the A ∪ A2 argmax turns out to be) and c=64 (the pre-G2 argmax) — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    562.3 |    578.5 |   14.568 |    8192 |   3.9658 |    1.00x |   0.98x
+ssd c=2 p=16         |   1102.0 |   1152.8 |    7.434 |    8192 |   3.9968 |    1.96x |   1.91x
+ssd c=4 p=16         |   2104.2 |   2287.0 |    3.893 |    8192 |   4.0448 |    3.74x |   3.65x
+ssd c=8 p=16         |   3852.5 |   4571.4 |    2.126 |    8192 |   4.3043 |    6.85x |   6.69x
+ssd c=16 p=16        |   6578.5 |   9015.9 |    1.245 |    8192 |   4.2881 |   11.70x |  11.42x
+ssd c=32 p=16        |   9766.4 |  13581.1 |    0.839 |    8192 |   3.8265 |   17.37x |  16.96x
+ssd c=64 p=16        |  14887.8 |  17335.4 |    0.550 |    8192 |   3.6150 |   26.47x |  25.85x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19794.3 |  24515.3 |    0.414 |    8192 |   3.5686 |   35.20x |  34.37x
+ssd c=128 p=16       |  23207.5 |  30524.0 |    0.353 |    8192 |   3.5243 |   41.27x |  40.29x
+ssd c=192 p=16       |  28674.5 |  40143.3 |    0.286 |    8192 |   3.5321 |   50.99x |  49.78x
+ssd c=256 p=16       |  32561.4 |  47054.6 |    0.252 |    8192 |   3.6444 |   57.90x |  56.53x
+ssd c=320 p=16       |  33223.0 |  49415.8 |    0.247 |    8192 |   3.7500 |   59.08x |  57.68x
+ssd c=384 p=16       |  34648.2 |  55388.5 |    0.236 |    8192 |   3.8374 |   61.61x |  60.15x
+ssd c=512 p=16       |  35933.6 |  66005.9 |    0.228 |    8192 |   4.0247 |   63.90x |  62.38x
+ssd c=1024 p=16      |  32761.8 | 174748.7 |    0.250 |    8192 |   4.7359 |   58.26x |  56.88x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 35933.6 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          562.3 [  1.00x,   0.98x]
+  ssd c=2 p=16         1102.0 [  1.96x,   1.91x]
+  ssd c=4 p=16         2104.2 [  3.74x,   3.65x]
+  ssd c=8 p=16         3852.5 [  6.85x,   6.69x]
+  ssd c=16 p=16        6578.5 [ 11.70x,  11.42x]
+  ssd c=32 p=16        9766.4 [ 17.37x,  16.96x]
+  ssd c=64 p=16       14887.8 [ 26.47x,  25.85x]
+  ssd c=96 p=16       19794.3 [ 35.20x,  34.37x]
+  ssd c=128 p=16      23207.5 [ 41.27x,  40.29x]
+  ssd c=192 p=16      28674.5 [ 50.99x,  49.78x]
+  ssd c=256 p=16      32561.4 [ 57.90x,  56.53x]
+  ssd c=320 p=16      33223.0 [ 59.08x,  57.68x]
+  ssd c=384 p=16      34648.2 [ 61.61x,  60.15x]
+  ssd c=512 p=16      35933.6 [ 63.90x,  62.38x]
+  ssd c=1024 p=16     32761.8 [ 58.26x,  56.88x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (14887.8); the continuation argmax over A ∪ A2 is C=512 (35933.6) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+  (quality note: the chunk lever is NOT CE-neutral — argmax row CE=Some(4.024662) vs the c=64 row CE=Some(3.615016); a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  39010.3 |  69759.6 |    0.210 |    8192 |   4.2616 |    1.09x |  67.73x
+ssd c=512 p=16       |  36265.2 |  66571.1 |    0.226 |    8192 |   4.0247 |    1.01x |  62.96x
+ssd c=512 p=64       |  22678.1 |  42011.3 |    0.361 |    8192 |   4.7846 |    0.63x |  39.37x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  25453.5 |    0.161 |    4096
+ssd c=256 p=16 mt=16384  |  39266.3 |    0.417 |   16384
+ssd c=64 p=16 mt=4096    |  13143.2 |    0.312 |    4096
+ssd c=64 p=16 mt=16384   |  17373.6 |    0.943 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.161s wall(16384)=0.417s
+  -> engine setup ≈ 0.075s | gpu-only ≈ 20.86 µs/token ≈ 47937.6 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.246s, setup ≈ 30.6% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.312s wall(16384)=0.943s
+  -> engine setup ≈ 0.101s | gpu-only ≈ 51.38 µs/token ≈ 19461.7 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.522s, setup ≈ 19.4% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 39266.3 | c=64 17373.6 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36087.5 |  66274.1 |    0.227 |    8192 |   4.0247 |    1.00x |  62.65x
+ssd c=512 p=16 L=2   |  22711.8 |  40161.3 |    0.361 |    8192 |   4.5417 |    0.63x |  39.43x
+ssd c=512 p=16 L=4   |  13439.1 |  25496.2 |    0.610 |    8192 |   4.4628 |    0.37x |  23.33x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    941.7 |   1885.8 |    8.700 |    8192 |   3.5829 |    0.03x |   1.63x
+scan c=512           |  24034.0 |  39381.1 |    0.341 |    8192 |   3.5010 |    0.67x |  41.73x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 35933.6 tok/s; vs this sweep's c=1 point 63.90x; vs README recurrent (576) 62.38x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          562.3 [  1.00x,   0.98x]
+  ssd c=2 p=16         1102.0 [  1.96x,   1.91x]
+  ssd c=4 p=16         2104.2 [  3.74x,   3.65x]
+  ssd c=8 p=16         3852.5 [  6.85x,   6.69x]
+  ssd c=16 p=16        6578.5 [ 11.70x,  11.42x]
+  ssd c=32 p=16        9766.4 [ 17.37x,  16.96x]
+  ssd c=64 p=16       14887.8 [ 26.47x,  25.85x]
+
+p (dstate, p=16 base) at chunk 512: p=4 39010.3 (faster, 1.09x of p=16) | p=16(A) 35933.6 | p=16(B) 36265.2 | p=64 22678.1 (SLOWER (k_ssd gets heavier), 0.63x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 35933.6 | L=1(C) 36087.5 | L=2 22711.8 (SLOWER (k_ssd gets heavier), 0.63x of L=1) | L=4 13439.1 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 35933.6 | scan 24034.0 (0.67x) | recurrent 941.7 (0.03x) tok/s; ssd/scan = 1.50x, ssd/recurrent = 38.16x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3852.5 (2.79x of 1379) | recurrent at c=512 = 941.7 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 35933.6
+  B p=16 (same flags): 36265.2
+  C L=1 (same flags): 36087.5 -> spread 0.9%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.093s avg=0.109s max=0.116s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.161s (per the G2 (d) differencing, engine setup ≈ 0.084–0.101 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO fixed operating points — c=256 (a mid-curve ssd point, whatever the A ∪ A2 argmax turns out to be) and c=64 (the pre-G2 argmax) — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    570.1 |    577.3 |   14.369 |    8192 |   3.9658 |    1.00x |   0.99x
+ssd c=2 p=16         |   1108.2 |   1146.1 |    7.392 |    8192 |   3.9968 |    1.94x |   1.92x
+ssd c=4 p=16         |   2135.4 |   2284.1 |    3.836 |    8192 |   4.0448 |    3.75x |   3.71x
+ssd c=8 p=16         |   4021.2 |   4583.1 |    2.037 |    8192 |   4.3043 |    7.05x |   6.98x
+ssd c=16 p=16        |   7041.7 |   9020.7 |    1.163 |    8192 |   4.2881 |   12.35x |  12.23x
+ssd c=32 p=16        |  10852.9 |  13887.9 |    0.755 |    8192 |   3.8265 |   19.04x |  18.84x
+ssd c=64 p=16        |  16462.2 |  19601.1 |    0.498 |    8192 |   3.6150 |   28.87x |  28.58x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  21730.9 |  27239.9 |    0.377 |    8192 |   3.5686 |   38.12x |  37.73x
+ssd c=128 p=16       |  25739.4 |  34546.7 |    0.318 |    8192 |   3.5243 |   45.15x |  44.69x
+ssd c=192 p=16       |  31705.1 |  45677.5 |    0.258 |    8192 |   3.5321 |   55.61x |  55.04x
+ssd c=256 p=16       |  35041.8 |  52061.6 |    0.234 |    8192 |   3.6444 |   61.46x |  60.84x
+ssd c=320 p=16       |  36250.1 |  55461.5 |    0.226 |    8192 |   3.7500 |   63.58x |  62.93x
+ssd c=384 p=16       |  38244.1 |  61757.2 |    0.214 |    8192 |   3.8374 |   67.08x |  66.40x
+ssd c=512 p=16       |  38989.0 |  73969.0 |    0.210 |    8192 |   4.0247 |   68.39x |  67.69x
+ssd c=1024 p=16      |  34986.6 | 178771.8 |    0.234 |    8192 |   4.7359 |   61.37x |  60.74x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 38989.0 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          570.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1108.2 [  1.94x,   1.92x]
+  ssd c=4 p=16         2135.4 [  3.75x,   3.71x]
+  ssd c=8 p=16         4021.2 [  7.05x,   6.98x]
+  ssd c=16 p=16        7041.7 [ 12.35x,  12.23x]
+  ssd c=32 p=16       10852.9 [ 19.04x,  18.84x]
+  ssd c=64 p=16       16462.2 [ 28.87x,  28.58x]
+  ssd c=96 p=16       21730.9 [ 38.12x,  37.73x]
+  ssd c=128 p=16      25739.4 [ 45.15x,  44.69x]
+  ssd c=192 p=16      31705.1 [ 55.61x,  55.04x]
+  ssd c=256 p=16      35041.8 [ 61.46x,  60.84x]
+  ssd c=320 p=16      36250.1 [ 63.58x,  62.93x]
+  ssd c=384 p=16      38244.1 [ 67.08x,  66.40x]
+  ssd c=512 p=16      38989.0 [ 68.39x,  67.69x]
+  ssd c=1024 p=16     34986.6 [ 61.37x,  60.74x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (16462.2); the continuation argmax over A ∪ A2 is C=512 (38989.0) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+  (quality note: the chunk lever is NOT CE-neutral — argmax row CE=Some(4.024662) vs the c=64 row CE=Some(3.615016); a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  42692.6 |  78516.7 |    0.192 |    8192 |   4.2616 |    1.09x |  74.12x
+ssd c=512 p=16       |  39257.8 |  74794.1 |    0.209 |    8192 |   4.0247 |    1.01x |  68.16x
+ssd c=512 p=64       |  23715.8 |  44811.0 |    0.345 |    8192 |   4.7846 |    0.61x |  41.17x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  26950.7 |    0.152 |    4096
+ssd c=256 p=16 mt=16384  |  43385.8 |    0.378 |   16384
+ssd c=64 p=16 mt=4096    |  14233.7 |    0.288 |    4096
+ssd c=64 p=16 mt=16384   |  17958.2 |    0.912 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.152s wall(16384)=0.378s
+  -> engine setup ≈ 0.077s | gpu-only ≈ 18.36 µs/token ≈ 54455.1 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.227s, setup ≈ 33.8% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.288s wall(16384)=0.912s
+  -> engine setup ≈ 0.080s | gpu-only ≈ 50.83 µs/token ≈ 19674.3 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.496s, setup ≈ 16.0% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 43385.8 | c=64 17958.2 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  38926.2 |  73865.7 |    0.210 |    8192 |   4.0247 |    1.00x |  67.58x
+ssd c=512 p=16 L=2   |  24664.4 |  45284.7 |    0.332 |    8192 |   4.5417 |    0.63x |  42.82x
+ssd c=512 p=16 L=4   |  14631.7 |  28126.9 |    0.560 |    8192 |   4.4628 |    0.38x |  25.40x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    939.0 |   1882.7 |    8.724 |    8192 |   3.5829 |    0.02x |   1.63x
+scan c=512           |  26598.3 |  44706.3 |    0.308 |    8192 |   3.5010 |    0.68x |  46.18x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 38989.0 tok/s; vs this sweep's c=1 point 68.39x; vs README recurrent (576) 67.69x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          570.1 [  1.00x,   0.99x]
+  ssd c=2 p=16         1108.2 [  1.94x,   1.92x]
+  ssd c=4 p=16         2135.4 [  3.75x,   3.71x]
+  ssd c=8 p=16         4021.2 [  7.05x,   6.98x]
+  ssd c=16 p=16        7041.7 [ 12.35x,  12.23x]
+  ssd c=32 p=16       10852.9 [ 19.04x,  18.84x]
+  ssd c=64 p=16       16462.2 [ 28.87x,  28.58x]
+
+p (dstate, p=16 base) at chunk 512: p=4 42692.6 (faster, 1.09x of p=16) | p=16(A) 38989.0 | p=16(B) 39257.8 | p=64 23715.8 (SLOWER (k_ssd gets heavier), 0.61x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 38989.0 | L=1(C) 38926.2 | L=2 24664.4 (SLOWER (k_ssd gets heavier), 0.63x of L=1) | L=4 14631.7 (SLOWER (k_ssd gets heavier), 0.38x of L=1)
+
+spines at c=512: ssd 38989.0 | scan 26598.3 (0.68x) | recurrent 939.0 (0.02x) tok/s; ssd/scan = 1.47x, ssd/recurrent = 41.52x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 4021.2 (2.92x of 1379) | recurrent at c=512 = 939.0 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 38989.0
+  B p=16 (same flags): 39257.8
+  C L=1 (same flags): 38926.2 -> spread 0.9%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.094s avg=0.109s max=0.119s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.152s (per the G2 (d) differencing, engine setup ≈ 0.077–0.080 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+
+== build + freshness ==
+cargo build --release ok; binary=target/release/teen6 binary_newer_than_src=true
+
+== corpus ==
+shakespeare.txt (1115394 B)
+
+== invocation template + plan ==
+teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] --chunk C --max-tokens 8192
+planned runs: 15 base (limit 16) + 12 G2-extra runs (G2 phase A2 chunk continuation [96, 128, 192, 256, 320, 384, 512, 1024] at p=16 L=1; the G2 (c)/(d) probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO fixed operating points — c=256 (a mid-curve ssd point, whatever the A ∪ A2 argmax turns out to be) and c=64 (the pre-G2 argmax) — each pair at fixed flags, so per-point setup and gpu-only slope, no cross-c setup assumption; the CLI takes the FIRST --max-tokens occurrence, so the override is built via flags_mt as the sole occurrence) — the limit-16 note is the base sweep's own convention; the G2 round runs its extras as a clearly-marked superseding round per the results-file convention; shape n=512 slab=64 fp32, seed default 0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the engine setup (which the binary does not print separately; it is inside wall_secs/tok_per_sec)
+
+== phase A: chunk sweep ==
+
+== phase A: --ssd chunk sweep (p=16, L=1; wall_s = binary wall_secs) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=1 p=16         |    568.0 |    576.1 |   14.423 |    8192 |   3.9658 |    1.00x |   0.99x
+ssd c=2 p=16         |   1105.7 |   1146.0 |    7.409 |    8192 |   3.9968 |    1.95x |   1.92x
+ssd c=4 p=16         |   2107.2 |   2285.6 |    3.888 |    8192 |   4.0448 |    3.71x |   3.66x
+ssd c=8 p=16         |   3890.7 |   4562.7 |    2.106 |    8192 |   4.3043 |    6.85x |   6.75x
+ssd c=16 p=16        |   6797.1 |   9090.3 |    1.205 |    8192 |   4.2881 |   11.97x |  11.80x
+ssd c=32 p=16        |  10079.0 |  14011.0 |    0.813 |    8192 |   3.8265 |   17.75x |  17.50x
+ssd c=64 p=16        |  14856.2 |  17433.5 |    0.551 |    8192 |   3.6150 |   26.16x |  25.79x
+
+
+== G2 phase A2: chunk continuation ==
+
+== G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs c=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=96 p=16        |  19680.1 |  24303.2 |    0.416 |    8192 |   3.5686 |   34.65x |  34.17x
+ssd c=128 p=16       |  23391.1 |  30734.7 |    0.350 |    8192 |   3.5243 |   41.18x |  40.61x
+ssd c=192 p=16       |  29069.5 |  40281.9 |    0.282 |    8192 |   3.5321 |   51.18x |  50.47x
+ssd c=256 p=16       |  32470.9 |  46871.0 |    0.252 |    8192 |   3.6444 |   57.17x |  56.37x
+ssd c=320 p=16       |  33845.8 |  49719.6 |    0.242 |    8192 |   3.7500 |   59.59x |  58.76x
+ssd c=384 p=16       |  34609.8 |  54204.5 |    0.237 |    8192 |   3.8374 |   60.93x |  60.09x
+ssd c=512 p=16       |  36279.8 |  66501.3 |    0.226 |    8192 |   4.0247 |   63.87x |  62.99x
+ssd c=1024 p=16      |  32393.7 | 182539.5 |    0.253 |    8192 |   4.7359 |   57.03x |  56.24x
+
+
+== G2 A2 summary: argmax past 64 ==
+ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C=512 -> 36279.8 tok/s
+
+chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):
+  ssd c=1 p=16          568.0 [  1.00x,   0.99x]
+  ssd c=2 p=16         1105.7 [  1.95x,   1.92x]
+  ssd c=4 p=16         2107.2 [  3.71x,   3.66x]
+  ssd c=8 p=16         3890.7 [  6.85x,   6.75x]
+  ssd c=16 p=16        6797.1 [ 11.97x,  11.80x]
+  ssd c=32 p=16       10079.0 [ 17.75x,  17.50x]
+  ssd c=64 p=16       14856.2 [ 26.16x,  25.79x]
+  ssd c=96 p=16       19680.1 [ 34.65x,  34.17x]
+  ssd c=128 p=16      23391.1 [ 41.18x,  40.61x]
+  ssd c=192 p=16      29069.5 [ 51.18x,  50.47x]
+  ssd c=256 p=16      32470.9 [ 57.17x,  56.37x]
+  ssd c=320 p=16      33845.8 [ 59.59x,  58.76x]
+  ssd c=384 p=16      34609.8 [ 60.93x,  60.09x]
+  ssd c=512 p=16      36279.8 [ 63.87x,  62.99x]
+  ssd c=1024 p=16     32393.7 [ 57.03x,  56.24x]
+
+(a) c-argmax past 64: the sweep c∈{1..64} argmax was C=64 (14856.2); the continuation argmax over A ∪ A2 is C=512 (36279.8) — the argmax MOVED to 512
+  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)
+  (quality note: the chunk lever is NOT CE-neutral — argmax row CE=Some(4.024662) vs the c=64 row CE=Some(3.615016); a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)
+
+== phase B: dstate at chunk 512 ==
+
+== phase B: --dstate sweep at chunk 512 (base = the phase-A point, same chunk) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |  vs p=16 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=4        |  38173.6 |  67638.2 |    0.215 |    8192 |   4.2616 |    1.05x |  66.27x
+ssd c=512 p=16       |  34525.4 |  62346.9 |    0.237 |    8192 |   4.0247 |    0.95x |  59.94x
+ssd c=512 p=64       |  22529.9 |  41777.1 |    0.364 |    8192 |   4.7846 |    0.62x |  39.11x
+
+
+== G2 (c+d): setup share + 16384-token probes ==
+the setup share and 16384-token behavior, per operating point (self-paired differences)
+flags                    |    tok/s |   wall_s |  tokens
+---------------------------------------------------------
+ssd c=256 p=16 mt=4096   |  24665.7 |    0.166 |    4096
+ssd c=256 p=16 mt=16384  |  39751.7 |    0.412 |   16384
+ssd c=64 p=16 mt=4096    |  13011.9 |    0.315 |    4096
+ssd c=64 p=16 mt=16384   |  17351.0 |    0.944 |   16384
+
+(d) setup_share at c=256 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.166s wall(16384)=0.412s
+  -> engine setup ≈ 0.084s | gpu-only ≈ 20.03 µs/token ≈ 49931.5 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.248s, setup ≈ 33.9% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(d) setup_share at c=64 (wall(T) = setup + gpu·T, FIXED flags): wall(4096)=0.315s wall(16384)=0.944s
+  -> engine setup ≈ 0.105s | gpu-only ≈ 51.23 µs/token ≈ 19520.8 gpu-only tok/s (c enters only the per-token work)
+  -> the mt=8192 whole-run wall at these flags ≈ 0.525s, setup ≈ 20.0% of it (interpolated, not a measured row)
+  (probe-A in-process upper bound 0.79s [TEST profile]; caveats: linear model, two serial runs 12288-tokens apart — thermal drift and jitter share the residual)
+(c) whole-run tok/s at mt=16384: c=256 39751.7 | c=64 17351.0 (the same-flags mt=8192 rows above the phase table)
+
+
+== phase C: layers at chunk 512 ==
+
+== phase C: --layers sweep at chunk 512 (base = the same-chunk L=1 point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs L=1 |  vs 576
+------------------------------------------------------------------------------------------------
+ssd c=512 p=16 L=1   |  36373.9 |  66558.9 |    0.225 |    8192 |   4.0247 |    1.00x |  63.15x
+ssd c=512 p=16 L=2   |  22258.7 |  41326.8 |    0.368 |    8192 |   4.5417 |    0.61x |  38.64x
+ssd c=512 p=16 L=4   |  13421.1 |  25859.5 |    0.610 |    8192 |   4.4628 |    0.37x |  23.30x
+
+
+== phase D: spines at chunk 512 ==
+
+== phase D: cross-spine controls at chunk 512 (base = the same-chunk ssd point) ==
+flags                |    tok/s |   ema_l5 |   wall_s |  tokens |       ce |   vs ssd |  vs 576
+------------------------------------------------------------------------------------------------
+rec c=512            |    941.4 |   1864.7 |    8.702 |    8192 |   3.5829 |    0.03x |   1.63x
+scan c=512           |  23884.9 |  39401.2 |    0.343 |    8192 |   3.5010 |    0.66x |  41.47x
+
+
+== provenance: exact invocations (run order) ==
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x96/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 96 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x128/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 128 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x192/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 192 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x256/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x320/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 320 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x384/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 384 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x512/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-x1024/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1024 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 1 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c2/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 2 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 4 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c8/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 8 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 16 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c32/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 32 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-c64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p4/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 4 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p16/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-p64/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 64 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d256b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 256 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64a/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 4096
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-d64b/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 64 --max-tokens 16384
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l1/run.bin --hidden 512 --slab 64 --layers 1 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l2/run.bin --hidden 512 --slab 64 --layers 2 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-l4/run.bin --hidden 512 --slab 64 --layers 4 --ssd --dstate 16 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctlr/run.bin --hidden 512 --slab 64 --layers 1 --chunk 512 --max-tokens 8192
+teen6 train --source shakespeare.txt --save <temp_dir>/teen6-it-<pid>-ssdsweep-ctls/run.bin --hidden 512 --slab 64 --layers 1 --scan --chunk 512 --max-tokens 8192
+
+
+== summary ==
+ARGMAX CHUNK (ssd, p=16, L=1): C=512 -> 36279.8 tok/s; vs this sweep's c=1 point 63.87x; vs README recurrent (576) 62.99x
+
+chunk curve (whole-run tok/s [vs c=1, vs README-576]):
+  ssd c=1 p=16          568.0 [  1.00x,   0.99x]
+  ssd c=2 p=16         1105.7 [  1.95x,   1.92x]
+  ssd c=4 p=16         2107.2 [  3.71x,   3.66x]
+  ssd c=8 p=16         3890.7 [  6.85x,   6.75x]
+  ssd c=16 p=16        6797.1 [ 11.97x,  11.80x]
+  ssd c=32 p=16       10079.0 [ 17.75x,  17.50x]
+  ssd c=64 p=16       14856.2 [ 26.16x,  25.79x]
+
+p (dstate, p=16 base) at chunk 512: p=4 38173.6 (faster, 1.05x of p=16) | p=16(A) 36279.8 | p=16(B) 34525.4 | p=64 22529.9 (SLOWER (k_ssd gets heavier), 0.62x of p=16)
+  -> larger p SLOWER (k_ssd gets heavier) the k_ssd-heavy chunk at this C; p=16(B) vs p=16(A) spread = the repro window
+
+L (layers, L=1 base) at chunk 512: L=1(A) 36279.8 | L=1(C) 36373.9 | L=2 22258.7 (SLOWER (k_ssd gets heavier), 0.61x of L=1) | L=4 13421.1 (SLOWER (k_ssd gets heavier), 0.37x of L=1)
+
+spines at c=512: ssd 36279.8 | scan 23884.9 (0.66x) | recurrent 941.4 (0.03x) tok/s; ssd/scan = 1.52x, ssd/recurrent = 38.54x
+README comparables (whole-run tok/s, same tree): recurrent c=1 576 / chunk16 887 / ssd c=8 1379;
+  this sweep: ssd c=8 = 3890.7 (2.82x of 1379) | recurrent at c=512 = 941.4 (1.06x of 887; direct comparable only if best_c == 16) | recurrent c=1 was not in the 16-run budget (README/probe history: 576-582)
+
+refusals: none (every planned flag set was accepted by the CLI)
+anomalies: none
+
+canonical-point repeats (same flags, run order A->C):
+  A∪A2 c=512: 36279.8
+  B p=16 (same flags): 34525.4
+  C L=1 (same flags): 36373.9 -> spread 5.4%
+
+spawn overhead per run (harness spawn-to-exit minus binary wall_secs), over 27 runs: min=0.103s avg=0.110s max=0.122s — a fixed per-process cost that does NOT distort the within-run tok/s (the binary times its loop internally; ~0.8s setup is inside wall_secs)
+
+wall/harness note: runs go serially in table order, so later rows see a thermally warmer GPU (the c=1 row, first + cold, is where a whole-run setup tax binds relatively hardest)
+
+fastest run wall: ssd c=256 p=16 mt=4096 — 0.166s (per the G2 (d) differencing, engine setup ≈ 0.084–0.105 s; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound 0.79s [TEST profile] refers to the release-binary setup)
+
+

@@ -256,8 +256,21 @@ fn parse_stdout_report(
 /// Flag vector builder covering every sweep point. `ssd = Some(p)` puts the
 /// run on the --ssd spine with --dstate p; `scan` selects --scan; neither
 /// means the recurrent spine. The shape prefix is the README baseline shape
-/// (n=512, slab=64); --max-tokens is sweep-wide; the seed stays defaulted.
+/// (n=512, slab=64); max_tokens defaults to the sweep-wide constant (the
+/// G2 (c)/(d) probes pass their own — src/cli.rs takes the FIRST occurrence
+/// of a flag (pnum loop breaks at the first match), so an appended override
+/// is IGNORED; the override must be the only occurrence).
 fn flags(ssd: Option<usize>, scan: bool, layers: usize, chunk: usize) -> Vec<String> {
+    flags_mt(ssd, scan, layers, chunk, MAX_TOKENS.to_string())
+}
+
+fn flags_mt(
+    ssd: Option<usize>,
+    scan: bool,
+    layers: usize,
+    chunk: usize,
+    max_tokens: String,
+) -> Vec<String> {
     let mut v: Vec<String> = vec![
         "--hidden".into(),
         "512".into(),
@@ -277,9 +290,14 @@ fn flags(ssd: Option<usize>, scan: bool, layers: usize, chunk: usize) -> Vec<Str
     v.push("--chunk".into());
     v.push(chunk.to_string());
     v.push("--max-tokens".into());
-    v.push(MAX_TOKENS.into());
+    v.push(max_tokens);
     v
 }
+
+/// G2: chunk-continuation probe points for phase A2 (the (a) argmax probe
+/// past the base sweep's 64; points at or above the device limit are
+/// expected to refuse and are recorded, not dropped).
+const CHUNKS_EXTRA: [usize; 8] = [96, 128, 192, 256, 320, 384, 512, 1024];
 
 fn tps_str(v: Option<f64>) -> String {
     v.map_or("--".to_string(), |x| format!("{x:.1}"))
@@ -391,13 +409,30 @@ fn perf_ssd_sweep_all() {
         report.push_str(&format!("== corpus ==\n{body}\n\n"));
     }
 
+    let chunks_extra: Vec<usize> = CHUNKS_EXTRA
+        .iter()
+        .copied()
+        .filter(|c| !CHUNKS.contains(c))
+        .collect();
+    let mut setup_share: Vec<Run> = Vec::new();
     let planned = CHUNKS.len() + DSTATES.len() + LAYER_SETS.len() + 2;
+    let planned_extra = chunks_extra.len() + 4;
     {
         let body = format!(
             "teen6 train --source <corpus> --save <tmpdir-ssdsweep-<tag>>/run.bin \
              --hidden 512 --slab 64 --layers L [--ssd --dstate P | --scan | nothing] \
              --chunk C --max-tokens 8192\n\
-             planned runs: {planned} (limit 16); shape n=512 slab=64 fp32, seed default \
+             planned runs: {planned} base (limit 16) + {planned_extra} G2-extra runs \
+             (G2 phase A2 chunk continuation {chunks_extra:?} at p=16 L=1; the G2 (c)/(d) \
+             probe: SELF-PAIRED mt=4096 + mt=16384 difference pairs at TWO fixed \
+             operating points — c=256 (a mid-curve ssd point, whatever the A ∪ A2 \
+             argmax turns out to be) and c=64 (the pre-G2 argmax) — each pair at \
+             fixed flags, so per-point setup and gpu-only slope, no cross-c setup \
+             assumption; the CLI takes the FIRST --max-tokens occurrence, so the \
+             override is built via flags_mt as the sole occurrence) — the limit-16 \
+             note is the base sweep's own convention; the G2 round \
+             runs its extras as a clearly-marked superseding round per the results-file \
+             convention; shape n=512 slab=64 fp32, seed default \
              0x5EED6; primary metric = stdout tok_per_sec (whole-run, the README-baseline \
              metric); ema_l5 = last-5 EMA tick avg (stderr); each tok/s includes the \
              engine setup (which the binary does not print separately; it is inside \
@@ -448,7 +483,116 @@ fn perf_ssd_sweep_all() {
         report.push_str(&t);
     }
 
-    let Some(bi) = best_idx else {
+    // ---- G2 phase A2: chunk continuation past 64 (the (a) argmax probe) ---
+    // Runs here so the LAYER phase C can be re-pointed at the measured
+    // whole-argmax chunk. Any device-limit hit is recorded in the table row
+    // (note rc / NO-STATS), not silently dropped.
+    let mut rows_a2: Vec<Run> = Vec::new();
+    for c in &chunks_extra {
+        let short = format!("ssd c={c} p=16");
+        rows_a2.push(run_train(
+            &format!("x{c}"),
+            &src_str,
+            short.clone(),
+            &flags(Some(16), false, 1, *c),
+        ));
+    }
+    let ra2: Vec<&Run> = rows_a2.iter().collect();
+    {
+        let t = print_table(
+            "G2 phase A2: --ssd chunk continuation (p=16, L=1; base = the phase-A c=1 point)",
+            &ra2,
+            tps_c1,
+            "vs c=1",
+        );
+        append("G2 phase A2: chunk continuation", &t);
+        report.push_str(&t);
+    }
+
+    // The G2 argmax: phase-A rows + the A2 continuation rows (phase-B rows
+    // do not exist yet; duplicates of A points are impossible — A2 excludes
+    // CHUNKS members).
+    let bi_a = best_idx.unwrap_or(0);
+    let bi_c = CHUNKS[bi_a];
+    let rows_all_a: Vec<&Run> = rows_a.iter().chain(rows_a2.iter()).collect();
+    let mut best_all_idx: Option<usize> = None;
+    for (i, r) in rows_all_a.iter().enumerate() {
+        let t = match (r.tps, r.rc == 0) {
+            (Some(t), true) => t,
+            _ => continue,
+        };
+        let take = match best_all_idx {
+            None => true,
+            Some(bi) => t > rows_all_a[bi].tps.unwrap(),
+        };
+        if take {
+            best_all_idx = Some(i);
+        }
+    }
+    let (best_c2, base_a2) = match best_all_idx {
+        Some(i) => (
+            rows_all_a[i]
+                .tag
+                .trim_start_matches('x')
+                .trim_start_matches('c')
+                .parse::<usize>()
+                .unwrap(),
+            rows_all_a[i].tps.unwrap(),
+        ),
+        None => (
+            CHUNKS[bi_a],
+            rows_a[bi_a].tps.unwrap_or_else(|| {
+                // fallback: the first successful Phase-A tok/s
+                rows_a
+                    .iter()
+                    .filter(|r| r.rc == 0)
+                    .filter_map(|r| r.tps)
+                    .next()
+                    .unwrap_or(0.0)
+            }),
+        ),
+    };
+    {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "ARGMAX CHUNK (ssd, p=16, L=1), phase A ∪ A2: C={best_c2} -> {base_a2:.1} tok/s\n\n",
+        ));
+        s.push_str("chunk curve (whole-run tok/s [vs c=1], A ∪ A2 run order):\n");
+        for r in &rows_all_a {
+            s.push_str(&format!(
+                "  {:<18} {:>8} [{:>7}, {:>7}]\n",
+                r.short,
+                tps_str(r.tps),
+                ratio(r.tps, tps_c1),
+                r.tps.map_or("--".to_string(), |v| format!("{:.2}x", v / README_RECURRENT_TPS)),
+            ));
+        }
+        s.push_str(&format!(
+            "\n(a) c-argmax past 64: the sweep c∈{{1..64}} argmax was C={bi_c} ({base_a_phase_a:.1}); the continuation argmax over A ∪ A2 is C={best_c2} ({base_a2:.1}) — {}",
+            if best_c2 == bi_c {
+                format!("the argmax did NOT move past {bi_c}")
+            } else {
+                format!("the argmax MOVED to {best_c2}")
+            },
+            base_a_phase_a = rows_a[bi_a].tps.unwrap_or(0.0),
+        ));
+        s.push_str("\n  (device-limit watch: any refusal / NO-STATS row above is the ssd workspace or dispatch-width hit; none is silently dropped)");
+        // (c)-flavored honesty note: chunk is NOT quality-neutral (the CE
+        // drift is a spine-wide property, visible in every phase-C row too);
+        // disclose the argmax row's own CE next to the canonical c=64 CE so
+        // the speedup is never read as quality-flush.
+        let ce_arg = rows_all_a[best_all_idx.unwrap_or(bi_a)].ce;
+        let ce_64 = rows_a.iter().find(|r| r.tag == "c64").and_then(|r| r.ce);
+        s.push_str(&format!(
+            "\n  (quality note: the chunk lever is NOT CE-neutral — argmax row CE={ce_arg:?} vs the c=64 row CE={ce_64:?}; a chunk retune trades speed for worse CE at the SAME token count on this spine — every phase-C row below shows the same drift)"
+        ));
+        append("G2 A2 summary: argmax past 64", &s);
+        report.push_str(&format!("== G2 A2 summary: argmax past 64 ==\n{s}\n\n"));
+    }
+    let best_c = best_c2;
+    let base_a = base_a2;
+
+    let Some(_bi_early) = best_idx else {
         let body =
             "ANOMALY: no successful --ssd chunk point; the dependent phases (B/C/D) are skipped."
                 .to_string();
@@ -456,8 +600,6 @@ fn perf_ssd_sweep_all() {
         println!("{report}");
         return;
     };
-    let best_c = CHUNKS[bi];
-    let base_a = rows_a[bi].tps.unwrap();
 
     // ---- phase B: dstate (p) sweep at the argmax chunk (3 runs) -----------
     let mut rows_b: Vec<Run> = Vec::new();
@@ -484,6 +626,113 @@ fn perf_ssd_sweep_all() {
         report.push_str(&t);
     }
 
+    // G2 (c)/(d): SELF-PAIRED setup probes per operating point (the binary
+    // never prints setup seconds; wall_start in src/gpu/deep_driver.rs is
+    // taken before the engine build, so wall(T) = setup + gpu·T at FIXED
+    // flags — two token counts solve both unknowns). Runs RIGHT AFTER phase
+    // B (the warmest rows precede it, mild thermal drift). best_p: the
+    // base-A p=16 flags (the sweep's base shape; NOT re-derived from phase
+    // B). Pairs: (c256, mt=4096)(c256, mt=16384) and (c64, mt=4096)(c64,
+    // mt=16384) — per-point setup + gpu-only slope, no cross-c setup
+    // assumption. src/cli.rs keeps the FIRST occurrence of a flag, so the
+    // override is the sole --max-tokens (flags_mt), never an appended
+    // duplicate (the G2-round-1 harness bug, structurally prevented now).
+    let best_p = 16usize;
+    // The (c)/(d) operating points are FIXED (c=256, a mid-curve ssd point,
+    // and c=64, the pre-G2 argmax) — deliberately independent of whichever
+    // chunk the A ∪ A2 sweep happens to crown, so the probe rows never
+    // re-run if the argmax shifts between rounds.
+    for (tag, mt, cc) in [
+        ("d256a", "4096", 256usize),
+        ("d256b", "16384", 256usize),
+        ("d64a", "4096", 64usize),
+        ("d64b", "16384", 64usize),
+    ] {
+        let short = format!("ssd c={cc} p={best_p} mt={mt}");
+        setup_share.push(run_train(
+            tag,
+            &src_str,
+            short,
+            &flags_mt(Some(best_p), false, 1, cc, mt.to_string()),
+        ));
+    }
+    // The measured per-point (setup, µs/token) pairs — used by the (d)
+    // block below AND by the summary's fastest-run footnote (so no
+    // round-pinned literals can drift stale there).
+    let setup_est = |a: &Run, b: &Run| -> Option<(f64, f64)> {
+        // wall(T) = setup + gpu·T at FIXED flags: two token counts solve it.
+        let (wa, wb) = (a.wall_secs?, b.wall_secs?);
+        let (ta, tb) = (a.tokens?, b.tokens?);
+        if tb <= ta {
+            return None;
+        }
+        let gpu = (wb - wa) / (tb - ta) as f64;
+        Some((wa - ta as f64 * gpu, gpu * 1e6))
+    };
+    {
+        let r256a = &setup_share[0];
+        let r256b = &setup_share[1];
+        let r64a = &setup_share[2];
+        let r64b = &setup_share[3];
+        let mut line = String::from(
+            "the setup share and 16384-token behavior, per operating point (self-paired differences)\n",
+        );
+        line.push_str(&format!(
+            "{:<24} | {:>8} | {:>8} | {:>7}\n{}\n",
+            "flags",
+            "tok/s",
+            "wall_s",
+            "tokens",
+            "-".repeat(57),
+        ));
+        for r in [r256a, r256b, r64a, r64b] {
+            line.push_str(&format!(
+                "{:<24} | {:>8} | {:>8} | {:>7}\n",
+                r.short,
+                tps_str(r.tps),
+                r.wall_secs.map_or("--".into(), |v| format!("{v:.3}")),
+                r.tokens.map_or("--".to_string(), |v| v.to_string()),
+            ));
+        }
+        // (d) per-point setup + slope; a pair with equal token counts would
+        // make the difference zero (the duplicate-flag bug the flag-first
+        // parse law revealed — structurally prevented by flags_mt, and the
+        // guard here would report the pair INVALID if it ever recurred).
+        let pair_line = |line: &mut String, a: &Run, b: &Run, cc: usize| {
+            match (a.wall_secs, b.wall_secs, a.tokens, b.tokens) {
+                (Some(wa), Some(wb), Some(ta), Some(tb)) if tb > ta => {
+                    let gpu = (wb - wa) / (tb - ta) as f64;
+                    let setup = wa - ta as f64 * gpu;
+                    let gpu_us = gpu * 1e6;
+                    let w8192_eq = setup + 8192.0 * gpu;
+                    line.push_str(&format!(
+                        "\n(d) setup_share at c={cc} (wall(T) = setup + gpu·T, FIXED flags): wall({ta})={wa:.3}s wall({tb})={wb:.3}s\n  -> engine setup ≈ {setup:.3}s | gpu-only ≈ {gpu_us:.2} µs/token ≈ {:.1} gpu-only tok/s (c enters only the per-token work)\n  -> the mt=8192 whole-run wall at these flags ≈ {w8192_eq:.3}s, setup ≈ {:.1}% of it (interpolated, not a measured row)\n  (probe-A in-process upper bound {PROBE_SETUP_UPPER_BOUND_SECS:.2}s [TEST profile]; caveats: linear model, two serial runs {delta}-tokens apart — thermal drift and jitter share the residual)",
+                        (1.0 / gpu.max(1e-9)),
+                        (setup / w8192_eq.max(1e-9)) * 100.0,
+                        delta = tb - ta,
+                    ));
+                }
+                _ => line.push_str(&format!(
+                    "\n(d) setup_share at c={cc}: PAIR INVALID (tokens {ta:?} → {tb:?} / walls {wa:?} → {wb:?})",
+                    ta = a.tokens,
+                    tb = b.tokens,
+                    wa = a.wall_secs,
+                    wb = b.wall_secs,
+                )),
+            }
+        };
+        pair_line(&mut line, r256a, r256b, 256);
+        pair_line(&mut line, r64a, r64b, 64);
+        line.push_str(&format!(
+            "\n(c) whole-run tok/s at mt=16384: c=256 {} | c=64 {} (the same-flags mt=8192 rows above the phase table)\n",
+            tps_str(r256b.tps),
+            tps_str(r64b.tps),
+        ));
+        append("G2 (c+d): setup share + 16384-token probes", &line);
+        report.push_str(&format!(
+            "== G2 (c+d): setup share + 16384-token probes ==\n{line}\n\n"
+        ));
+    }
     // ---- phase C: layers sweep at the argmax chunk (3 runs) ---------------
     let mut rows_c: Vec<Run> = Vec::new();
     for l in LAYER_SETS {
@@ -538,9 +787,13 @@ fn perf_ssd_sweep_all() {
     }
 
     // ---- provenance: the exact CLI invocation of every run ----------------
-    let all: Vec<&Run> = rows_a
+    // G2 extras are included (run order A2 → base-A/B/D/C, with the (c)/(d)
+    // probe rows between B and C).
+    let all: Vec<&Run> = rows_a2
         .iter()
+        .chain(rows_a.iter())
         .chain(rows_b.iter())
+        .chain(setup_share.iter())
         .chain(rows_c.iter())
         .chain(rows_d.iter())
         .collect();
@@ -674,7 +927,11 @@ fn perf_ssd_sweep_all() {
         if r.rc == 0 && r.tps.is_none() {
             anomalies.push(format!("{}: stdout stats line did not parse", r.short));
         }
-        if r.tps.is_some() && r.tokens != Some(EXPECTED_TOKENS) {
+        // The G2 (c)/(d) probe pairs INTENTIONALLY override --max-tokens
+        // (their tag begins with "d256"/"d64"); every other row must land
+        // exactly EXPECTED_TOKENS.
+        let probe_row = r.tag.starts_with("d256") || r.tag.starts_with("d64");
+        if r.tps.is_some() && r.tokens != Some(EXPECTED_TOKENS) && !probe_row {
             anomalies.push(format!(
                 "{}: tokens={} (expected {EXPECTED_TOKENS})",
                 r.short,
@@ -694,11 +951,16 @@ fn perf_ssd_sweep_all() {
         }
     }
 
-    // identical-flag repeats of the canonical point (order-drift / repro)
+    // identical-flag repeats of the canonical point (order-drift / repro).
+    // G2: the canonical point is the (possibly moved) whole-argmax row of
+    // the A ∪ A2 curve, not a fixed CHUNKS slot — the repeats below are the
+    // SAME-FLAGS rows from later phases at the argmax chunk (B p=16 and
+    // C L=1 are literally the argmax flags again).
+    let argmax_row = &rows_all_a[best_all_idx.unwrap_or(bi_a)];
     let dups = [
-        (format!("A c={best_c}"), rows_a[bi].tps),
-        ("B p=16".to_string(), p16),
-        ("C L=1".to_string(), l1),
+        (format!("A∪A2 c={best_c}"), argmax_row.tps),
+        ("B p=16 (same flags)".to_string(), p16),
+        ("C L=1 (same flags)".to_string(), l1),
     ];
     let dvals: Vec<f64> = dups.iter().filter_map(|(_, v)| *v).collect();
     sum.push_str("\ncanonical-point repeats (same flags, run order A->C):");
@@ -717,14 +979,35 @@ fn perf_ssd_sweep_all() {
     sum.push('\n');
     sum.push_str(&overhead_note);
 
-    let fastest = all
+    let fastest_row = all
         .iter()
-        .filter_map(|r| r.wall_secs)
-        .fold(f64::INFINITY, f64::min);
-    if fastest.is_finite() {
+        .filter(|r| r.wall_secs.is_some())
+        .min_by(|a, b| a.wall_secs.unwrap().total_cmp(&b.wall_secs.unwrap()));
+    if let (Some(fr), Some(fastest)) = (fastest_row, fastest_row.and_then(|r| r.wall_secs)) {
+        // The G2 (d) differencing setup estimates, stated as a range over the
+        // measured probe pairs (round-derived, not round-pinned literals).
+        let setup_range: Option<(f64, f64)> = {
+            let mut lo = f64::INFINITY;
+            let mut hi = 0.0f64;
+            let mut any = false;
+            for pair in setup_share.chunks(2) {
+                if pair.len() == 2 {
+                    if let Some((s, _)) = setup_est(&pair[0], &pair[1]) {
+                        lo = lo.min(s);
+                        hi = hi.max(s);
+                        any = true;
+                    }
+                }
+            }
+            any.then_some((lo, hi))
+        };
+        let setup_note = match setup_range {
+            Some((lo, hi)) => format!("per the G2 (d) differencing, engine setup ≈ {lo:.3}–{hi:.3} s",),
+            None => "no valid (d) probe pair this round".to_string(),
+        };
         sum.push_str(&format!(
-            "\nfastest run wall (scan control, dominated by the in-binary engine setup at c=64): {fastest:.3}s — consistent with the probe-A in-process upper bound of {:.2}s\n",
-            PROBE_SETUP_UPPER_BOUND_SECS,
+            "\nfastest run wall: {} — {fastest:.3}s ({setup_note}; the rest is this run's GPU work — NOT a setup-only bound: the probe-A in-process upper bound {PROBE_SETUP_UPPER_BOUND_SECS:.2}s [TEST profile] refers to the release-binary setup)\n",
+            fr.short,
         ));
     }
 
