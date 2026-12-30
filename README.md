@@ -98,9 +98,17 @@ while the host encodes and submits. Measured on this tree (2026-12-30):
 2. **Absolute tok/s is raised by chunking.** `--chunk C` amortizes the ~24
    dispatches and the decode/zero/Adam/writeback chain over C bytes (one Adam
    update and one SR writeback per chunk — the documented chunk law). Measured
-   at the default width: chunk 16 → **+54%** (887 vs 576 tok/s); the `--ssd`
-   spine at chunk 8 → **+139%** (1379 tok/s). Quality-wise a larger chunk is a
-   mini-batch trade-off; the default stays per-byte online.
+   at the default width: chunk 16 → **+54%** (887 vs 576 tok/s). On the
+   `--ssd` spine the same lever stacks on an already chunk-parallel forward
+   (8192-token sweep, same shape/method, `tests/perf_ssd_sweep.rs`): chunk
+   1/2/4/8/16/32/64 → 542 / 850 / 1139 / 1471 / 1700 / 1865 / **2008 tok/s**
+   (3.5× the recurrent default; per-doubling gain decays +57% → +8% as the
+   token-serial backward dispatch chain grows linearly in C). `--dstate`
+   4/16/64 at chunk 64 → 2052 / 2007 / 1748 tok/s (the default p=16 is within
+   ~2% of optimum; only p=64 pays, −13%). Cross-spine at chunk 64: scan ≫ ssd
+   ≫ recurrent (15389 / 2008 / 928 tok/s — the scan figure is a lower bound,
+   its 0.53 s wall is engine-setup-dominated). Quality-wise a larger chunk is
+   a mini-batch trade-off; the default stays per-byte online.
 
 Snapshot cadence (`--save-every N`) measured **≈ nil average-rate cost** here
 (561 vs ~561 tok/s at the same 8000 tokens with and without cadence 512):
@@ -457,8 +465,11 @@ the GPU adapter. `Gpu::try_new()` is async and driven with
 one `gpu: no adapter; skipping` line — when adapter enumeration finds none, so
 the suite stays portable to CPU-only machines. Corpora use `shakespeare.txt`
 at the repo root when present and large enough; otherwise a deterministic
-structured synthetic corpus is generated (`tests/common::corpus`). The
-resume-identity test pins that with `--chunk 1` a resumed run reproduces the
+structured synthetic corpus is generated (`tests/common::corpus`). Throughput
+probes: `tests/perf_probe.rs` (`#[ignore]`d; per-tick instantaneous rates +
+snapshot cadence) and `tests/perf_ssd_sweep.rs` (the `--ssd`
+chunk/dstate/layers sweep behind the Throughput numbers; not ignore-gated,
+~100 s GPU time). The resume-identity test pins that with `--chunk 1` a resumed run reproduces the
 uninterrupted run's artifact pair bit-for-bit, with a documented fallback to
 the weaker n_tokens property if a backend is not bit-deterministic. Notable
 device pins in `tests/gpu_smoke.rs`: `gpu_resume_identity`,
