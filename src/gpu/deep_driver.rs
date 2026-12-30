@@ -24,14 +24,6 @@ pub fn adam_state_buffer_bytes(fmt: AdamFormat, pc: u64) -> u64 {
     }
 }
 
-/// Round-6 SIDE-CAR STREAMING: the streaming twin of `write_atomic` (whose
-/// temp+fsync+rename+parent-fsync protocol this mirrors byte-for-byte) for
-/// a sidecar serialized ON THE FLY via `write_bytes` (e.g.
-/// `crate::opt_ckpt::save_moments_to`): the temp file is created and
-/// written incrementally (BufWriter; the sidecar never materializes as a
-/// whole Vec), then fsync + rename + parent-dir fsync. On any error the
-/// temp file is removed before returning. Private to the driver: the
-/// savefile (.bin) path stays on the original write_atomic, out of scope.
 fn write_atomic_stream(
     path: &std::path::Path,
     write_bytes: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
@@ -98,8 +90,6 @@ fn deep_pregate(
     } else {
         deep_param_count(nh, layers)
     };
-    // Per-layer recurrent-state words: n on the minGRU spines, p·n on the
-    // ssd spine (the p×n state matrix S).
     let sw = if ssd { dstate * nh } else { nh };
     let state = (layers as u64).saturating_mul(sw as u64);
     if pc.checked_add(state).map_or(true, |v| v >= (1u64 << 32)) {
@@ -154,13 +144,6 @@ fn deep_pregate(
         )));
     }
     if scan || ssd {
-        // Both chunk-parallel spines allocate and drive the shared scan head
-        // kernels, so the u32-offset and max_buffer_size gates cover them
-        // identically (S-2/S-7). Round-5: the ping-pong buffers now carry the
-        // ds/dq cache in their upper half (4·chunk·n words total: the
-        // coefficient pair at 2·(t·n+i) and the pair at
-        // 2·chunk·n + 2·(t·n+i); every chain access stays < 2·chunk·n, so
-        // the cache half never aliases the ping-pong).
         let scan_words = 4u64
             .checked_mul(chunk as u64)
             .and_then(|v| v.checked_mul(nh as u64))
@@ -180,11 +163,6 @@ fn deep_pregate(
         }
     }
     if ssd {
-        // ssd workspace law: M (C·C) + G (C·C) + A (C) + a_t cache (C·L·p) +
-        // B (C·L·p) + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch
-        // (p·n + n + 3p + 2) + the S trajectory (C·L·p·n) + the per-(t,l) dY
-        // stash (C·L·n). Every term is checked; the total must stay under
-        // 2^32 words (u32 offsets) and 4·words bytes.
         let c = chunk as u64;
         let l = layers as u64;
         let n = nh as u64;
@@ -199,11 +177,6 @@ fn deep_pregate(
             .and_then(|v| v.checked_mul(n))
             .unwrap_or(u64::MAX);
         let pn = p.checked_mul(n).unwrap_or(u64::MAX);
-        // ssd workspace law (all eleven regions; the a_t cache and the dY stash
-        // were missing pre-S-3, S-3/S-4):
-        // M (c²) + G (c²) + A (c) + a_t (c·L·p·3 total with B and C)
-        // + X (c·L·n) + dD (L·n) + bwd scratch (p·n+n+3p+2)
-        // + S trajectory (c·L·p·n) + dY stash (c·L·n).
         let ws_words = cc
             .checked_mul(2)
             .and_then(|v| v.checked_add(c))
@@ -352,8 +325,6 @@ pub fn train_stream_gpu_deep(
                     .to_string(),
             ));
         }
-        // Spine law: --ssd must match the savefile's section 28 vs 26/27, and
-        // --dstate must match the recorded p (exit 3 on mismatch).
         if r_params.deep.ssd != deep.ssd {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: --ssd {} vs savefile spine {} (section {})",
@@ -502,8 +473,6 @@ pub fn train_stream_gpu_deep(
                     .updates
                     .unwrap_or_else(|| crate::gpu::util::update_count(ckpt.t, chunk as u64))
             }
-            // Legacy v1/v2 sidecar: no stored geometry; keep the historical
-            // ceil(t/chunk) reconstruction.
             None => crate::gpu::util::update_count(ckpt.t, chunk as u64),
         };
         if updates0 > ckpt.t
@@ -578,10 +547,6 @@ pub fn train_stream_gpu_deep(
     let mut ge = DeepGpuEngine::new(gpu, &params, &exec, &adam, step_rng, chunk, updates0);
     if let Some((key, stream_pos)) = resume_key {
         let cap = ge.rng_cap();
-        // A checkpoint stores the key that was live at its cursor. If the next
-        // window would cross 2^32, the uninterrupted run reseats before the
-        // next chunk; apply that same transition here so resume stays
-        // bit-identical (F-1).
         let (key, pos) = crate::gpu::util::stream_reseat(key, stream_pos, cap)
             .unwrap_or((key, stream_pos));
         ge.set_rng_mirror(key, pos);
@@ -620,9 +585,6 @@ pub fn train_stream_gpu_deep(
     let mut rate_seeded = false;
 
     while t < target {
-        // Round-6 deferral: make ge.rng_true_draws() (and the reseat gate
-        // below) see the PREVIOUS chunk's draw consumption before anything
-        // else of this chunk happens. Idempotent.
         ge.sync_rng_bookkeeping();
         let want = chunk.min((target - t) as usize);
         let xys: Vec<(u8, u8)> = (0..want)
@@ -643,12 +605,6 @@ pub fn train_stream_gpu_deep(
         {
             ge.set_rng_mirror(key, pos);
         }
-        // Round-6 deferral: this is the PREVIOUS chunk's CEs (drained at
-        // this chunk's entry sync). The per-token EMA/online body is
-        // applied to the same values in the same order as the same-chunk
-        // accounting did — one chunk later in wall-clock time. The value
-        // never survives past the iteration (the post-loop drain uses
-        // take_chunk_ces, not prev_ces).
         let prev_ces = ge.step_chunk(&xys, eta_step, eta_out_factor, softcap, t + want as u64);
         for ce in prev_ces.iter() {
             online_sum += *ce as f64;
@@ -697,10 +653,6 @@ pub fn train_stream_gpu_deep(
                 match write_atomic(std::path::Path::new(&snap_path), &bytes) {
                     Ok(()) => {
                         let opt_path = format!("{snap_path}.opt");
-                        // Round-6 SIDE-CAR STREAMING: the sidecar is
-                        // serialized straight into the temp file and
-                        // renamed — same bytes as save_moments (the same
-                        // save*_to cores), never materialized as a Vec.
                         let opt_res = write_atomic_stream(
                             std::path::Path::new(&opt_path),
                             |sw| {
@@ -730,12 +682,6 @@ pub fn train_stream_gpu_deep(
     }
 
     eprintln!();
-    // Round-6 deferral: the FINAL chunk's CEs + bookkeeping were consumed at
-    // no chunk entry (the loop just ended) — drain them here so the final
-    // sync_to_host sees a clean engine and the final report includes the
-    // last chunk's CE accounting. last_ce is intentionally not updated:
-    // its only reader (the in-loop progress tick) is gone, so the store
-    // would be provably dead here (rustc agrees: unused_assignments).
     ge.sync_rng_bookkeeping();
     for ce in ge.take_chunk_ces() {
         online_sum += ce as f64;
@@ -752,9 +698,6 @@ pub fn train_stream_gpu_deep(
         let bytes = crate::savefile::save(&params_f, &exec_f, &provenance);
         write_atomic(std::path::Path::new(path), &bytes).map_err(TrainFail::Io)?;
         let opt_path = format!("{path}.opt");
-        // Round-6 SIDE-CAR STREAMING: final sidecar straight into the temp
-        // file, same bytes as save_moments (the same save*_to cores). A
-        // failed final write still surfaces the on-disk-pair-broken error.
         let opt_res = write_atomic_stream(std::path::Path::new(&opt_path), |sw| {
             crate::opt_ckpt::save_moments_to(
                 sw,

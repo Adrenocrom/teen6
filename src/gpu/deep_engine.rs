@@ -6,9 +6,6 @@ use crate::model::{AdamMoments, DeepParams, Exec, Params, Q8AdamMoments, ADAM_Q8
 use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
-/// Storage buffers bound per deep pass: bindings 0..=28 are storage, 29 is
-/// the uniform block. The ssd spine adds one workspace buffer (ssd_ws) over
-/// the 28 the minGRU spines use; the adapter gate asks for this count.
 pub const DEEP_STORAGE_BUFFERS: u32 = 29;
 const UNI_WORDS: usize = 65;
 const CUR_WORDS: usize = 16;
@@ -281,31 +278,14 @@ pub struct DeepGpuEngine {
     bind_group: wgpu::BindGroup,
     bind_group_swap: wgpu::BindGroup,
     rng_pipe: RngPipeline,
-    // ---- persistent RNG-window session (round-5): instead of allocating a
-    // fresh key buffer (64 B), uniform (16 B), bind group, encoder and
-    // submit PER CHUNK (RngPipeline::dispatch), the session is created once
-    // in new() and each chunk only rewrites the 16-byte uniform and folds
-    // the ChaCha8 mirror dispatch into the chunk's own compute pass (the
-    // pass's implicit inter-dispatch barriers order the rngd writes before
-    // every later read). 3 submits/chunk → 2.
     rng_key_buf: wgpu::Buffer,
     rng_uni_buf: wgpu::Buffer,
     rng_bg: wgpu::BindGroup,
     rng_wgs: u32,
-    // ---- round-6 deferral ("next-chunk-entry consumption"): the CE block
-    // (c words) and draw cursor (1 word) are DEFERRED — recorded into the
-    // chunk's own encoder after its compute pass (Gpu::defer_copy) and
-    // consumed via sync_rng_bookkeeping at the START of the next chunk,
-    // removing the second submit + separate readback encoder per chunk
-    // (2 → 1 submits/chunk). `pending_ces` holds the PREVIOUS chunk's CEs
-    // between its flush and the driver's take; `deferred_c` remembers the
-    // deferred CE block's length (c) until that flush.
     pending_ces: Option<Vec<f32>>,
     deferred_c: usize,
 }
 
-/// Per-layer recurrent-state word count: n on the minGRU spines, p·n on the
-/// ssd spine (the p×n state matrix S).
 pub fn state_words_per_layer(spd: bool, n: usize, p: usize) -> usize {
     if spd {
         p * n
@@ -405,12 +385,6 @@ impl DeepGpuEngine {
         u[25] = 3 * cln;
         u[26] = 4 * cln;
         u[27] = 5 * cln;
-        // acts2/out_buf region bases (S-1). The four acts2 regions are inv
-        // (c·l), final_normed (c·n), final_inv (c) and the CE residual
-        // (c·256), a disjoint partition of the c·(l+n+1+256)-word buffer;
-        // out_buf holds residuals (256), probabilities (256), logits (256)
-        // and the CE slot (c) — index 35 must stay 768, the fixed offset the
-        // host CE readback uses.
         u[28] = 0;
         u[29] = c * l;
         u[30] = c * l + c * n;
@@ -426,11 +400,8 @@ impl DeepGpuEngine {
         u[40] = (1.0f32 - ADAM_B1).to_bits();
         u[41] = (1.0f32 - ADAM_B2).to_bits();
         u[42] = self.q8_nblocks as u32;
-        // ---- Mamba-2/SSD scalar budget (law 10): indices 43..64 ----
         let p = self.dstate as u32;
         let sw = self.state_words() as u32;
-        // ssd_p is 0 off the ssd spine: k_zero's ssd branch and the ssd-only
-        // reads in the shared kernels key on it (S-6).
         u[43] = if self.ssd { p } else { 0 };
         u[44] = sw;
         u[45] = if self.ssd { 7 } else { 6 };
@@ -439,8 +410,6 @@ impl DeepGpuEngine {
             let clp = c * l * p;
             let cln = c * l * n;
             let ln = l * n;
-            // Bwd-scratch size: dS (p·n) + dx (n) + db (p) + dc (p)
-            // + da-row partials (p) + da,·dz (2).
             let scr = p * n + n + 3 * p + 2;
             u[46] = 0; // M base (c²)
             u[47] = cc; // G base (c²)
@@ -452,24 +421,19 @@ impl DeepGpuEngine {
             u[53] = 2 * cc + c + 3 * clp + cln; // dD base (l·n)
             u[54] = 2 * cc + c + 3 * clp + cln + ln; // bwd scratch base
             u[55] = 2 * cc + c + 3 * clp + cln + ln + scr; // S traj base (c·l·p·n)
-            // Per-(t,l) dY stash after the S trajectory (c·l·n words, S-4).
             u[56] = 2 * cc + c + 3 * clp + cln + ln + scr + clp * n;
         }
         u
     }
 
-    /// Per-layer recurrent-state word count (n on 26/27, p·n on 28).
     pub fn state_words(&self) -> usize {
         state_words_per_layer(self.ssd, self.n, self.dstate)
     }
 
-    /// Total recurrent-state words across all layers.
     pub fn total_state_words(&self) -> usize {
         self.layers * self.state_words()
     }
 
-    /// RNG window capacity: params + per-layer state words (the state
-    /// writeback SR draws per state word).
     pub fn rng_cap(&self) -> u64 {
         self.param_count + self.total_state_words() as u64
     }
@@ -592,15 +556,6 @@ impl DeepGpuEngine {
         let b_param_lr = gpu.words_buffer(&param_lr, "d.param_lr");
         let b_uni = gpu.uniform_words_buffer(&vec![0u32; UNI_WORDS], "d.uni");
         let (scan_words, aux_words) = if scan || ssd {
-            // Both chunk-parallel spines run the shared scan head/backward
-            // kernels: aux carries the residual stream (t·n) plus the logits
-            // (t·VOCAB), scan0/scan1 the coefficient pairs (S-2). Round-5:
-            // the buffers are doubled to 4·chunk·n — the upper half at word
-            // offset 2·chunk·n holds the per-(t,i) (ds, dq) cache the
-            // k_scan_bwd_dnorm / k_scan_grads / k_scan_grad_bias readers
-            // consume (see deep.wgsl's cache-aliasing note: every
-            // ping-pong/ssd access stays < 2·chunk·n, so the two regions
-            // never collide).
             (4 * chunk * n, chunk * n + chunk * VOCAB)
         } else {
             (1, 1)
@@ -608,11 +563,6 @@ impl DeepGpuEngine {
         let b_scan0 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan0");
         let b_scan1 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan1");
         let b_aux = gpu.words_buffer(&vec![0u32; aux_words], "d.aux");
-        // ssd workspace: M (C·C) + G (C·C) + A (C) + a_t cache (C·L·p) +
-        // B (C·L·p) + C (C·L·p) + X (C·L·n) + dD (L·n) + bwd scratch
-        // (p·n + n + 3p + 2) + the S trajectory (C·L·p·n) + the per-(t,l) dY
-        // stash (C·L·n). All eleven regions; the a_t cache and the stash were
-        // missing from the pre-S-3 law.
         let ssd_ws_words = if ssd {
             let p = dstate;
             let cc = chunk * chunk;
@@ -691,13 +641,6 @@ impl DeepGpuEngine {
             &b_ssd_ws,
         ];
         let bind_group_swap = pipes.bind_group(&gpu, &bufs_swap, &b_uni);
-        // Persistent RNG-window session (round-5): the bind-group entry
-        // types mirror RngPipeline::new's BGL exactly (word 0 = a 64-byte
-        // read-only key storage, 1 = the b_rngd mirror, 2 = a 16-byte
-        // uniform) and are created once; only the 16-byte window uniform is
-        // rewritten per chunk (prep_rng_window). The key buffer starts
-        // zeroed — ge.write_key_into_session() (below) fills it from the
-        // constructed engine's live key before the first chunk.
         let rng_key_buf = gpu.words_buffer(&vec![0u32; 16], "d.rng_session.key");
         let rng_uni_buf = gpu.uniform_words_buffer(&[0u32; 4], "d.rng_session.uni");
         let rng_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -778,8 +721,6 @@ impl DeepGpuEngine {
             bind_group,
             bind_group_swap,
             rng_pipe,
-            // Round-6 deferral: a fresh engine starts with no pending
-            // readback (the ctor's prep_rng_window call has no armed map).
             pending_ces: None,
             deferred_c: 0,
         };
@@ -788,17 +729,11 @@ impl DeepGpuEngine {
             .restore_from(rng.key_snapshot(), rng.counter(), rng.buf_pos());
         ge.key = ge.rng.key_snapshot();
         ge.stream_pos = ge.rng.true_draws();
-        // Seed the session's key buffer once (the exact bytes
-        // RngPipeline::dispatch's per-call key_buf build used: kb[..8] =
-        // key, trailing 8 zero words) and prep the first chunk's window.
         ge.write_key_into_session();
         ge.prep_rng_window();
         ge
     }
 
-    /// Pushes the engine's live key into the persistent session's key buffer
-    /// (16 words: the 8 key words then 8 zero words, as the ChaCha8 kernel's
-    /// KeyBuf vec4 layout expects).
     fn write_key_into_session(&self) {
         let mut kb = [0u32; 16];
         kb[..8].copy_from_slice(&self.key);
@@ -807,20 +742,12 @@ impl DeepGpuEngine {
             .write_buffer(&self.rng_key_buf, 0, &bytewise(&kb));
     }
 
-    /// prep_rng_window (round-5): rewrites the 16-byte window uniform —
-    /// cap/nblocks/draw_start/win/s exactly as the old sync_rng_mirror
-    /// formulas — and remembers the dispatch span. NON-SUBMITTING: the
-    /// chunk pass's FIRST dispatch (rng_pipe.dispatch_into, see the step
-    /// methods) consumes the window (3 submits/chunk → 2, and zero
-    /// per-chunk buffer/bind-group reallocations).
     fn prep_rng_window(&mut self) {
         let cap = self.rng_cap();
         let nblocks = cap.div_ceil(16);
         let draw_start = self.rng.true_draws();
         let win = (u64::from(nblocks) * 16).min(cap);
         crate::gpu::util::ensure_stream_window(draw_start, win);
-        // verbatim RngPipeline::dispatch: nblocks.div_ceil(16) under the
-        // device's max_compute_workgroups_per_dimension, clamped ≥ 1.
         let m = self.gpu.device.limits().max_compute_workgroups_per_dimension as u64;
         let s: u32 = m.min(u64::from(nblocks).div_ceil(16)).max(1) as u32;
         let ub = [draw_start as u32, win as u32, s, 0u32]; // uni.w2 = s (the SLICE-SPAN law)
@@ -843,16 +770,6 @@ impl DeepGpuEngine {
         self.rng.true_draws()
     }
 
-    /// Round-6 deferral: the private consumer of a pending deferred CE +
-    /// draw-cursor readback. Exactly ONE flush per chunk (it moves the
-    /// Gpu's staging law forward), and the OLD per-chunk tail applied
-    /// VERBATIM once the mapped words are drained:
-    ///   let consumed = u64::from(cursor); self.rng.skip_words(consumed);
-    ///   self.stream_pos = self.rng.true_draws(); // == ge.rng_true_draws()
-    ///   self.wb_writes += self.param_count;
-    /// (No wb_changes line exists in the three tails — verified: wb_changes
-    /// is only seeded from exec in new() and read back in sync_to_host.)
-    /// The drained CE words land in `pending_ces` for take_chunk_ces().
     fn consume_deferred_bookkeeping(&mut self) {
         if !self.gpu.has_deferred() {
             return;
@@ -877,21 +794,10 @@ impl DeepGpuEngine {
         self.deferred_c = 0;
     }
 
-    /// Round-6 deferral: consume a pending deferred readback, if any
-    /// (idempotent, no-op otherwise). Called at every step_chunk ENTRY
-    /// (so the previous chunk's draw consumption is skip_words'd BEFORE
-    /// the next prep_rng_window) and before the driver's reseat gate and
-    /// ALL read paths — sync_to_host/read_adam* call it first, so a
-    /// synchronous read_ranges can never race an armed deferred map.
     pub fn sync_rng_bookkeeping(&mut self) {
         self.consume_deferred_bookkeeping();
     }
 
-    /// Round-6 deferral: the PREVIOUS chunk's per-token CEs (empty on the
-    /// first chunk of a session or when everything was already taken).
-    /// The driver applies the EMA/online-sum body to these AFTER the
-    /// step_chunk call, exactly as it did with the same-chunk values — the
-    /// per-session accounting order is unchanged.
     pub fn take_chunk_ces(&mut self) -> Vec<f32> {
         self.pending_ces.take().unwrap_or_default()
     }
@@ -910,10 +816,6 @@ impl DeepGpuEngine {
         if self.scan {
             return self.step_chunk_scan(xys, eta_core, eta_out_factor, softcap, _step_index);
         }
-        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
-        // (its draw consumption is skip_words'd before this chunk's
-        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
-        // in pending_ces for the return below).
         self.sync_rng_bookkeeping();
         let out_ces = self.take_chunk_ces();
         let c = xys.len();
@@ -948,11 +850,6 @@ impl DeepGpuEngine {
                 label: Some("deep.chunk.pass"),
                 timestamp_writes: None,
             });
-            // Fold the RNG-window regeneration into the main pass (round-5,
-            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
-            // window into b_rngd; the pass's implicit inter-dispatch
-            // barriers order these writes before every consumer
-            // (k_decode / k_writeback / k_state_wb).
             self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg, "k_zero", pc_lanes, 64);
@@ -1015,12 +912,6 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg, "k_state_wb", self.layers as u32, 64);
         }
-        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
-        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
-        // recorded after the pass (ordered after k_softmax/k_writeback by
-        // the pass boundary). No map is armed here — flush_deferred arms
-        // it at the next sync (next chunk's entry, a read path or the
-        // driver's final drain).
         self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
         self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
         self.deferred_c = c;
@@ -1036,10 +927,6 @@ impl DeepGpuEngine {
         softcap: bool,
         _step_index: u64,
     ) -> Vec<f32> {
-        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
-        // (its draw consumption is skip_words'd before this chunk's
-        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
-        // in pending_ces for the return below).
         self.sync_rng_bookkeeping();
         let out_ces = self.take_chunk_ces();
         let c = xys.len();
@@ -1081,11 +968,6 @@ impl DeepGpuEngine {
                 label: Some("deep.scan.chunk.pass"),
                 timestamp_writes: None,
             });
-            // Fold the RNG-window regeneration into the main pass (round-5,
-            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
-            // window into b_rngd; the pass's implicit inter-dispatch
-            // barriers order these writes before every consumer
-            // (k_decode / k_writeback / k_state_wb).
             self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
@@ -1145,11 +1027,6 @@ impl DeepGpuEngine {
                     swapped = !swapped;
                 }
                 let bg_cur = if swapped { bg1 } else { bg0 };
-                // The ds/dq cache must be staged from the CURRENT bg (the
-                // same bg_cur dnorm reads): after the last k_scan_step swap
-                // the final coefficients live in bg_cur-bound scan buffer,
-                // and the cache must ride the SAME buffer or dnorm would
-                // read a half-empty cache across the cross-boundary barrier.
                 self.pipes
                     .dispatch(&mut pass, bg_cur, "k_scan_ds_dq_cache", c_u * n, 64);
                 self.pipes
@@ -1179,12 +1056,6 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg0, "k_state_wb", self.layers as u32, 64);
         }
-        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
-        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
-        // recorded after the pass (ordered after k_scan_softmax/k_writeback
-        // by the pass boundary). No map is armed here — flush_deferred arms
-        // it at the next sync (next chunk's entry, a read path or the
-        // driver's final drain).
         self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
         self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
         self.deferred_c = c;
@@ -1192,9 +1063,6 @@ impl DeepGpuEngine {
         out_ces
     }
 
-    /// The ssd spine's chunked-BPTT step: one forward (chunk-parallel through
-    /// the section-27 seam), one reverse walk per layer, ONE Adam update and
-    /// ONE SR writeback.
     fn step_chunk_ssd(
         &mut self,
         xys: &[(u8, u8)],
@@ -1203,10 +1071,6 @@ impl DeepGpuEngine {
         softcap: bool,
         _step_index: u64,
     ) -> Vec<f32> {
-        // Round-6 deferral: consume the PREVIOUS chunk's deferred readback
-        // (its draw consumption is skip_words'd before this chunk's
-        // prep_rng_window — the RNG-cursor law — and its CEs are stashed
-        // in pending_ces for the return below).
         self.sync_rng_bookkeeping();
         let out_ces = self.take_chunk_ces();
         let c = xys.len();
@@ -1250,19 +1114,12 @@ impl DeepGpuEngine {
                 label: Some("deep.ssd.chunk.pass"),
                 timestamp_writes: None,
             });
-            // Fold the RNG-window regeneration into the main pass (round-5,
-            // 3 → 2 submits/chunk): this FIRST dispatch mirrors the draw
-            // window into b_rngd; the pass's implicit inter-dispatch
-            // barriers order these writes before every consumer
-            // (k_decode / k_writeback / k_state_wb).
             self.rng_pipe.dispatch_into(&mut pass, &self.rng_bg, self.rng_wgs);
             let pc_lanes = (self.param_count as u32).max(self.total_state_words() as u32);
             self.pipes.dispatch(&mut pass, bg0, "k_zero", pc_lanes, 64);
             let total_rows = (self.layout.row_map.len() / 2) as u32;
             self.pipes
                 .dispatch(&mut pass, bg0, "k_decode", total_rows, 64);
-            // ---- forward: embed → per-layer (norm, projections, A/M/G,
-            // state trajectory, y) → final norm → logits → softmax
             self.pipes
                 .dispatch(&mut pass, bg0, "k_scan_embed", c_u * n, 64);
             for _ in 0..self.layers {
@@ -1272,7 +1129,6 @@ impl DeepGpuEngine {
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_proj_x", c_u * n, 64);
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u, 64);
-                // A_t = Π_{r≤t} a_r via the section-27 prefix-scan machinery
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_scan_init", c_u, 64);
                 let mut swapped = false;
@@ -1287,8 +1143,6 @@ impl DeepGpuEngine {
                 self.pipes
                     .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_m", c_u, 64);
-                // one lane per (t, s ≤ t) dot: chunk² lanes, upper triangle
-                // idles (k_ssd_g's b2 lane map)
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_g", c_u * c_u, 64);
                 self.pipes
@@ -1303,8 +1157,6 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_scan_logits", c_u * VOCAB as u32, 64);
             self.pipes
                 .dispatch(&mut pass, bg0, "k_scan_softmax", c_u, 64);
-            // ---- backward: head/final-norm (shared scan kernels), then the
-            // per-layer reverse walk
             self.pipes
                 .dispatch(&mut pass, bg0, "k_scan_bwd_out", c_u * n, 64);
             self.pipes
@@ -1341,11 +1193,6 @@ impl DeepGpuEngine {
                         64,
                     );
                     if li < self.layers - 1 {
-                        // li = 0 walks layer L-1 (its head dY is already in
-                        // the stash); every walked layer l ≥ 1 leaves
-                        // k_bwd_norm's d_in in dacts[d_stream_at(l-1)] —
-                        // stash it for layer l-1's walk before the t cursor
-                        // steps (S-4)
                         self.pipes
                             .dispatch(&mut pass, bg0, "k_ssd_stash_dy", n, 64);
                     }
@@ -1356,7 +1203,6 @@ impl DeepGpuEngine {
                 }
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_grad_dskip", n, 64);
-                // commit AFTER the reverse walk: h_state[l] held S_0 for it
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_commit_layer", pn, 64);
                 self.pipes
@@ -1374,12 +1220,6 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg0, "k_state_wb", self.layers as u32, 64);
         }
-        // Round-6 deferral: the CE block (768 = the word offset of out_buf's
-        // CE slot) and the draw cursor ride INSIDE this chunk's submission,
-        // recorded after the pass (ordered after k_scan_softmax/k_writeback
-        // by the pass boundary). No map is armed here — flush_deferred arms
-        // it at the next sync (next chunk's entry, a read path or the
-        // driver's final drain).
         self.gpu.defer_copy(&mut enc, &self.b_out, 768, c);
         self.gpu.defer_copy(&mut enc, &self.b_draw_cursor, 0, 1);
         self.deferred_c = c;
@@ -1388,8 +1228,6 @@ impl DeepGpuEngine {
     }
 
     pub fn read_adam_q8(&mut self) -> Q8AdamMoments {
-        // Round-6 deferral: drain a pending deferred readback BEFORE the
-        // synchronous read_ranges (staging law: at most one armed map).
         self.sync_rng_bookkeeping();
         let nb = self.q8_nblocks;
         let words = nb * 17;
@@ -1435,10 +1273,6 @@ impl DeepGpuEngine {
     }
 
     pub fn sync_to_host(&mut self, adam: &mut AdamMoments) -> (Params, Exec) {
-        // Round-6 deferral: drain a pending deferred readback BEFORE any
-        // synchronous read_ranges (staging law: at most one armed map), and
-        // keep the pending_ces stash UNTOUCHED — the driver still applies
-        // the CE EMA body to the final chunk via take_chunk_ces().
         self.sync_rng_bookkeeping();
         if self.adam_format == AdamFormat::Int8 {
             adam.q8 = Some(self.read_adam_q8());

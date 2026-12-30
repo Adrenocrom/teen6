@@ -15,23 +15,6 @@ pub fn rmsnorm(x: &[f32], g: &[u16], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-/// One SSD block step (single-step recurrent form — no chunk delay). `u` is
-/// the residual-stream input, `s` the carried p×n state
-/// (row-major: s[i·n + j], i = state dim, j = hidden dim). Returns
-/// (new state, block output y added onto the residual). The state path
-/// matches the GPU trajectory kernel `k_ssd_state_traj` op for op (bit-equal
-/// association); the GPU's chunk-form output (`k_ssd_y`) differs from this
-/// per-step interleaved accumulation by fp32 association (final ulps), by
-/// design and pinned at 1e-4.
-///
-/// Law (pinned by tests/deep_host.rs):
-/// - x = RMSNorm(u)·norm_g (the same pre-norm as the other spines)
-/// - B = W_b·x ∈ R^p, C = W_c·x ∈ R^p, X = W_x·x + b ∈ R^n
-/// - a = sigmoid(w_a·x) ∈ (0,1) — the STABLE sigmoid from src/u.rs; the
-///   parity-tanh is never used in the ssd spine
-/// - S' = a·S + B ⊗ X, i.e. S'[i,j] = a·S[i,j] + B[i]·X[j]
-/// - y = S'^T·C + D⊙X, i.e. y[j] = Σ_i C[i]·S'[i,j] + D[j]·X[j]
-/// - u' = u + y
 pub fn ssd_block_step(
     blk: &crate::model::DeepLayer,
     u: &[f32],
@@ -69,7 +52,6 @@ pub fn ssd_block_step(
         logit += blk.w_ssd_a.dequant(0, j) * x[j];
     }
     let a = crate::u::sigmoid(logit);
-    // S' = a·S + B ⊗ X
     let mut s2 = vec![0.0f32; p * n];
     for i in 0..p {
         let bi = b_vec[i];
@@ -77,7 +59,6 @@ pub fn ssd_block_step(
             s2[i * n + j] = a * s[i * n + j] + bi * x_vec[j];
         }
     }
-    // y = S'^T·C + D⊙X
     let mut y = vec![0.0f32; n];
     for j in 0..n {
         let mut acc = 0.0f32;
@@ -89,8 +70,6 @@ pub fn ssd_block_step(
     (s2, y)
 }
 
-/// Zero recurrent state for a deep model: one n-vector per layer on the
-/// minGRU spines, one p×n matrix per layer on the ssd spine.
 pub fn deep_zero_states(p: &DeepParams) -> Vec<Vec<f32>> {
     let words = if p.ssd { p.dstate * p.nh } else { p.nh };
     vec![vec![0.0f32; words]; p.layers]

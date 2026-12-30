@@ -21,33 +21,11 @@ pub struct OptCkpt {
     pub q8: Option<Q8AdamMoments>,
     pub key: [u32; 8],
     pub stream_pos: u64,
-    /// Adam updates already performed (v3+). `None` for legacy v1/v2 files,
-    /// where the driver falls back to `ceil(t/chunk)`.
     pub updates: Option<u64>,
-    /// Chunk geometry the updates were counted under (v3+).
     pub chunk: Option<u64>,
 }
 
-// ================================================================== streaming
-// Round-6 SIDE-CAR STREAMING: the save side now serializes through
-// `std::io::Write` (`*_to` cores below), so the driver can stream the sidecar
-// straight into the snapshot file (temp file + rename) instead of building the
-// whole `Vec<u8>` in memory first. The LEGACY Vec forms stay as thin adapters
-// over the cores (the plain `&mut Vec<u8>` sink), so every existing byte law —
-// section
-// order, framing, the f32-LE payload layout, the fnv1a32 section and trailer
-// checksums, the ckpt_len/ckpt_len_q8 length laws — is produced by exactly
-// the same code path the streaming form uses. The loaders are untouched.
-//
-// The checksum is a byte-INDEPENDENT function, so it is folded incrementally
-// into the flush chain: `Fnv1aSink` hashes every byte on its way to the next
-// sink. `fn fnv1a32_step` mirrors `crate::u::fnv1a32` exactly (same seed
-// 0x811C_9DC5, same prime 0x0100_0193, same wrapping mul) so the trailer
-// value is bit-identical to the Vec-era bytes.
 
-/// Incremental fnv1a32 sink: every byte written through it is folded into
-/// the running checksum before reaching the child sink. This carries the
-/// per-section and whole-trailer checksums for the streaming cores.
 struct Fnv1aSink<S> {
     h: u32,
     child: S,
@@ -63,11 +41,6 @@ impl<S: Write> Write for Fnv1aSink<S> {
     }
 }
 
-/// One fold of the standard fnv1a32 round function over a byte slice. This
-/// is `crate::u::fnv1a32` decomposed into an initial seed and per-call
-/// chunks — the incremental shape `Fnv1aSink` needs (same seed, same prime,
-/// same wrapping mul: the trailer produced by the streaming chain is
-/// bit-identical to the Vec-era `fnv1a32(&bytes)` value).
 fn fnv1a32_step(h: u32, data: &[u8]) -> u32 {
     let mut h = h;
     for &b in data {
@@ -114,8 +87,6 @@ fn put_u64(o: &mut (impl Write + ?Sized), v: u64) -> io::Result<()> {
     o.write_all(&v.to_le_bytes())
 }
 
-/// The f32 payload section body: `[u64 len][len × f32-LE]`, streamed directly
-/// (no intermediate buffer; one small 8 B write then 4 B per scalar).
 fn put_f32_vec(o: &mut (impl Write + ?Sized), v: &[f32]) -> io::Result<()> {
     put_u64(o, v.len() as u64)?;
     for &x in v {
@@ -124,9 +95,6 @@ fn put_f32_vec(o: &mut (impl Write + ?Sized), v: &[f32]) -> io::Result<()> {
     Ok(())
 }
 
-/// The write-discarding child of the checksum pre-pass: bytes are folded
-/// into the Fnv1aSink's hash and then dropped (pass 1 of the streamed
-/// section: compute `fnv1a32(body)` without emitting anything).
 struct Discard;
 
 impl Write for Discard {
@@ -138,9 +106,6 @@ impl Write for Discard {
     }
 }
 
-/// The h1 body (a fixed run of u64-LE words) as section id 1. The body is
-/// tiny (≤ 80 B), so it is materialized into a stack-local Vec and written
-/// with the byte-exact framing the loader pins.
 fn stream_h1_to<W: Write>(out: &mut Fnv1aSink<W>, words: &[u64]) -> io::Result<()> {
     let mut body = Vec::with_capacity(words.len() * 8);
     for &val in words {
@@ -149,40 +114,26 @@ fn stream_h1_to<W: Write>(out: &mut Fnv1aSink<W>, words: &[u64]) -> io::Result<(
     section_bytes(out, 1, &body)
 }
 
-/// Streaming section (the one used by the big m/v/q8 bodies): the framing
-/// `[u32 id][u64 len][u32 0][u32 fnv1a32(body)]` is written through the
-/// file sink (folding into the file hash), with the body checksum computed
-/// in a write-discarding pre-pass (`body` is re-serialized by the same
-/// pure closure into an Fnv1aSink<Discard>), and the body itself is then
-/// streamed through the file sink in bounded chunks — never materialized.
-/// The wire order (checksum before the body) and both checksum values are
-/// byte-identical to the old Vec `section()` framing.
 fn stream_section_to<W: Write>(
     out: &mut Fnv1aSink<W>,
     id: u32,
     body_len: u64,
     write_body: impl Fn(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
-    // pass 1: the body checksum (hash only, no bytes emitted)
     let mut hasher = Fnv1aSink {
         h: FNV1A_SEED,
         child: Discard,
     };
     write_body(&mut hasher)?;
     let body_cs = hasher.h;
-    // framing through the file sink (id, len, reserved, body checksum)
     put_u32(out, id)?;
     put_u64(out, body_len)?;
     put_u32(out, 0)?;
     put_u32(out, body_cs)?;
-    // pass 2: the body bytes, streaming through the file sink (they fold
-    // into the file hash exactly once, as the old Vec trailer expected)
     write_body(&mut *out)?;
     Ok(())
 }
 
-/// In-memory section body: hash + write in one pass (the common case; the
-/// body is already materialized as bytes, no chunked reader needed).
 fn section_bytes(out: &mut impl Write, id: u32, body: &[u8]) -> io::Result<()> {
     put_u32(out, id)?;
     put_u64(out, body.len() as u64)?;
@@ -193,17 +144,14 @@ fn section_bytes(out: &mut impl Write, id: u32, body: &[u8]) -> io::Result<()> {
 }
 
 pub fn ckpt_len(pc: u64) -> u64 {
-    // v3 fp32: h1 body 56 B (version, t, budget, nh, slab, updates, chunk)
     8 + (20 + 56) + 2 * (20 + 8 + 4 * pc) + (20 + 8 + 32 + 8) + 4
 }
 
 pub fn ckpt_len_q8(pc: u64) -> u64 {
     let nb = pc.div_ceil(ADAM_Q8_BLOCK as u64);
-    // v3 q8: h1 body 80 B (v2's 64 B + updates + chunk)
     236 + 136 * nb
 }
 
-/// Section-4 body (the RNG key + stream cursor), streamed.
 fn rng_body_to(o: &mut (impl Write + ?Sized), key: [u32; 8], stream_pos: u64) -> io::Result<()> {
     put_u64(o, 32)?;
     for k in key {
@@ -212,15 +160,11 @@ fn rng_body_to(o: &mut (impl Write + ?Sized), key: [u32; 8], stream_pos: u64) ->
     put_u64(o, stream_pos)
 }
 
-/// Section-5/6 body length (what `q8_body_to` writes): the u64 param
-/// count, one f32 scale per block and one code byte per param slot.
 fn q8_body_len(param_count: usize) -> u64 {
     let nb = Q8AdamMoments::nblocks(param_count);
     8u64 + (nb * 4) as u64 + (nb * ADAM_Q8_BLOCK) as u64
 }
 
-/// Section-5/6 body (one q8 moment: u64 param count, f32 scales per block,
-/// q8 codes), streamed in exactly the old `q8_body` byte layout.
 fn q8_body_to(
     o: &mut (impl Write + ?Sized),
     param_count: usize,
@@ -251,8 +195,6 @@ pub fn save(
     updates: u64,
     chunk: u64,
 ) -> Vec<u8> {
-    // Legacy adapter: the streaming core into a fresh Vec (byte-identical
-    // to the pre-round-6 serialization; pinned by tests/laws.rs).
     let mut out = Vec::new();
     save_to(
         &mut out,
@@ -271,11 +213,6 @@ pub fn save(
     out
 }
 
-/// v3 fp32 save, streaming core: MAGIC + section 1 (h1, 56 B: version, t,
-/// budget, nh, slab, updates, chunk) + sections 2/3 (the m/v f32 payloads)
-/// + section 4 (the RNG key/cursor) + the fnv1a32 trailer over everything
-/// before it. Byte-for-byte the Vec form's layout; the driver calls this
-/// straight into the snapshot's BufWriter (sidecar never materialized).
 pub fn save_to<W: Write + ?Sized>(
     w: &mut W,
     t: u64,
@@ -289,9 +226,6 @@ pub fn save_to<W: Write + ?Sized>(
     updates: u64,
     chunk: u64,
 ) -> io::Result<()> {
-    // The file checksum folds every byte of everything below; the trailer
-    // itself is written through f.child (NOT folded), exactly matching the
-    // old `fnv1a32(&out)` computed over the pre-trailer bytes.
     let mut f = Fnv1aSink {
         h: FNV1A_SEED,
         child: w,
@@ -323,8 +257,6 @@ pub fn save_q8(
     updates: u64,
     chunk: u64,
 ) -> Vec<u8> {
-    // Legacy adapter: the streaming core into a fresh Vec (byte-identical
-    // to the pre-round-6 serialization; pinned by tests/laws.rs).
     let mut out = Vec::new();
     save_q8_to(
         &mut out,
@@ -342,9 +274,6 @@ pub fn save_q8(
     out
 }
 
-/// v3 q8 save, streaming core: MAGIC + section 1 (h1, 80 B) + section 4
-/// (RNG key/cursor) + sections 5/6 (the q8 m/v moment bodies) + the fnv1a32
-/// trailer. Byte-for-byte the Vec form's layout.
 pub fn save_q8_to<W: Write + ?Sized>(
     w: &mut W,
     t: u64,
@@ -416,9 +345,6 @@ pub fn save_moments(
     }
 }
 
-/// Streaming dispatch mirroring save_moments: the q8 arm writes
-/// save_q8_to, the fp32 arm save_to, straight to `w` (the driver's
-/// snapshot sidecar path; never materializes the Vec).
 pub fn save_moments_to<W: Write + ?Sized>(
     w: &mut W,
     t: u64,

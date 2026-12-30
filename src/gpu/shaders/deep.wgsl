@@ -42,14 +42,6 @@ struct Uni {
     one_m_b1: u32,
     one_m_b2: u32,
     adam_nblocks: u32,
-    // Mamba-2/SSD scalar budget (law 10): the reserved words at indices
-    // 43..64. Twelve are ssd-offset/scalar words (43, 46..56, live only on
-    // the ssd spine); u[44] (per-layer state words) and u[45] (the
-    // layer_tensors stride) are written on EVERY spine and read
-    // unconditionally (k_zero, layer_tid); the in-struct tail pads 57..60
-    // and the host's trailing uniform words 61..64 stay reserved. Growing
-    // past this budget means bumping UNI_WORDS and the uniform
-    // min_binding_size together.
     ssd_p: u32,       // 43: d_state p (0 off the ssd spine)
     ssd_sw: u32,      // 44: per-layer state words (n on 26/27, p·n on 28)
     ssd_slots: u32,   // 45: layer_tensors stride (6 on 26/27, 7 on 28)
@@ -131,16 +123,8 @@ fn act_off(t: u32, l: u32, i: u32) -> u32 {
 
 fn d_stream_at(l: u32, i: u32) -> u32 { return uni.off_d_stream + l * uni.n + i; }
 
-// Per-block tensor slot map (must agree with deep_pack::DeepLayout):
-//   recurrent: [0]=w_in_c [1]=w_in_g [2]=w_rec_c [3]=w_rec_g [4]=b [5]=norm_g
-//   scan:      [0]=w_in_c [1]=w_in_g                          [4]=b [5]=norm_g
-//   ssd:       [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a [4]=b [5]=norm_g [6]=d_skip
-// The stride is 6 on the minGRU spines and 7 on the ssd spine (d_skip).
 fn layer_tid(l: u32, k: u32) -> u32 { return layer_tensors[l * uni.ssd_slots + k]; }
 
-// -------------------------------------------------------------- ssd caches
-// Per-(t,layer) ssd activation caches. The pre-gate keeps every product
-// below 2^32, so u32 offsets are lawful.
 fn ssd_b_at(t: u32, l: u32, i: u32) -> u32 {
     return uni.ssd_off_b + (t * uni.layers + l) * uni.ssd_p + i;
 }
@@ -153,25 +137,15 @@ fn ssd_x_at(t: u32, l: u32, j: u32) -> u32 {
 fn ssd_a_at(t: u32, l: u32) -> u32 {
     return uni.ssd_off_a + t * uni.layers + l;
 }
-// S trajectory slot k (k = 1..chunk) = the state after step k-1. Slot 0 (the
-// carried-in S_0) is h_state[l], which k_ssd_commit_layer only overwrites
-// AFTER the layer's reverse walk — so the trajectory needs exactly
-// chunk·layers·p·n words.
 fn ssd_s_at(k: u32, l: u32, i: u32, j: u32) -> u32 {
     return uni.ssd_off_s + ((k - 1u) * uni.layers + l) * uni.ssd_p * uni.n + i * uni.n + j;
 }
-// Backward scratch sub-bases (one packed region, p·n + n + 3p + 2 words).
 fn ssd_scr_dx() -> u32 { return uni.ssd_off_scr + uni.ssd_p * uni.n; }
 fn ssd_scr_db() -> u32 { return ssd_scr_dx() + uni.n; }
 fn ssd_scr_dc() -> u32 { return ssd_scr_db() + uni.ssd_p; }
 fn ssd_scr_dap() -> u32 { return ssd_scr_dc() + uni.ssd_p; }
 fn ssd_scr_da() -> u32 { return ssd_scr_dap() + uni.ssd_p; }
 
-// Per-(t,layer) dY stash (S-4): the ssd reverse walk needs dY_t separately
-// for every t, but the shared dacts carrier has one n-vector per layer slot.
-// The head seed writes slot (t, L-1) and k_ssd_stash_dy copies each k_bwd_norm
-// input-gradient write into slot (t, l-1); the walk reads only this stash.
-// All reads are gated on uni.ssd_p != 0, so the minGRU spines are untouched.
 fn ssd_dy_at(t: u32, l: u32, j: u32) -> u32 {
     return uni.ssd_off_dy + (t * uni.layers + l) * uni.n + j;
 }
@@ -338,9 +312,6 @@ fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
     if i < uni.param_count {
         g[i] = 0.0;
     }
-    // ssd_sw is n on the minGRU spines and p·n on the ssd spine: this is the
-    // per-chunk zeroing of the carried recurrent-state gradient AND (on the
-    // ssd spine) of the dD accumulator.
     if i < uni.layers * uni.ssd_sw {
         d_hstate[i] = 0.0;
     }
@@ -354,12 +325,6 @@ fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Workgroup-shared scratch for the widened single-row kernels
-// (k_rmsnorm_fwd / k_final_norm / softmax / bwd_final_norm / bwd_norm):
-// one row reduction per dispatch, one 64-lane workgroup. Tree reductions
-// mirror k_adam_q8's red_m/red_v pattern; red_inv relays lane 0's published
-// inv to every lane (recurrent spine only: the scan head's k_scan_norm is
-// untouched and the scan/ln(2) band holds — see k_scan_norm above).
 var<workgroup> ss_red: array<f32, 64>;
 var<workgroup> red_inv: f32;
 
@@ -388,14 +353,6 @@ fn k_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
     acts[uni.off_a_in + act_off(cur_t(), 0u, i)] = v;
 }
 
-// Widened to a 64-lane workgroup (pre-round-5: single-lane serial, the
-// launch-latency bottleneck at every (t, l)): phase 1 is a strided/shared
-// x² sum with the k_adam_q8-style tree reduce (max-only reductions keep
-// values; the + partials here are reordered associativity-wise — lawful,
-// see the k_softmax header note; the reduction is deterministic per shape
-// so resume byte-identity holds), phase 2 is the same
-// strided per-element store loop — identical per-element expressions, no
-// RNG change (the ssd spine's k_bwd_norm input-gradient math is untouched).
 @compute @workgroup_size(64)
 fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -411,8 +368,6 @@ fn k_rmsnorm_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
         i = i + 64u;
     }
     ss_red[lane] = acc;
-    // Tree reduce: strides stay uniform over all 64 lanes, so every lane
-    // reaches each barrier (`if lane < stride` guards only the update).
     workgroupBarrier();
     var stride: u32 = 32u;
     loop {
@@ -485,8 +440,6 @@ fn k_cell_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
     acts[uni.off_a_hprev + act_off(t, l, i)] = hp;
 }
 
-// Widened to 64 lanes like k_rmsnorm_fwd (same shared reduction, same
-// expressions; the scan head's k_scan_final_norm keeps its own serial loop).
 @compute @workgroup_size(64)
 fn k_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -547,23 +500,11 @@ fn k_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_buf[uni.off_logits + k] = s;
 }
 
-// Widened to 64 lanes (the pre-round-5 softmax was single-lane over VOCAB
-// = 256, three serial passes): (a) strided max → tree max, (b) strided
-// e-stores + local z sum → tree sum, (c) strided pk/jac/resid/a_resid with
-// the lane whose current k == y writing the CE word. exp/log/max/clamp on
-// each k are per-k pure functions and max is order-insensitive, so mx is
-// bit-identical to the serial walk; the + sums (the z total and the strided
-// lane partials) are REORDERED associativity-wise, which is lawful here —
-// the recurrent-spine intermediates carry no host-parity pin, and the
-// reduction stays deterministic for a fixed shape, so gpu_resume_identity's
-// byte-identity law still bounds both halves of the resume pair identically
-// (and the ssd spine's k_scan_softmax keeps its own serial walks).
 @compute @workgroup_size(64)
 fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
     if lane >= 64u { return; }
     let t = cur_t();
-    // (a) strided max over the logits
     var mx: f32 = out_buf[uni.off_logits];
     var k: u32 = max(lane, 1u);
     loop {
@@ -585,7 +526,6 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lane == 0u { red_inv = ss_red[0]; }
     workgroupBarrier();
     mx = red_inv;
-    // (b) strided exp-stores + local z sum
     var z: f32 = 0.0;
     k = lane;
     loop {
@@ -606,13 +546,7 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    // No second red_inv publish here: the tree's trailing barrier already
-    // made ss_red[0] (the total z) visible to every lane, and reading it
-    // DIRECTLY keeps the (c) CE write into red_inv race-free — a red_inv
-    // read here and the (c) red_inv write would otherwise be two
-    // unsynchronized same-word accesses between the same pair of barriers.
     z = ss_red[0];
-    // (c) strided pk/jac/resid; the lane whose current k == y writes the CE
     let y = cur_xt1();
     k = lane;
     loop {
@@ -634,9 +568,6 @@ fn k_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         k = k + 64u;
     }
-    // (c)'s stores are in flight when the loop ends; a barrier publishes
-    // red_inv (written by at most one lane, k == y hits exactly one lane's
-    // first iteration) and orders (c) before the lane-0 CE read.
     workgroupBarrier();
     if lane == 0u {
         out_buf[uni.off_ce + t] = red_inv;
@@ -678,9 +609,6 @@ fn k_bwd_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Widened to 64 lanes like k_rmsnorm_fwd: strided ssum sum → tree reduce →
-// strided per-i dx/dacts/g stores with the identical expressions (the
-// recurrent head's backward; no scan/ln(2) pin on this recurrent-only order).
 @compute @workgroup_size(64)
 fn k_bwd_final_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -808,11 +736,6 @@ fn k_bwd_hstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     d_hstate[l * uni.n + j] = d;
 }
 
-// Widened to 64 lanes like k_rmsnorm_fwd: strided ssum sum → tree reduce →
-// strided per-i d_in writes with the identical expressions, including the
-// l==0 embedding-grad write, the l!=0 dacts write and the ssd select() line
-// EXACTLY as before (this kernel is also dispatched by the ssd spine's
-// reverse walk; semantics unchanged, just widened).
 @compute @workgroup_size(64)
 fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -851,13 +774,6 @@ fn k_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = acts[uni.off_a_in + act_off(t, l, j)];
         let dx = inv * w[ng_base + j] * dacts[uni.off_d_normed + j]
             - inv3 * x / f32(uni.n) * ssum;
-        // The incoming block-output gradient dY: on the ssd spine it is the
-        // per-(t,l) stash entry (S-4); on the recurrent spine the shared
-        // dacts slot, written by k_bwd_final_norm (k_scan_bwd_* never calls
-        // this kernel). WGSL select evaluates BOTH operands — the dacts read
-        // also executes on the ssd path, but its (stale, cross-t) value is
-        // discarded; ssd_p selects the TAKEN side, so any edit that flips
-        // the carrier order must re-route both spines, not just one.
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         let d_in = dx + dy;
         g[ng_base + j] = g[ng_base + j] + dacts[uni.off_d_normed + j] * x * inv;
@@ -1056,13 +972,6 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rung = du(tid, D_RUNG);
     let base = du(tid, D_SCRATCH_OFF) + r * cols;
     if rung == 0u {
-        // draw_cursor batching (round-5): the SR draw consumption itself is
-        // word-for-word unchanged (one rngd[base+j] word per element, the
-        // draws_f16 predicate identical); only the cursor bump is batched —
-        // cnt accumulates exactly where the per-element atomicAdd fired, and
-        // the single per-row add lands the same total (integer add is
-        // order-insensitive; the pre-round-5 law held one atomic per SR'd
-        // element on the single hot word draw_cursor[0]).
         var cnt: u32 = 0u;
         for (var j: u32 = 0u; j < cols; j++) {
             let wv = w[base + j];
@@ -1092,7 +1001,6 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
             store_alpha_byte(tid, r, s, a_enc);
             let af = bitcast<f32>(e4m3_decode_byte(a_enc));
             if af == 0.0 {
-                // alpha floored to 0: no dequantize path, no draw consumed
                 for (var j = lo; j < hi; j++) {
                     set_code_i8_trit(tid, r, j, 0i);
                 }
@@ -1118,10 +1026,6 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&draw_cursor[0], cnt);
         return;
     }
-    // Rung-2 tail (trit rows consume NO rng draws — the alpha is the
-    // deterministic Kahan mean of the nonzero magnitudes; the pre-round-5
-    // kernel had no cursor bump on this rung and this rewrite keeps it
-    // that way, so cnt would always be 0 here and is simply not kept).
     let nslab = du(tid, D_NSLAB);
     let slab = du(tid, D_SLAB);
     for (var s: u32 = 0u; s < nslab; s++) {
@@ -1163,10 +1067,6 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// State writeback: quantizes the per-layer recurrent state into the hq code
-// buffer with stochastic rounding. The per-layer state word count is
-// uni.ssd_sw — n on the minGRU spines, p·n on the ssd spine — and hq_stride
-// is the per-layer quantized-payload byte stride.
 @compute @workgroup_size(64)
 fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = lid(gid);
@@ -1174,10 +1074,6 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
     if uni.state_rung == 0u { return; }
     let sw = uni.ssd_sw;
     let base_state = uni.rng_state_base + l * sw;
-    // draw_cursor batching (round-5): cnt accumulates exactly where the
-    // per-element atomicAdd fired; the single per-layer add at the end of
-    // the lane's work lands the same total (integer add is order-insensitive).
-    // No barriers here, so the early rung/layers returns stay lawful.
     var cnt: u32 = 0u;
     if uni.state_rung == 1u {
         for (var i: u32 = 0u; i < sw; i++) {
@@ -1250,28 +1146,10 @@ fn scan_ds_dq(r: f32, cand: f32, gate: f32, hp: f32) -> vec2<f32> {
     return vec2<f32>(ds, dq);
 }
 
-// Bit-exactness note (round-5, law 4): the (ds, dq) cache below stores the
-// values the three legacy readers recomputed — k_scan_bwd_dnorm per (lane,
-// j), k_scan_grads and k_scan_grad_bias per (lane, t) — from scan_ds_dq
-// called with the SAME arguments (r = scan_src[2·(k·n+i)+1] with
-// k = chunk-1-t, and cand/gate/hp from the emitted a_cand/a_gate/a_hprev
-// acts). f32 is deterministic, so every cached word equals the value the
-// recomputation produced; the downstream f32 sums are unchanged and
-// bit-exactness holds (pinned by the bwd-order tests and gpu_scan_smoke).
-// The cache lives in the grown ping-pong buffers' upper half, word offset
-// 2·chunk·n .. 4·chunk·n, of whichever scan buffer is bound at binding 25:
-// every ping-pong chain access (k_scan_coeffs/step/emit, k_scan_bwd_init,
-// k_ssd_scan_init/step/emit) indexes index = 2·(t·n+i) < 2·chunk·n, so the
-// two regions never collide, and uni carries no scan-buffer-size field (the
-// addressing is absolute).
 fn cache_ds_dq_at(t: u32, j: u32) -> u32 {
     return 2u * uni.chunk * uni.n + 2u * (t * uni.n + j);
 }
 
-// One lane per (t, i): computes the layer's (ds, dq) pair once and stages it
-// into the cache half of the scan_src buffer (binding 25, current bg).
-// Dispatched with the same bg_cur as k_scan_bwd_dnorm, immediately after the
-// reversed scan-step chain and before dnorm (see step_chunk_scan).
 @compute @workgroup_size(64)
 fn k_scan_ds_dq_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1611,18 +1489,12 @@ fn k_scan_bwd_dnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lane / uni.n;
     let i = lane % uni.n;
     let l = cur[1];
-    // The seed read survives only for the t==0 boundary carry below
-    // (d_hstate = r · (1 − gate_0)); the ds/dq chain reads went to the cache.
     let r = scan_src[2u * ((uni.chunk - 1u - t) * uni.n + i) + 1u];
     let in_c = layer_tid(l, 0u);
     let in_g = layer_tid(l, 1u);
     let ic = du(in_c, D_SCRATCH_OFF);
     let ig = du(in_g, D_SCRATCH_OFF);
     var du_i: f32 = 0.0;
-    // Round-5: the per-j (ds, dq) pairs come from the k_scan_ds_dq_cache
-    // staging (the values this loop recomputed per (lane, j) before — ~2·c²·n
-    // redundant f32 chains removed; the cache is the same-expression product,
-    // so every cached word is bit-identical to what the recompute produced).
     for (var j: u32 = 0u; j < uni.n; j++) {
         let ds_j = scan_src[cache_ds_dq_at(t, j)];
         let dq_j = scan_src[cache_ds_dq_at(t, j) + 1u];
@@ -1671,10 +1543,6 @@ fn k_scan_grads(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ig = du(in_g, D_SCRATCH_OFF);
     var acc_c: f32 = 0.0;
     var acc_g: f32 = 0.0;
-    // Round-5: (ds, dq) for the lane's i come from the k_scan_ds_dq_cache
-    // staging (the t-loop recomputed exactly these per (i, j) lane before —
-    // ~2·n³ scan_ds_dq chain evaluations removed; same expression ⇒ the same
-    // f32 words, so acc_c/acc_g keep their bit-exact per-t order, law 4).
     for (var t: u32 = 0u; t < uni.chunk; t++) {
         let ds_i = scan_src[cache_ds_dq_at(t, i)];
         let dq_i = scan_src[cache_ds_dq_at(t, i) + 1u];
@@ -1693,9 +1561,6 @@ fn k_scan_grad_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[1];
     let bt = layer_tid(l, 4u);
     var acc: f32 = 0.0;
-    // Round-5: (ds, dq) for the lane's i from the k_scan_ds_dq_cache staging
-    // (same-expression product; the per-t recompute is gone, the exact f32
-    // accumulation order stays).
     for (var t: u32 = 0u; t < uni.chunk; t++) {
         let ds_i = scan_src[cache_ds_dq_at(t, i)];
         let dq_i = scan_src[cache_ds_dq_at(t, i) + 1u];
@@ -1736,27 +1601,7 @@ fn k_scan_grad_embed(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ==================================================================== ssd
-//
-// The SSD/Mamba-2 spine (savefile section 28). Per layer, single head:
-//   x_t = RMSNorm(u_t)·norm_g          (the shared pre-norm)
-//   B_t = W_b·x_t ∈ R^p, C_t = W_c·x_t ∈ R^p
-//   X_t = W_x·x_t + b ∈ R^n, a_t = sigmoid(w_a·x_t) ∈ (0,1)
-//   S_{t+1} = a_t·S_t + B_t ⊗ X_t       (S ∈ R^{p×n}, row-major S[i·n+j])
-//   y_t = S_{t+1}^T·C_t + D ⊙ X_t
-//   u'_t = u_t + y_t
-// The forward is chunk-parallel through the section-27 seam:
-//   A_t = Π_{r≤t} a_r                   (prefix-scan coefficient pairs)
-//   M[t,s] = Π_{r=s+1..t} a_r, M[t,t]=1 (EXACT running products per row —
-//                                       NEVER A_t/A_s division: a_r can
-//                                       underflow to exactly 0.0)
-//   G[t,s] = dot(C_t, B_s)
-//   y_t = A_t·(S_0^T·C_t) + Σ_{s≤t} M[t,s]·G[t,s]·X_s + D⊙X_t
-//   S_next = A_{C-1}·S_0 + Σ_s M[C-1,s]·(B_s ⊗ X_s)
-// The backward is the deep law's reverse walk t = C-1..0 with the
-// recurrent-state gradient carried in d_hstate (p·n words per layer).
 
-// B_t = W_b·x_t and C_t = W_c·x_t for every (t, i) of the current layer.
 @compute @workgroup_size(64)
 fn k_ssd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1779,7 +1624,6 @@ fn k_ssd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_c_at(t, l, i)] = sc;
 }
 
-// X_t = W_x·x_t + b (b = the value bias, slot 4).
 @compute @workgroup_size(64)
 fn k_ssd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1797,8 +1641,6 @@ fn k_ssd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_x_at(t, l, j)] = s;
 }
 
-// a_t = sigmoid(w_a·x_t) — the STABLE sigmoid; no parity-tanh in the ssd
-// spine.
 @compute @workgroup_size(64)
 fn k_ssd_proj_a(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
@@ -1813,8 +1655,6 @@ fn k_ssd_proj_a(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_a_at(t, l)] = sigmoid_one(s);
 }
 
-// Seed the A-scan coefficient pairs (a_t, 0): the section-27 compose law
-// (a,b)∘(a',b') = (a·a', a·b'+b) with b = 0 computes exact prefix products.
 @compute @workgroup_size(64)
 fn k_ssd_scan_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
@@ -1827,7 +1667,6 @@ fn k_ssd_scan_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// One doubling step of the A-scan (one coefficient pair per t).
 @compute @workgroup_size(64)
 fn k_ssd_scan_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
@@ -1848,7 +1687,6 @@ fn k_ssd_scan_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// A_t = the scanned prefix product, staged into the per-layer A cache.
 @compute @workgroup_size(64)
 fn k_ssd_scan_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
@@ -1856,9 +1694,6 @@ fn k_ssd_scan_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[uni.ssd_off_aa + t] = scan_src[2u * t];
 }
 
-// M[t,s] = Π_{r=s+1..t} a_r, M[t,t] = 1 — EXACT running products per row
-// (M[t,s-1] = M[t,s]·a_s). NEVER A_t/A_s division: a_r can underflow to
-// exactly 0.0, which makes the ratio NaN while the product is finite.
 @compute @workgroup_size(64)
 fn k_ssd_m(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
@@ -1873,13 +1708,6 @@ fn k_ssd_m(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// G[t,s] = dot(C_t, B_s) for s ≤ t (the C×C Gram matrix). One lane per
-// (t, s) pair on the square chunk² lane map (upper-triangle lanes exit
-// immediately): each active lane runs exactly one p-word dot, so the
-// per-lane critical path drops from ~(c+1)·p/2 serial FMAs (the pre-round-4
-// per-row walk) to exactly p. The dot keeps its sequential ascending-i
-// association and operand order — every G value stays bit-identical to the
-// pre-b2 kernel (resume identity and the host parity band re-pin nothing).
 @compute @workgroup_size(64)
 fn k_ssd_g(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1895,11 +1723,6 @@ fn k_ssd_g(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[uni.ssd_off_g + t * uni.chunk + s] = d;
 }
 
-// The full S trajectory (slot k = the state after step k-1, k = 1..chunk).
-// Slot 0 (the carried-in S_0) is h_state[l], which k_ssd_commit_layer only
-// overwrites after the layer's reverse walk. One lane per (i,j) walks the
-// recurrence sequentially — the exact per-step form, so the trajectory
-// matches the host ssd_block_step op for op.
 @compute @workgroup_size(64)
 fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1916,9 +1739,6 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// y_t = A_t·(S_0^T·C_t) + Σ_{s≤t} M[t,s]·G[t,s]·X_s + D⊙X_t, and the
-// residual hand-off u'_t = u_t + y_t (the next layer's input, or the final
-// norm's input on the last layer).
 @compute @workgroup_size(64)
 fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1948,25 +1768,12 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Advance the forward layer cursor (the ssd forward is layer-major).
 @compute @workgroup_size(1)
 fn k_ssd_layer_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
     cur[10] = cur[10] + 1u;
 }
 
-// Commit: S_next = the FINAL slot of the per-(t,l) S trajectory — the
-// sequential recurrence's end state that k_ssd_state_traj staged in
-// ssd_ws[ssd_s_at(c, l, ·, ·)]. The pre-round-4 commit recomputed the chunk
-// form A_{c-1}·S₀ + Σ M[c-1,s]·B⊗X from the SHARED single-chunk A/M staging
-// after the whole forward loop — by then the staging held the LAST layer's
-// decay factors, so every layer l < L-1 committed with another layer's A/M
-// row (L=2: layer 0 off by ~1.7%; only layer L-1 was right; S-14). The
-// trajectory slot is per-(t,l), rewritten per chunk before the walk, and the
-// walk reads slot k (k < c) plus h_state at t == 0 — never the final slot —
-// so the copy is exact, O(pn) instead of O(pn·c), and association-exact
-// with the host sequential form (ssd_block_step). Dispatched AFTER the
-// layer's reverse walk so h_state[l] still holds S_0 for it.
 @compute @workgroup_size(64)
 fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1978,11 +1785,7 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     h_state[l * pn + i * uni.n + j] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
 }
 
-// ---------------------------------------------------------- ssd backward
 
-// Seed dY_t for the last layer from the final-norm backward (aux holds the
-// d_y values after k_scan_bwd_final_norm) — written into the per-(t,layer)
-// dY stash, one slot per t (the shared dacts slot would race across t, S-4).
 @compute @workgroup_size(64)
 fn k_ssd_seed_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
@@ -1992,9 +1795,6 @@ fn k_ssd_seed_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_dy_at(t, uni.layers - 1u, j)] = aux[t * uni.n + j];
 }
 
-// Stash the input gradient k_bwd_norm just wrote for layer l-1 into the dY
-// stash slot (t, l-1) (lanes = n; dispatched once per (t, l-1) walk step).
-// On the ssd spine this is the incoming dY of layer l-1's reverse walk.
 @compute @workgroup_size(64)
 fn k_ssd_stash_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
@@ -2004,18 +1804,12 @@ fn k_ssd_stash_dy(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_dy_at(t, l - 1u, j)] = dacts[d_stream_at(l - 1u, j)];
 }
 
-// Reset the reverse-walk layer cursor.
 @compute @workgroup_size(1)
 fn k_ssd_bwd_layer_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
     cur[10] = uni.layers - 1u;
 }
 
-// Reset the reverse-walk t cursor and load its step_info (k_bwd_norm needs
-// cur_xt for the embedding gradient at l == 0). As the FIRST dispatch of
-// every layer iteration this is where the layer walk re-arms the layer
-// cursor (cur[1] = cur[10]) — the walk kernels read cur[1], and nothing
-// between t_init calls would otherwise set it (S-5).
 @compute @workgroup_size(1)
 fn k_ssd_bwd_t_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
@@ -2029,8 +1823,6 @@ fn k_ssd_bwd_t_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur[1] = cur[10];
 }
 
-// Step the reverse-walk t cursor down by one (dispatched between iterations
-// only, so cur[11] ≥ 1 always holds here).
 @compute @workgroup_size(1)
 fn k_ssd_bwd_t_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
@@ -2043,20 +1835,12 @@ fn k_ssd_bwd_t_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur[0] = t;
 }
 
-// Advance the backward layer cursor after a layer's reverse walk + commit
-// (cur[10] -= 1; the next layer's k_ssd_bwd_t_init re-arms cur[1] from it,
-// S-5). k_set_layer_bwd is NOT dispatched on the ssd path.
 @compute @workgroup_size(1)
 fn k_ssd_layer_bwd_next(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lid(gid) != 0u { return; }
     cur[10] = cur[10] - 1u;
 }
 
-// Reverse-walk step 1 (lanes = p): dS_{t+1} = dS_carry + C_t ⊗ dY_t, then
-// dS_carry ← a_t·dS_{t+1}; plus the da_t row partials, dB_t and dC_t:
-//   dC_t[i] = Σ_j S_{t+1}[i,j]·dY_t[j]
-//   da_t    = Σ_{i,j} dS_{t+1}[i,j]·S_t[i,j]   (row partials here)
-//   dB_t[i] = Σ_j dS_{t+1}[i,j]·X_t[j]
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lid(gid);
@@ -2071,8 +1855,6 @@ fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var db: f32 = 0.0;
     var dc: f32 = 0.0;
     for (var j: u32 = 0u; j < uni.n; j++) {
-        // WGSL select evaluates both operands: the dacts read also executes
-        // on the ssd path but its stale value is discarded (see k_bwd_norm).
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         let ds = d_hstate[l * pn + i * uni.n + j] + cv * dy;
         ssd_ws[ds_base + j] = ds;
@@ -2090,16 +1872,12 @@ fn k_ssd_bwd_dstate(@builtin(global_invocation_id) gid: vec3<u32>) {
     ssd_ws[ssd_scr_dc() + i] = dc;
 }
 
-// Reverse-walk step 2 (lanes = n): dX_t[j] = dY_t[j]·D[j] +
-// Σ_i dS_{t+1}[i,j]·B_t[i], and the dD accumulation dD[j] += dY_t[j]·X_t[j].
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
     if j >= uni.n { return; }
     let l = cur_layer();
     let t = cur_t();
-    // The dacts side of the select evaluates-but-discards on the ssd path
-    // (see k_bwd_norm's note on the two-carrier select).
     let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
     let ds_tid = layer_tid(l, 6u);
     var dx: f32 = dy * w[du(ds_tid, D_SCRATCH_OFF) + j];
@@ -2111,9 +1889,6 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
         ssd_ws[uni.ssd_off_dd + l * uni.n + j] + dy * ssd_ws[ssd_x_at(t, l, j)];
 }
 
-// Reverse-walk step 3 (lanes = p): dW_b[i,k] += dB_t[i]·x_t[k] and
-// dW_c[i,k] += dC_t[i]·x_t[k]; lane 0 also reduces da_t and folds the
-// sigmoid derivative dz_t = da_t·a_t·(1-a_t).
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lid(gid);
@@ -2142,8 +1917,6 @@ fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Reverse-walk step 4 (lanes = n): dW_x[j,k] += dX_t[j]·x_t[k] and
-// db[j] += dX_t[j] (the value bias).
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
@@ -2160,11 +1933,6 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     g[du(bt, D_SCRATCH_OFF) + j] = g[du(bt, D_SCRATCH_OFF) + j] + dxv;
 }
 
-// Reverse-walk step 5 (lanes = n): the norm-path input gradient
-//   dx_t[k] = Σ_j W_x[j,k]·dX_t[j] + Σ_i W_b[i,k]·dB_t[i]
-//           + Σ_i W_c[i,k]·dC_t[i] + w_a[k]·dz_t
-// plus dW_a[k] += dz_t·x_t[k]. The result lands in dacts[off_d_normed] for
-// the shared k_bwd_norm.
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = lid(gid);
@@ -2193,8 +1961,6 @@ fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
     dacts[uni.off_d_normed + k] = d;
 }
 
-// After the layer's reverse walk: fold the accumulated dD into the d_skip
-// gradient (lanes = n).
 @compute @workgroup_size(64)
 fn k_ssd_grad_dskip(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);

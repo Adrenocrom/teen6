@@ -7,16 +7,12 @@ use crate::u::fnv1a32;
 
 pub const MAGIC: &[u8; 8] = b"TEENV600";
 
-/// Core section set: exactly one of {26, 27, 28} must be present (the three
-/// spines are mutually exclusive).
 pub const CORE_SECTION_IDS: [u32; 9] = [1, 5, 6, 7, 8, 9, 26, 27, 28];
 
 pub const DEEP_SECTION_ID: u32 = 26;
 
 pub const SCAN_SECTION_ID: u32 = 27;
 
-/// SSD/Mamba-2 spine payload: self-describing tensors that RECORD the d_state
-/// `p`, so eval/gen/resume can check `--dstate` against the file.
 pub const SSD_SECTION_ID: u32 = 28;
 
 pub const MAX_LAWFUL_NH: u64 = 46148;
@@ -24,9 +20,6 @@ pub const MAX_LAWFUL_NH: u64 = 46148;
 type DeepPayload = (crate::model::DeepParams, Vec<Vec<f32>>, Vec<Vec<u8>>);
 type DeepStates = (Vec<Vec<f32>>, Vec<Vec<u8>>);
 
-/// Per-layer recurrent-state word count: the minGRU spines carry one n-vector
-/// per layer; the ssd spine carries the p×n state matrix S per layer
-/// (row-major, S[i·n + j] with i = state dim, j = hidden dim).
 pub fn deep_state_words(d: &crate::model::DeepParams) -> usize {
     if d.ssd {
         d.dstate * d.nh
@@ -136,9 +129,6 @@ fn read_tensor(
     if slab == 0 || nslab != (cols + slab - 1) / slab {
         return Err(SaveError::RangeViolation);
     }
-    // Validate the declared code/alpha spans analytically *before* allocating
-    // the tensor: a crafted frame must not be able to force a multi-GB
-    // allocation ahead of its length rejection (F-5).
     let exp_codes = rows
         .checked_mul(crate::matter::row_len(rung, cols))
         .ok_or(SaveError::RangeViolation)?;
@@ -155,8 +145,6 @@ fn read_tensor(
     if end > b.len() {
         return Err(SaveError::Truncated);
     }
-    // Both the analytic spans and the actual file span are validated: only
-    // now is it safe to allocate the (potentially large) tensor.
     let mut t = crate::matter::WTensor::new(rows, cols, slab, rung);
     t.codes.copy_from_slice(&b[*o..*o + clen]);
     t.alpha.copy_from_slice(&b[*o + clen..end]);
@@ -205,10 +193,6 @@ fn read_f32_slice(b: &[u8], o: &mut usize) -> Result<Vec<f32>, SaveError> {
     let mut v = Vec::with_capacity(len);
     for i in 0..len {
         let x = f32::from_le_bytes(b[*o + 4 * i..*o + 4 * i + 4].try_into().unwrap());
-        // Non-finite fp32 in a state/s5 payload is a range violation, not a
-        // downstream NaN: eval would print `CE NaN` instead of a clean exit 3
-        // (the q8 sidecar already refuses non-finite scales — keep the same
-        // posture here; round 4).
         if !x.is_finite() {
             return Err(SaveError::RangeViolation);
         }
@@ -230,9 +214,6 @@ fn read_bytes(b: &[u8], o: &mut usize) -> Result<Vec<u8>, SaveError> {
     Ok(v)
 }
 
-/// Quantized state payload bytes for one layer holding `words` fp32 state
-/// words: fp16 → 2·words, int8 → words + ceil(words/64) (block-scaled
-/// slab-64, one scale byte per 64-word slab).
 fn state_wire_len_words(words: usize, state: StateMatter) -> usize {
     match state {
         StateMatter::Fp32 => 0,
@@ -550,13 +531,7 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
     Ok((d, h_layers, h_q_layers))
 }
 
-// ------------------------------------------------------------- ssd (28)
 
-/// Section 28 payload layout (self-describing, mirrors the 26/27 style):
-/// `[layers][mixed][nh][slab][dstate]` (5×u64) then the embedding tensor,
-/// then per layer `w_ssd_b, w_ssd_c, w_ssd_x, w_ssd_a, b, norm_g, d_skip,
-/// S (p·n fp32), S_q (quantized payload)`, then `out_norm_g, w_out, b_out`.
-/// The recorded `dstate` is what eval/gen/resume check `--dstate` against.
 fn ssd_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     let mut len = 5 * 8; // layers, mixed, nh, slab, dstate
     let state_words = deep_state_words(d);
@@ -645,8 +620,6 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     let mut blocks = Vec::with_capacity(layers);
     let mut h_layers = Vec::with_capacity(layers);
     let mut h_q_layers = Vec::with_capacity(layers);
-    // ssd state law: one p×n fp32 matrix per layer; the quantized payload is
-    // 2·p·n bytes (fp16) or p·n + ceil(p·n/64) bytes (int8).
     let state_words = dstate * nh;
     let state_wire_len = state_wire_len_words(state_words, state);
     for _ in 0..layers {
@@ -739,9 +712,6 @@ pub fn save(params: &Params, exec: &Exec, eval_meta: &EvalMeta) -> Vec<u8> {
     section(&mut out, 1, &h1);
 
     let mut s5 = Vec::new();
-    // s5 law: a bitwise-consistency-checked mirror of the LAST layer's state.
-    // The state size is spine-dependent: n words for the minGRU spines,
-    // p·n words for the ssd spine (the p×n state matrix S).
     let state_words = deep_state_words(&params.deep);
     let state_wire_len = state_wire_len_words(state_words, exec.state);
     let hq_fallback: Vec<u8>;
@@ -909,8 +879,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         cur = bend;
     }
 
-    // Spine exclusivity law: EXACTLY ONE of {26, 27, 28} may be present.
-    // 26+27, 26+28, 27+28 and 26+27+28 are all refused (RangeViolation).
     let has_deep = sections.iter().any(|(i, _)| *i == DEEP_SECTION_ID);
     let has_scan = sections.iter().any(|(i, _)| *i == SCAN_SECTION_ID);
     let has_ssd = sections.iter().any(|(i, _)| *i == SSD_SECTION_ID);
@@ -920,8 +888,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
         return Err(SaveError::RangeViolation);
     }
     if spine_count == 0 {
-        // deep-only: require a deep payload (26/27/28); anything that carries
-        // only the legacy one-layer sections is a legacy savefile.
         if sections
             .iter()
             .any(|(i, _)| matches!(*i, 10 | 20 | 21 | 22 | 23 | 24 | 25))
@@ -937,8 +903,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     }
     let nh64 = rd_u64c(h1, 0)?;
     let slab64 = rd_u64c(h1, 8)?;
-    // rung slot is unused on this deep-only build (deep files carry 0; the 0..=2
-    // range check stays so the loader keeps validating the field the same way)
     match rd_u64c(h1, 16)? {
         0 | 1 | 2 => {}
         _ => return Err(SaveError::RangeViolation),
@@ -1047,8 +1011,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     let s5 = span_of(bytes, &sections, 5)?;
     let h_len64 = rd_u64c(s5, 0)?;
     let hq_len64 = rd_u64c(s5, 8)?;
-    // s5 state-size law: n words per layer on the minGRU spines, p·n words on
-    // the ssd spine (the p×n state matrix S).
     let state_words = deep_state_words(&params.deep);
     let state_wire_len = state_wire_len_words(state_words, state);
     let hq_len = state_wire_len;
@@ -1058,8 +1020,6 @@ pub fn load(bytes: &[u8]) -> Result<(Params, Exec, EvalMeta), SaveError> {
     if s5.len() != 16 + hq_len + 4 * state_words {
         return Err(SaveError::RangeViolation);
     }
-    // s5 is the last-layer state mirror of the deep payload; both come from the
-    // same exec at save time, so they must match bitwise.
     let (h_layers, h_q_layers) = deep_states;
     if let Some(last) = h_q_layers.last() {
         if s5[16..16 + hq_len] != last[..] {

@@ -23,17 +23,10 @@ pub fn adam_bias_corrections(step_index: u64) -> (f32, f32) {
     (1.0 - ADAM_B1.powi(bc_step), 1.0 - ADAM_B2.powi(bc_step))
 }
 
-/// Number of optimizer updates a run of `n_tokens` bytes performs at chunk
-/// size `chunk` — the Adam bias-correction index law (updates, not bytes).
 pub fn update_count(n_tokens: u64, chunk: u64) -> u64 {
     n_tokens.div_ceil(chunk.max(1))
 }
 
-/// The 2^32 stream-reseat law, shared by the driver and the resume path: if
-/// the next chunk's draw window would cross the ceiling, reseat to a fresh
-/// deterministic key at cursor 0; otherwise keep the current key/cursor.
-/// Applying this once at resume reproduces the uninterrupted run exactly,
-/// because a checkpoint stores the key that was live at its cursor.
 pub fn stream_reseat(key: [u32; 8], true_draws: u64, cap: u64) -> Option<([u32; 8], u64)> {
     if true_draws
         .checked_add(cap)

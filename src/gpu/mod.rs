@@ -17,12 +17,6 @@ pub mod shaders {
 
 use wgpu::util::DeviceExt;
 
-/// Round-6 DEFERRED READBACK ("next-chunk-entry consumption"): one
-/// copy_buffer_to_buffer recorded into the CALLER's command encoder (it
-/// rides inside the chunk's own submission, ordered after the compute
-/// pass) and consumed at flush time. `src` is kept in the record —
-/// unread at flush, but it pins the source buffer's lifetime until the
-/// mapped drain and documents the copy's exact provenance.
 struct DeferredRecord {
     #[allow(dead_code)] // contract/diagnostic only (see struct doc)
     src: wgpu::Buffer,
@@ -32,9 +26,6 @@ struct DeferredRecord {
     slot_word_base: usize,
 }
 
-/// A chunk's full deferred readback slab: contiguous staging slots in
-/// record order, size-checked against the persistent staging buffer at
-/// defer time.
 struct PendingSlab {
     slab_bytes: u64,
     records: Vec<DeferredRecord>,
@@ -45,10 +36,6 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub info: String,
     staging: std::sync::Mutex<Option<wgpu::Buffer>>,
-    /// Pending deferred readback (Gpu::defer_copy → Gpu::flush_deferred).
-    /// The staging map is armed ONLY at flush; between defer and flush the
-    /// staging buffer stays unmapped, so Gpu::read_ranges refuses to run
-    /// while this is Some (see its leading guard).
     pending: std::sync::Mutex<Option<PendingSlab>>,
 }
 
@@ -117,10 +104,6 @@ impl Gpu {
         bytes
     }
 
-    /// Whether a deferred readback slab is awaiting its flush. A pending
-    /// slab has NOT armed any staging map (the map happens at flush), but
-    /// it does own staging slots, so read_ranges must refuse to run while
-    /// this is true.
     pub fn has_deferred(&self) -> bool {
         let pending = self
             .pending
@@ -129,14 +112,6 @@ impl Gpu {
         pending.is_some()
     }
 
-    /// Round-6 deferred readback, defer half: record one
-    /// `copy_buffer_to_buffer` into the CALLER's encoder (src_word_off is a
-    /// WORD offset; the copy lands at slot_word_base in the persistent
-    /// staging buffer). The copy rides inside the chunk's own submission,
-    /// ordered after its compute pass, so no separate readback encoder or
-    /// second submit is needed. The staging map is armed only at
-    /// flush_deferred. Fail-fast (panic) on any staging-cap overflow —
-    /// the READBACK_CHUNK_WORDS slab law must hold even under deferral.
     pub fn defer_copy(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -191,11 +166,6 @@ impl Gpu {
         });
     }
 
-    /// The persistent staging readback buffer, creating (or recreating at
-    /// the current cap) it under the locked `staging` cache. The lock is
-    /// taken per call and dropped immediately: defer/freeze only records
-    /// copies, and the flush drain does not touch staging through this
-    /// path, so no lock cycle can be held across a map cycle.
     fn staging_ref(&self) -> wgpu::Buffer {
         let mut cache = self
             .staging
@@ -204,13 +174,6 @@ impl Gpu {
         self.ensure_staging(&mut cache).clone()
     }
 
-    /// Round-6 deferred readback, flush half: consume an armed (deferred)
-    /// readback slab. Empty pending ⇒ empty vecs. Otherwise: arm the
-    /// staging map over the slab, poll(Wait) for the chunk's submission
-    /// (the copies are already ordered after its compute pass), drain the
-    /// mapped words slot-by-slot in record order, unmap — exactly the
-    /// map/poll/get_mapped_range/unmap protocol of read_ranges. Returns
-    /// each record's words in record order.
     pub fn flush_deferred(&self) -> Vec<Vec<u32>> {
         let slab = match self
             .pending
@@ -456,11 +419,6 @@ impl RngPipeline {
         RngPipeline { pipeline, bgl }
     }
 
-    /// Binds the RNG pipeline into an EXISTING compute pass and dispatches
-    /// the window (the caller owns the pass). Used by the deep chunk step,
-    /// which folds the window regeneration in as the pass's FIRST dispatch:
-    /// the chunk pass's implicit inter-dispatch barriers order these rngd
-    /// writes before every k_decode/k_writeback/k_state_wb read.
     pub fn dispatch_into(
         &self,
         pass: &mut wgpu::ComputePass<'_>,

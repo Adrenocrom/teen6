@@ -49,16 +49,8 @@ pub struct DeepOptions {
     pub mixed_rungs: bool,
     pub adam_state: AdamFormat,
     pub scan: bool,
-    /// SSD/Mamba-2 spine (savefile section 28). Mutually exclusive with
-    /// `scan` and with the default recurrent spine; exactly one of the three
-    /// spines owns the block matrices.
     pub ssd: bool,
-    /// d_state `p` for the ssd spine (default 16, lawful range 1..=256).
-    /// Ignored off the ssd spine.
     pub dstate: usize,
-    /// `--dstate` was passed explicitly (the CLI refuses the flag off the
-    /// ssd spine; library callers constructing the struct directly are
-    /// trusted, so this defaults false).
     pub dstate_set: bool,
 }
 

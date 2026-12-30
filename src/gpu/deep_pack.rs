@@ -42,16 +42,6 @@ pub struct DeepLayout {
     pub alpha_bytes: usize,
     pub param_count: usize,
     pub row_map: Vec<u32>,
-    /// Per-block tensor slot map. The WGSL `layer_tid(l, k)` indexing must
-    /// agree with this layout:
-    /// - recurrent: [0]=w_in_c [1]=w_in_g [2]=w_rec_c [3]=w_rec_g [4]=b [5]=norm_g
-    /// - scan:      [0]=w_in_c [1]=w_in_g                          [4]=b [5]=norm_g
-    /// - ssd:       [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a [4]=b [5]=norm_g [6]=d_skip
-    ///
-    /// Slots 2/3 are `usize::MAX` on the scan spine (no recurrent matrices)
-    /// and slots 0..4 are `usize::MAX` on the ssd spine for the minGRU
-    /// matrices it does not carry. The array length is 6 on the recurrent and
-    /// scan spines and 7 on the ssd spine (d_skip).
     pub layer_tensors: Vec<Vec<usize>>,
     pub embed_tid: usize,
     pub out_norm_tid: usize,
@@ -133,8 +123,6 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
     let mut layer_tensors = Vec::with_capacity(p.layers);
     for blk in &p.blocks {
         if p.ssd {
-            // ssd slot map: [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a
-            //               [4]=b [5]=norm_g [6]=d_skip
             let wb = push_tensor(
                 &mut tensors,
                 &mut codes_words,
@@ -555,8 +543,6 @@ pub fn unpack_params(
     let mut bot = WTensor::new(1, VOCAB, p.slab, Rung::R0);
     unpack_tensor(&mut bot, &layout.tensors[layout.b_out_tid], codes, &alpha);
     p.b_out = read_u16_tensor(&bot);
-    // State-size law: n words per layer on the minGRU spines, p·n words on
-    // the ssd spine (the p×n state matrix S).
     let state_words_per_layer = if layout.ssd {
         layout.dstate * layout.nh
     } else {

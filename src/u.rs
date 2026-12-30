@@ -25,10 +25,6 @@ impl SplitMix64 {
     }
 }
 
-/// Deterministic key chain for the 2^32 stream reseat: derive the next
-/// ChaCha8 key from the current one so a reseat never re-consumes the same
-/// draw prefix, while a resumed run can reproduce the chain from the key
-/// stored in the sidecar.
 pub fn restart_fresh(key: [u32; 8]) -> [u32; 8] {
     let mut seed = 0xD1B5_4A32_D192_ED03u64;
     for (i, &k) in key.iter().enumerate() {
