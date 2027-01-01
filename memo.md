@@ -1,44 +1,39 @@
-bash
-target/release/teen6 train \
-  --source dewiki_100mb.txt \
-  --hidden 512 \
-  --layers 16 \
-  --ssd \
-  --dstate 16 \
-  --chunk 128 \
-  --eta-core 1.5e-4 \
-  --max-tokens 94371840 \
-  --budget 94371840 \
-  --save-every 10000000 \
-  --save dewiki_h512_L16.bin
-Verwende Code mit Vorsicht.
-If you'd like, we can:
-• Run a quick 1-minute head-to-head test (--max-tokens 2000000) comparing h512 L16 vs h768 L12 on your 9070 XT to check actual tok/s and early CE
-• Set up the clean wikiextractor + jq pipeline so your 100 MB file has zero XML/JSON overhead.
-KI-Antworten können Fehler enthalten. Weitere Informationen
+Yes—looking closely at teen6's architecture and implementation contract, there are five concrete algorithmic upgrades that would dramatically improve its CE loss, long-range memory, and generation quality without needing a tokenizer.
+Because teen6 is a pure byte-level, online, quantized state-space/recurrent engine (minGRU + Mamba-2/SSD), its main weaknesses are byte-level horizon dilution, fixed-scale state decay, and greedy/temperature-only decoding. Here are the highest-leverage algorithmic changes you could make to the Rust/WGSL codebase:
 
-what do you gues how long does it take
+1. Multi-Scale Decay Initialization & dt Discretization (Crucial for Byte-Level SSD)
 
-My best estimate is roughly 15 to 35 minutes for the full 94.3 million bytes (--hidden 512 --layers 16 --ssd --chunk 128) on your RX 9070 XT.
-Here is how that breaks down based on the numbers in the teen6 README:
+In teen6's current SSD block:
+a_t = sigmoid(w_a · x) and S_{t+1} = a_t · S_t + B_t ⊗ X_t.
+• The algorithmic flaw: Standard sigmoid(w_a · x) around zero initialization gives a_t ≈ 0.5. At the byte level, a decay factor of 0.5 wipes out 99% of the state in just 7 bytes (less than two German words!). That is why the model forgets "Actinium" and loops back to "der Stadt".
+• The upgrade: Implement HiPPO / S4D-style multi-scale log-uniform bias initialization on w_a (and/or learnable dt step sizes a_t = exp(-dt_t · softplus(w_a))).
+	• Initialize bias terms across the p state heads (or channels) so some state slots decay fast (a_t ≈ 0.5–0.8, tracking characters/syllables) while others decay ultra-slowly (a_t ≈ 0.995–0.9995, retaining topic context across 500–2,000 bytes).
 
-1. The Baseline Math
+2. Local Depthwise Causal Conv1D Before Projections (Mamba's Secret Weapon)
 
-• Integrated GPU reference (from README): At L=1, hidden=512, chunk=128 (--ssd), a much weaker integrated AMD GPU (radv) hits ~23,200 tok/s.
-• Layer scaling penalty: The README shows that adding layers in --ssd scales throughput roughly as:
-	• L=1 → 1.00×
-	• L=2 → 0.62×
-	• L=4 → 0.37×
-	• Extrapolating out to L=16, the sequential dispatch overhead drops per-layer efficiency to roughly ~0.12×–0.18× of L=1 on an integrated GPU (~3,000–4,000 tok/s).
-• The RX 9070 XT boost: Your 9070 XT has vastly faster compute, memory bandwidth, and higher clock speeds than an integrated GPU, which shrinks the actual kernel execution time to near zero—leaving you mostly bound by CPU-to-Vulkan dispatch latency. That should put your real-world speed around 45,000 to 90,000+ tok/s.
+In teen6, B_t, C_t, X_t, and a_t are computed strictly from the single current byte's hidden state x_t.
+• The algorithmic flaw: On raw UTF-8 bytes, a single byte (like 0xC3, the lead byte of German umlauts ä/ö/ü, or a space) carries almost no semantic signal on its own until combined with its immediate neighbors.
+• The upgrade: Add a lightweight causal depthwise 1D convolution (kernel size k = 4) right before the B, C, X, a projections in each block.
+	• In WGSL, a k = 4 depthwise conv only requires carrying a tiny 3-step ring buffer per layer in state and costs almost zero FLOPs, while acting as an implicit local n-gram / subword tokenizer that groups UTF-8 sequences and common morphemes (-ung, -heit, sch) before they enter the recurrent state.
 
-2. Estimated Wall-Clock Time (for 94.37M tokens)
+3. Hybrid Sliding-Window Attention (SWA) Layers (e.g., 1 SWA per 4 SSD Layers)
 
-• Conservative (~45k tok/s): ~35 minutes
-• Realistic (~70k tok/s): ~22 minutes
-• Best-case (~100k+ tok/s): ~15 minutes
+Pure state-space models struggle with exact recall (e.g., repeating a specific name or avoiding repeating the exact phrase "der Stadt" 4 times in a row) because all history is compressed into a fixed matrix S.
+• The algorithmic flaw: Without direct token-to-token comparison, the network cannot easily check "Did I just output der Stadt 10 bytes ago?"
+• The upgrade: Replace every 4th block (layers % 4 == 3) with a compact Grouped-Query Sliding-Window Attention (SWA) block (e.g., window size W = 128 or 256 bytes, RoPE positional encoding).
+	• A 256-byte sliding window covers ~40 German words, completely eliminates local repetition loops, and still keeps memory and compute strictly O(1) per byte during online training and generation.
 
-Quick Way to Know for Sure in 10 Seconds
+4. Byte-Patching / Dynamic Pooling (H-Net / MegaByte Style)
 
-You don't have to guess—teen6 prints a live [train] status line with exact tok/s and an eta H:MM:SS countdown after the first few thousand tokens. Just keep in mind what the README notes: the printed tok/s uses an exponential moving average (EMA) that starts ~40% low and stabilizes after ~15–20 ticks (~2,000–3,000 tokens), so check the ETA after about 10 seconds of running.
-(Tip: If the ETA says over an hour because L=16 is hitting Vulkan dispatch overhead on your CPU/driver, bumping --chunk 128 to --chunk 256 will nearly double your speed immediately.)
+Processing 16 full layers on every single byte wastes massive compute on predictable middle-of-word letters (e.g., predicting e-n after Geschichtsschreib-).
+• The algorithmic flaw: Uniform compute per byte limits how deep or wide your network can be for a given GPU budget.
+• The upgrade: Split the 16 layers into a 2-stage U-Net hierarchy:
+	• Layers 0–1 (Byte-level): Fast, narrow (n=256) byte encoder/decoder.
+	• Layers 2–13 (Patch-level): Group every 4 bytes (or split dynamically on whitespace/UTF-8 boundaries) into a single pooled vector, run your deep n=512 SSD stack at 4× lower sequence length, and upsample back to bytes for the final head. This gives 4× longer effective context and faster training.
+
+5. Inference-Time Fixes in gen (Zero Retraining Required)
+
+Even on your existing max.bin, two tiny algorithmic additions to src/gen.rs will immediately clean up the generated text:
+1. Zero-State / State-Reset Option (--cold-start): Currently gen loads the end-of-training state h_layers from the savefile, causing residual text from the end of your corpus to bleed into new prompts. Adding a --cold-start flag that initializes h_layers to zeros (or runs a 64-byte dummy warmup) stops topic contamination instantly.
+2. Repetition Penalty + Top-P (Nucleus) Sampling: Pure --gen-temp still leaves a long tail of unlikely bytes while allowing repeated n-grams to compound. Tracking a rolling 64-byte history buffer in gen and applying a standard repetition penalty (1.15) plus Min-P (0.05) sampling will completely eliminate "der Stadt der Stadt" loops.
+Would you like to dive deeper into the WGSL / Rust math for multi-scale a_t decay & causal Conv1D (to upgrade the --ssd training kernel), or start with the quick src/gen.rs inference patch (cold-start + repetition penalty)?

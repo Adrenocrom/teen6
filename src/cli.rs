@@ -22,7 +22,7 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--raw] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--repetition-penalty F] [--rep-window N] [--top-p F] [--min-p F] [--raw] [--cold-start] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source",
@@ -60,7 +60,12 @@ const GEN_FLAGS: &[&str] = &[
     "--gen-temp",
     "--gen-seed",
     "--seed",
+    "--repetition-penalty",
+    "--rep-window",
+    "--top-p",
+    "--min-p",
     "--raw",
+    "--cold-start",
 ];
 
 fn verb_flags(verb: &str) -> &'static [&'static str] {
@@ -82,7 +87,7 @@ fn value_slot_ok(v: &str) -> bool {
 fn is_bool_flag(verb: &str, tok: &str) -> bool {
     (verb == "train"
         && (tok == "--mixed-rungs" || tok == "--scan" || tok == "--ssd"))
-        || (verb == "gen" && tok == "--raw")
+        || (verb == "gen" && (tok == "--raw" || tok == "--cold-start"))
 }
 
 fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
@@ -117,6 +122,38 @@ fn audit_argv(verb: &str, args: &[String]) -> Result<(), i32> {
         }
     }
     Ok(())
+}
+
+// LAW (stray tokens). audit_argv only inspects flag-shaped tokens: a bare
+// value slot it consumes (e.g. the `3` in `--cold-start 3`) passes the audit
+// unchecked, because a boolean flag needs no value. cmd_gen additionally
+// rejects every plain (non flag-shaped) token that is not a known value: only
+// value-flag slots may hold plain tokens, so anything else is refused with
+// exit 1. This keeps `--cold-start 3` (a boolean taking a value) unlawful
+// without weakening the negative-number value exemption (`--source -1`).
+fn stray_tokens(args: &[String], known_value_flags: &[&str]) -> Vec<String> {
+    let mut stray = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !flag_shaped(tok) {
+            if !(i > 0 && known_value_flags.contains(&args[i - 1].as_str())) {
+                stray.push(tok.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if is_bool_flag("gen", tok) {
+            i += 1;
+            continue;
+        }
+        match args.get(i + 1) {
+            Some(v) if value_slot_ok(v) => i += 2,
+            None => i += 1,
+            Some(_) => i += 1,
+        }
+    }
+    stray
 }
 
 fn pnum<T: std::str::FromStr>(flag: &str, v: &str, kind: &str) -> Result<T, i32> {
@@ -529,6 +566,33 @@ fn cmd_eval(argv: &Argv) -> Result<i32, i32> {
 }
 
 fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
+    let known_value_flags: &[&str] = &[
+        "--load",
+        "--prompt-b",
+        "--prompt-text",
+        "--len",
+        "--gen-temp",
+        "--gen-seed",
+        "--seed",
+        "--repetition-penalty",
+        "--rep-window",
+        "--top-p",
+        "--min-p",
+    ];
+    let stray = stray_tokens(&argv.args[1..], known_value_flags);
+    if let Some(tok) = stray.first() {
+        if argv
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--cold-start" && w[1].as_str() == tok.as_str())
+        {
+            eprintln!("--cold-start: is a boolean flag and takes no value — got '{tok}'");
+        } else {
+            eprintln!("gen: unexpected argument '{tok}' (only flags and flag values belong here)");
+        }
+        return Err(1);
+    }
+    let cold_start = argv.args.iter().any(|a| a == "--cold-start");
     let path = match argv.value("--load") {
         Some(p) => p,
         None => {
@@ -576,6 +640,50 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
         }
         None => None,
     };
+    let rep_penalty: Option<f32> = match argv.value("--repetition-penalty") {
+        Some(v) => {
+            let f = pnum::<f64>("--repetition-penalty", &v, "a float (f64)")?;
+            if !(f.is_finite() && f >= 1.0) {
+                eprintln!("--repetition-penalty: must be a finite float ≥ 1.0 (1.0 = off) — got '{v}'");
+                return Err(1);
+            }
+            Some(f as f32)
+        }
+        None => None,
+    };
+    let rep_window: usize = match argv.value("--rep-window") {
+        Some(v) => {
+            let n = pnum::<usize>("--rep-window", &v, "an unsigned integer")?;
+            if !(1..=4096).contains(&n) {
+                eprintln!("--rep-window: must be in 1..=4096 (rolling history window in bytes); got {n}");
+                return Err(1);
+            }
+            n
+        }
+        None => 64,
+    };
+    let top_p: Option<f32> = match argv.value("--top-p") {
+        Some(v) => {
+            let f = pnum::<f64>("--top-p", &v, "a float (f64)")?;
+            if !(f.is_finite() && f > 0.0 && f <= 1.0) {
+                eprintln!("--top-p: must be a finite float in (0, 1] (1.0 ≡ off) — got '{v}'");
+                return Err(1);
+            }
+            Some(f as f32)
+        }
+        None => None,
+    };
+    let min_p: Option<f32> = match argv.value("--min-p") {
+        Some(v) => {
+            let f = pnum::<f64>("--min-p", &v, "a float (f64)")?;
+            if !(f.is_finite() && f >= 0.0 && f < 1.0) {
+                eprintln!("--min-p: must be a finite float in [0, 1) (0 = off) — got '{v}'");
+                return Err(1);
+            }
+            Some(f as f32)
+        }
+        None => None,
+    };
     let chain_term: u64 = match argv.value("--gen-seed") {
         Some(v) => pnum::<u64>("--gen-seed", &v, "an unsigned 64-bit integer")?,
         None => match argv.value("--seed") {
@@ -584,18 +692,28 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
         },
     };
     let seed = meta.gen_seed ^ chain_term;
-    let out = if exec.h_layers.len() == params.deep.layers {
+    let samp = crate::gen::Sampling {
+        temp,
+        rep_penalty,
+        rep_window,
+        top_p,
+        min_p,
+    };
+    // --cold-start boots the walk from zeros (the cold path) even when the
+    // savefile carries matching per-layer states, dropping the training-tail
+    // state that would otherwise contaminate the run.
+    let out = if !cold_start && exec.h_layers.len() == params.deep.layers {
         crate::gen::deep_generate_warm(
             &params.deep,
             exec.h_layers.clone(),
             &prompt,
             len,
             false,
-            temp,
+            samp,
             seed,
         )
     } else {
-        crate::gen::deep_generate(&params.deep, &prompt, len, false, temp, seed)
+        crate::gen::deep_generate(&params.deep, &prompt, len, false, samp, seed)
     };
     let raw = argv.args.iter().any(|a| a == "--raw");
     if raw {
