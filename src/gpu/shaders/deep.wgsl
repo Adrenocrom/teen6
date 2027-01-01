@@ -44,26 +44,27 @@ struct Uni {
     adam_nblocks: u32,
     ssd_p: u32,       // 43: d_state p (0 off the ssd spine)
     ssd_sw: u32,      // 44: per-layer state words (n on 26/27, p·n on 28)
-    ssd_slots: u32,   // 45: layer_tensors stride (6 on 26/27, 7 on 28)
-    ssd_off_m: u32,   // 46: M matrix base, chunk·chunk words
-    ssd_off_g: u32,   // 47: G Gram matrix base, chunk·chunk words
-    ssd_off_aa: u32,  // 48: A_t prefix-product base, chunk words
-    ssd_off_a: u32,   // 49: a_t cache base, chunk·layers words
-    ssd_off_b: u32,   // 50: B_t cache base, chunk·layers·p words
-    ssd_off_c: u32,   // 51: C_t cache base, chunk·layers·p words
-    ssd_off_x: u32,   // 52: X_t cache base, chunk·layers·n words
-    ssd_off_dd: u32,  // 53: dD accumulator base, layers·n words
-    ssd_off_scr: u32, // 54: backward scratch base, p·n + n + 3p + 2 words
-    ssd_off_s: u32,   // 55: S trajectory base, chunk·layers·p·n words
-    ssd_off_dy: u32,  // 56: dY stash base, chunk·layers·n words (S-4)
-    ssd_off_rdb: u32, // 57: G3 db staging base, chunk·layers·p words
-    ssd_off_rdc: u32, // 58: G3 dc staging base, chunk·layers·p words
-    ssd_off_rdp: u32, // 59: G3 dap staging base, chunk·layers·p words
-    ssd_off_ds: u32,  // 60: G3 ds-traj base, chunk·layers·p·n words
-    ssd_off_rdx: u32, // 61: G3 per-t dx staging base, chunk·layers·n words
-    ssd_off_dzss: u32, // 62: G3 per-t (dz, ssum) pairs base, 2·chunk·layers words
-    ssd_off_dnm: u32, // 63: G3 per-t dnormed staging base, chunk·layers·n words
-    ssd_off_din: u32, // 64: G3 per-t d_in staging base, chunk·layers·n words
+    ssd_slots: u32,   // 45: layer_tensors stride (6 on 26/27, 8 on 28)
+    ssd_off_m: u32,   // 46: G Gram matrix base (c², shared cross-head Gram)
+    ssd_off_g: u32,   // 47: A_t head-0 prefix staging (c)
+    ssd_off_aa: u32,  // 48: a_t per-head cache (c·layers·p)
+    ssd_off_a: u32,   // 49: B_t cache (c·layers·p)
+    ssd_off_b: u32,   // 50: C_t cache (c·layers·p)
+    ssd_off_c: u32,   // 51: X_t cache (c·layers·n)
+    ssd_off_x: u32,   // 52: dD accumulator (layers·n)
+    ssd_off_dd: u32,  // 53: bwd scratch (p·n + n + 3p + 2)
+    ssd_off_scr: u32, // 54: S trajectory (c·layers·p·n)
+    ssd_off_s: u32,   // 55: dY stash (c·layers·n) (S-4)
+    ssd_off_dy: u32,  // 56: rdb staging (c·layers·p)
+    ssd_off_rdb: u32, // 57: rdc staging (c·layers·p)
+    ssd_off_rdc: u32, // 58: rdp da-staging (c·layers·p)
+    ssd_off_rdp: u32, // 59: dza dz-staging (c·layers·p)
+    ssd_off_dza: u32, // 60: ds-traj (c·layers·p·n)
+    ssd_off_ds: u32,  // 61: rdx per-t dx staging (c·layers·n)
+    ssd_off_rdx: u32, // 62: per-t (dz, ssum) pairs (2·c·layers)
+    ssd_off_dzss: u32, // 63: per-t dnormed staging (c·layers·n)
+    ssd_off_dnm: u32, // 64: per-t d_in staging (c·layers·n)
+    ssd_off_din: u32, // 65
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -96,7 +97,6 @@ struct Uni {
 @group(0) @binding(27) var<storage, read_write> aux: array<f32>;
 @group(0) @binding(28) var<storage, read_write> ssd_ws: array<f32>;
 @group(0) @binding(29) var<uniform> uni: Uni;
-
 const VOCAB: u32 = 256u;
 fn lid(gid: vec3<u32>) -> u32 {
     return gid.x + gid.y * 4194240u;
@@ -138,9 +138,11 @@ fn ssd_c_at(t: u32, l: u32, i: u32) -> u32 {
 fn ssd_x_at(t: u32, l: u32, j: u32) -> u32 {
     return uni.ssd_off_x + (t * uni.layers + l) * uni.n + j;
 }
-fn ssd_a_at(t: u32, l: u32) -> u32 {
-    return uni.ssd_off_a + t * uni.layers + l;
+fn ssd_a_at(t: u32, l: u32, i: u32) -> u32 {
+    // per-head a_t cache: ssd_a_at(t,l,i) = ssd_off_a + (t·L + l)·p + i
+    return uni.ssd_off_a + (t * uni.layers + l) * uni.ssd_p + i;
 }
+
 fn ssd_s_at(k: u32, l: u32, i: u32, j: u32) -> u32 {
     return uni.ssd_off_s + ((k - 1u) * uni.layers + l) * uni.ssd_p * uni.n + i * uni.n + j;
 }
@@ -149,7 +151,6 @@ fn ssd_scr_db() -> u32 { return ssd_scr_dx() + uni.n; }
 fn ssd_scr_dc() -> u32 { return ssd_scr_db() + uni.ssd_p; }
 fn ssd_scr_dap() -> u32 { return ssd_scr_dc() + uni.ssd_p; }
 fn ssd_scr_da() -> u32 { return ssd_scr_dap() + uni.ssd_p; }
-
 fn ssd_dy_at(t: u32, l: u32, j: u32) -> u32 {
     return uni.ssd_off_dy + (t * uni.layers + l) * uni.n + j;
 }
@@ -185,6 +186,9 @@ fn ssd_row_dc_at(t: u32, l: u32, i: u32) -> u32 {
 }
 fn ssd_row_dap_at(t: u32, l: u32, i: u32) -> u32 {
     return uni.ssd_off_rdp + (t * uni.layers + l) * uni.ssd_p + i;
+}
+fn ssd_row_dza_at(t: u32, l: u32, i: u32) -> u32 {
+    return uni.ssd_off_dza + (t * uni.layers + l) * uni.ssd_p + i;
 }
 
 fn row_len_bytes(rung: u32, cols: u32) -> u32 {
@@ -1232,7 +1236,9 @@ fn k_scan_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let inv = 1.0 / sqrt(ss / f32(uni.n) + bitcast<f32>(uni.eps));
     acts2[uni.off_a_inv + t * uni.layers + l] = inv;
-    let ng = layer_tid(l, 5u);
+    // norm_g slot: 5 on the stride-6 spines (26/27), 6 on ssd's stride-8 map
+    // (ssd slot 4 is the b_ssd_a bias tensor)
+    let ng = layer_tid(l, select(5u, 6u, uni.ssd_p != 0u));
     let ng_base = du(ng, D_SCRATCH_OFF);
     for (var i: u32 = 0u; i < uni.n; i++) {
         let x = acts[uni.off_a_in + act_off(t, l, i)];
@@ -1669,7 +1675,8 @@ fn k_ssd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lane % uni.n;
     let l = cur[10];
     let tx = layer_tid(l, 2u);
-    let bt = layer_tid(l, 4u);
+    // b sits at slot 5 on the per-head map (slot 4 is the b_ssd_a bias)
+    let bt = layer_tid(l, 5u);
     var s: f32 = w[du(bt, D_SCRATCH_OFF) + j];
     let bx = du(tx, D_SCRATCH_OFF) + j * uni.n;
     for (var k: u32 = 0u; k < uni.n; k++) {
@@ -1680,24 +1687,47 @@ fn k_ssd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_proj_a(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = lid(gid);
-    if t >= uni.chunk { return; }
+    // Per-head gate, memo item 1. One lane per (t, head i):
+    //   logit_i = dot(w_ssd_a_row_i, x_t) + b_ssd_a[i]
+    //   a_{t,l,i} = sigmoid(logit_i)  → ssd_ws[ssd_a_at(t,l,i)]
+    // b_ssd_a is slot 4 (1·p R0 codes): read from the w staging dequantized
+    // by k_decode from the SAME codes the host wire carries — single source
+    // of truth, no separate bias buffer.
+    // The shared A_t prefix product (k_ssd_scan_*) stays the SCALAR head-0
+    // product (out_buf A_t is only read by k_ssd_y's carry term, which reads
+    // h_state at head 0 explicitly).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.ssd_p { return; }
+    let t = lane / uni.ssd_p;
+    let i = lane % uni.ssd_p;
     let l = cur[10];
     let ta = layer_tid(l, 3u);
-    let ba = du(ta, D_SCRATCH_OFF);
-    var s: f32 = 0.0;
+    let tba = layer_tid(l, 4u);
+    let ba = du(ta, D_SCRATCH_OFF) + i * uni.n;
+    let bbase = du(tba, D_SCRATCH_OFF) + i;
+    var s: f32 = w[bbase];
     for (var k: u32 = 0u; k < uni.n; k++) {
         s = s + w[ba + k] * acts[uni.off_a_normed + act_off(t, l, k)];
     }
-    ssd_ws[ssd_a_at(t, l)] = sigmoid_one(s);
+    ssd_ws[ssd_a_at(t, l, i)] = sigmoid_one(s);
+}
+
+// fp16 bits → f32, identical to the R0 dequant arm of dequant_one (and to the
+// host codec f16_to_f32): exponent/mantissa bit surgery, no table.
+fn u_bit_as_f32(h: u32) -> f32 {
+    return bitcast<f32>(f16_to_f32_bits(h));
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_scan_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // LAW (head-0 A_t). The scalar A_t prefix product over a_{t,l,0} stays the
+    // shared-scan pair: it feeds ONLY k_ssd_y's carry term (the h_state row-0
+    // read). M, G and the per-head products are computed independently from
+    // the per-head a_t cache; this kernel does not touch the workspace.
     let t = lid(gid);
     if t >= uni.chunk { return; }
     let l = cur[10];
-    scan_src[2u * t] = ssd_ws[ssd_a_at(t, l)];
+    scan_src[2u * t] = ssd_ws[ssd_a_at(t, l, 0u)];
     scan_src[2u * t + 1u] = 0.0;
     if t == 0u {
         cur[14] = 1u;
@@ -1732,20 +1762,6 @@ fn k_ssd_scan_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn k_ssd_m(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = lid(gid);
-    if t >= uni.chunk { return; }
-    let l = cur[10];
-    let base = uni.ssd_off_m + t * uni.chunk;
-    ssd_ws[base + t] = 1.0;
-    var m: f32 = 1.0;
-    for (var s = t; s > 0u; s = s - 1u) {
-        m = m * ssd_ws[ssd_a_at(s, l)];
-        ssd_ws[base + s - 1u] = m;
-    }
-}
-
-@compute @workgroup_size(64)
 fn k_ssd_g(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
     if lane >= uni.chunk * uni.chunk { return; }
@@ -1770,7 +1786,7 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[10];
     var s: f32 = h_state[l * pn + i * uni.n + j];
     for (var t: u32 = 0u; t < uni.chunk; t++) {
-        s = ssd_ws[ssd_a_at(t, l)] * s
+        s = ssd_ws[ssd_a_at(t, l, i)] * s
             + ssd_ws[ssd_b_at(t, l, i)] * ssd_ws[ssd_x_at(t, l, j)];
         ssd_ws[ssd_s_at(t + 1u, l, i, j)] = s;
     }
@@ -1778,23 +1794,47 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Per-head output, memo item 1 (the y sum over i is per-head today too):
+    //   y_t[j] = Σ_i C_{t,i}·(A_{t,i}·S₀[i,j]
+    //             + Σ_{s≤t} M[t,s,i]·G[t,s]·X_{s,j}) + D[j]·X_{t,j}
+    //   with A_{t,i} = Π_{r=0..t} a_{r,i} (the shared-scan convention: the
+    //   scalar-gate spine's A_t includes a_0, so the carry term for head 0
+    //   matches it bit-exactly) and M[t,s,i] = Π_{r=s+1..t} a_{r,i}.
+    // LAW (recompute-per-head, zero M staging): each (t,l,j) lane rebuilds the
+    // per-head running product by MULTIPLICATION ONLY, walking s DESCENDING
+    // and using-then-multiplying (prod=1 at s=t: M[t,t,i]=1; after the loop
+    // prod = A_{t,i}) — the exact running products, never an A/A ratio
+    // (a→0.0 stays finite); G[t,s] stays the SHARED cross-head Gram. This
+    // removes the C²·p M staging (forbidden workspace growth) at the price
+    // of a per-head inner product walk: O(c²·p) ALU, O(1) extra workspace.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.n { return; }
     let t = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
     let pn = uni.ssd_p * uni.n;
-    var carry: f32 = 0.0;
-    for (var i: u32 = 0u; i < uni.ssd_p; i++) {
-        carry = carry + ssd_ws[ssd_c_at(t, l, i)] * h_state[l * pn + i * uni.n + j];
-    }
-    var y: f32 = ssd_ws[uni.ssd_off_aa + t] * carry;
-    let mbase = uni.ssd_off_m + t * uni.chunk;
+    var y: f32 = 0.0;
     let gbase = uni.ssd_off_g + t * uni.chunk;
-    for (var s: u32 = 0u; s <= t; s++) {
-        y = y + ssd_ws[mbase + s] * ssd_ws[gbase + s] * ssd_ws[ssd_x_at(s, l, j)];
+    for (var i: u32 = 0u; i < uni.ssd_p; i++) {
+        var prod: f32 = 1.0;
+        var inner: f32 = 0.0;
+        for (var sv = t + 1u; sv > 0u; sv = sv - 1u) {
+            // use-then-multiply: at sv = t+1 prod = M[t,t,i] = 1 (empty
+            // product), then prod *= a_{sv-1,i} = a_{s,i} per step; after the
+            // final (s = 0) step prod = A_{t,i} = Π_{r=0..t} a_{r,i}.
+            let s = sv - 1u;
+            inner = inner
+                + prod
+                    * ssd_ws[gbase + s]
+                    * ssd_ws[ssd_x_at(s, l, j)];
+            prod = prod * ssd_ws[ssd_a_at(s, l, i)];
+        }
+        // prod is now A_{t,i}: the carry term (per head) — the scalar-gate
+        // spine's A_t·(C·S₀) carry is exactly this at head 0.
+        y = y + ssd_ws[ssd_c_at(t, l, i)]
+            * (prod * h_state[l * pn + i * uni.n + j] + inner);
     }
-    let ds = layer_tid(l, 6u);
+    let ds = layer_tid(l, 7u);
     y = y + w[du(ds, D_SCRATCH_OFF) + j] * ssd_ws[ssd_x_at(t, l, j)];
     let up = acts[uni.off_a_in + act_off(t, l, j)] + y;
     acts[uni.off_a_cell + act_off(t, l, j)] = y;
@@ -1897,7 +1937,7 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dy = ssd_ws[ssd_dy_at(t, l, j)];
         let ds = carry + cv * dy;
         ssd_ws[ssd_ds_at(t, l, i, j)] = ds;
-        carry = ssd_ws[ssd_a_at(t, l)] * ds;
+        carry = ssd_ws[ssd_a_at(t, l, i)] * ds;
         dD = dD + dy * ssd_ws[ssd_x_at(t, l, j)];
     }
     d_hstate[l * pn + i * uni.n + j] = carry;
@@ -1939,7 +1979,7 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lane % uni.n;
     let l = cur[10];
     let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
-    let ds_tid = layer_tid(l, 6u);
+    let ds_tid = layer_tid(l, 7u);
     var dx: f32 = dy * w[du(ds_tid, D_SCRATCH_OFF) + j];
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
         dx = dx + ssd_ws[ssd_ds_at(t, l, i, j)] * ssd_ws[ssd_b_at(t, l, i)];
@@ -1949,19 +1989,68 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Per-head gate backward (memo item 1): one lane per (t, head i) turns the
+    // rowsum (already staged per head by k_ssd_bwd_rowsums into rdp, with the
+    // t=0 h_state correction) into the gate partial
+    //   dz_{t,l,i} = ssum_{t,l,i} · a_{t,l,i}·(1−a_{t,l,i})
+    // staged for k_ssd_grad_dwa (dW_a). No dzss/u-slot staging survives from
+    // the scalar-gate spine.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.ssd_p { return; }
     let t = lane / uni.ssd_p;
     let i = lane % uni.ssd_p;
     let l = cur[10];
-    if i != 0u { return; }
-    var da: f32 = 0.0;
-    for (var r: u32 = 0u; r < uni.ssd_p; r++) {
-        da = da + ssd_ws[ssd_row_dap_at(t, l, r)];
+    let da = ssd_ws[ssd_row_dap_at(t, l, i)];
+    let a = ssd_ws[ssd_a_at(t, l, i)];
+    ssd_ws[ssd_row_dza_at(t, l, i)] = da * a * (1.0 - a);
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_grad_dwa(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Aggregates the per-head dz partials into dW_a. One lane per (head i,
+    // x-col k) walks t descending — per lane there is one accumulation and NO
+    // reassociation. The a-row w read is safe: this kernel is dispatched
+    // AFTER k_ssd_bwd_gwbc (which rewrites every g[·b/·c] word but never the
+    // a-rows) — the driver's ssd dispatch order is the pin.
+    let lane = lid(gid);
+    if lane >= uni.ssd_p * uni.n { return; }
+    let i = lane / uni.n;
+    let k = lane % uni.n;
+    let l = cur[10];
+    let ta = layer_tid(l, 3u);
+    let ba = du(ta, D_SCRATCH_OFF) + i * uni.n;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        acc = acc + ssd_ws[ssd_row_dza_at(t2, l, i)]
+            * acts[uni.off_a_normed + act_off(t2, l, k)];
     }
-    let a = ssd_ws[ssd_a_at(t, l)];
-    ssd_ws[ssd_dz_at(t, l, 0u)] = da * a * (1.0 - a);
-    ssd_ws[ssd_dz_at(t, l, 1u)] = da;
+    g[ba + k] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_grad_dba(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Aggregates per-head dz partials into d_b_ssd_a (the slot-4 bias
+    // gradient): dbias_i = Σ_t dz_{t,l,i}, accumulated over the chunk in the
+    // SAME descending-t order as k_ssd_grad_dwa (single per-lane accumulation,
+    // no reassociation). Slot-4 rows live in g; NO x factor and no w read —
+    // the gate bias gradient has no weight-column path (never feeds d_in).
+    let lane = lid(gid);
+    if lane >= uni.ssd_p { return; }
+    let i = lane;
+    let l = cur[10];
+    let tba = layer_tid(l, 4u);
+    let bbase = du(tba, D_SCRATCH_OFF) + i;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        acc = acc + ssd_ws[ssd_row_dza_at(t2, l, i)];
+    }
+    g[bbase] = acc;
 }
 
 @compute @workgroup_size(64)
@@ -1998,7 +2087,8 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lane >= lanes { return; }
     let l = cur[10];
     let tx = layer_tid(l, 2u);
-    let bt = layer_tid(l, 4u);
+    // b sits at slot 5 on the per-head map (slot 4 is the b_ssd_a bias)
+    let bt = layer_tid(l, 5u);
     if lane < uni.n * uni.n {
         let r = lane / uni.n;
         let c = lane % uni.n;
@@ -2049,23 +2139,19 @@ fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
             d = d + w[bbb + i * uni.n + k] * ssd_ws[ssd_row_db_at(t, l, i)];
             d = d + w[bcc + i * uni.n + k] * ssd_ws[ssd_row_dc_at(t, l, i)];
         }
-        let dz = ssd_ws[ssd_dz_at(t, l, 0u)];
-        d = d + w[du(ta, D_SCRATCH_OFF) + k] * dz;
+        // d_in gets NO gate term here: the per-head gate backward lives in
+        // its own kernels (k_ssd_bwd_proj_bc → k_ssd_grad_dwa / k_ssd_grad_dba;
+        // d_b_ssd_a has no x-path into d_in). The eval-logit dz staging of the
+        // scalar-gate spine is gone.
         ssd_ws[ssd_dnormed_at(t, l, k)] = d;
         return;
     }
     let k = lane - cn;
     if k >= uni.n { return; }
-    let ba = du(layer_tid(l, 3u), D_SCRATCH_OFF) + k;
-    var acc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
-    loop {
-        if t2 == 0u { break; }
-        t2 = t2 - 1u;
-        let dz = ssd_ws[ssd_dz_at(t2, l, 0u)];
-        acc = acc + dz * acts[uni.off_a_normed + act_off(t2, l, k)];
-    }
-    g[ba] = acc;
+    // This arm is RETIRED on the per-head spine (it was the scalar dW_a
+    // accumulation at head 0). dW_a now lives in k_ssd_grad_dwa (per head);
+    // the g[a-rows] it writes land after gwbc and stay untouched here. The
+    // lanes keep their dispatch budget (no-op work).
 }
 
 @compute @workgroup_size(64)
@@ -2075,7 +2161,8 @@ fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     if t >= uni.chunk { return; }
     let l = cur[10];
     let inv = acts2[uni.off_a_inv + t * uni.layers + l];
-    let ng = layer_tid(l, 5u);
+    // norm_g moved to slot 6 on the stride-8 per-head map
+    let ng = layer_tid(l, 6u);
     let ng_base = du(ng, D_SCRATCH_OFF);
     var acc: f32 = 0.0;
     var j: u32 = lane;
@@ -2119,7 +2206,8 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[10];
     if lane < uni.n {
         let j = lane;
-        let ng = layer_tid(l, 5u);
+        // norm_g moved to slot 6 on the stride-8 per-head map
+        let ng = layer_tid(l, 6u);
         let ng_base = du(ng, D_SCRATCH_OFF) + j;
         var acc: f32 = 0.0;
         var t2: u32 = uni.chunk;
@@ -2160,7 +2248,7 @@ fn k_ssd_grad_dskip(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
     if j >= uni.n { return; }
     let l = cur[10];
-    let ds = layer_tid(l, 6u);
+    let ds = layer_tid(l, 7u);
     g[du(ds, D_SCRATCH_OFF) + j] =
         g[du(ds, D_SCRATCH_OFF) + j] + ssd_ws[uni.ssd_off_dd + l * uni.n + j];
 }

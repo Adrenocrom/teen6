@@ -177,11 +177,17 @@ fn deep_pregate(
             .and_then(|v| v.checked_mul(n))
             .unwrap_or(u64::MAX);
         let pn = p.checked_mul(n).unwrap_or(u64::MAX);
+        // LAW (per-head ssd workspace, memo item 1): G(c²) + A_t(c) +
+        // a_t/B/C(3·clp) + X(cln) + dD(ln) + scratch(pn+n+3p+2) + S(clp·n) +
+        // dY(cln) + rdb/rdc/rdp/dza(4·clp) + ds-traj(clp·n) + rdx(cln) +
+        // dzss(2cl) + dnm(cln) + din(cln). NO M staging: the per-head running
+        // products are recomputed inside k_ssd_y by multiplication (the
+        // recompute-per-head law), so C²·p NEVER enters the budget.
         let ws_words = cc
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(c))
-            .and_then(|v| v.checked_add(clp.checked_mul(3).unwrap_or(u64::MAX)))
-            .and_then(|v| v.checked_add(cln_ssd.checked_mul(2).unwrap_or(u64::MAX)))
+            .checked_add(c)
+            .and_then(|v| v.checked_add(clp.checked_mul(7).unwrap_or(u64::MAX)))
+            .and_then(|v| v.checked_add(cln_ssd.checked_mul(5).unwrap_or(u64::MAX)))
+            .and_then(|v| v.checked_add(c.checked_mul(l).unwrap_or(u64::MAX).saturating_mul(2)))
             .and_then(|v| v.checked_add(l.checked_mul(n).unwrap_or(u64::MAX)))
             .and_then(|v| {
                 v.checked_add(

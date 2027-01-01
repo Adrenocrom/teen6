@@ -161,10 +161,21 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
                 &mut codes_words,
                 &mut alpha_bytes,
                 &mut scratch_off,
-                1,
+                p.dstate,
                 nh,
                 slab,
                 blk.w_ssd_a.rung,
+                false,
+            );
+            let ba = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                1,
+                p.dstate,
+                slab,
+                Rung::R0,
                 false,
             );
             let b = push_tensor(
@@ -200,7 +211,13 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
                 Rung::R0,
                 false,
             );
-            layer_tensors.push(vec![wb, wc, wx, wa, b, ng, ds]);
+            // LAW (ssd slot map, stride 8): [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x
+            // [3]=w_ssd_a (p·n codes) [4]=b_ssd_a (1·p REAL R0 codes, one per
+            // head — a trained tensor whose Adam lanes are part of param_count,
+            // mirroring d_skip; the savefile law P_ssd includes +p per layer
+            // and the layout's lane universe now equals it) [5]=b [6]=norm_g
+            // [7]=d_skip.
+            layer_tensors.push(vec![wb, wc, wx, wa, ba, b, ng, ds]);
             continue;
         }
         let in_c = push_tensor(
@@ -398,12 +415,18 @@ pub fn pack_params(
             pack_tensor_into(&blk.w_ssd_c, &layout.tensors[ids[1]], &mut codes, &mut alpha);
             pack_tensor_into(&blk.w_ssd_x, &layout.tensors[ids[2]], &mut codes, &mut alpha);
             pack_tensor_into(&blk.w_ssd_a, &layout.tensors[ids[3]], &mut codes, &mut alpha);
+            // b_ssd_a slot 4: pack the per-head bias codes exactly like d_skip
+            // (1·p R0 codes → the codes/alpha blobs; the desc carries rows=1).
+            let bat = u16_tensor(p.dstate, p.slab, &blk.b_ssd_a);
+            pack_tensor_into(&bat, &layout.tensors[ids[4]], &mut codes, &mut alpha);
+            // Single source of truth: the GPU pack and the host wire carry the
+            // SAME fp16 codes (no separate uni/bias buffer anywhere).
             let bt = u16_tensor(p.nh, p.slab, &blk.b);
-            pack_tensor_into(&bt, &layout.tensors[ids[4]], &mut codes, &mut alpha);
+            pack_tensor_into(&bt, &layout.tensors[ids[5]], &mut codes, &mut alpha);
             let nt = u16_tensor(p.nh, p.slab, &blk.norm_g);
-            pack_tensor_into(&nt, &layout.tensors[ids[5]], &mut codes, &mut alpha);
+            pack_tensor_into(&nt, &layout.tensors[ids[6]], &mut codes, &mut alpha);
             let dt = u16_tensor(p.nh, p.slab, &blk.d_skip);
-            pack_tensor_into(&dt, &layout.tensors[ids[6]], &mut codes, &mut alpha);
+            pack_tensor_into(&dt, &layout.tensors[ids[7]], &mut codes, &mut alpha);
             continue;
         }
         pack_tensor_into(&blk.w_in_c, &layout.tensors[ids[0]], &mut codes, &mut alpha);
@@ -507,14 +530,23 @@ pub fn unpack_params(
             unpack_tensor(&mut blk.w_ssd_c, &layout.tensors[ids[1]], codes, &alpha);
             unpack_tensor(&mut blk.w_ssd_x, &layout.tensors[ids[2]], codes, &alpha);
             unpack_tensor(&mut blk.w_ssd_a, &layout.tensors[ids[3]], codes, &alpha);
+            // b_ssd_a slot 4: real 1·p R0 tensor — read the bias codes back
+            // (same dequant path as b/norm_g/d_skip).
+            let mut bat = WTensor::new(1, p.dstate, p.slab, Rung::R0);
+            unpack_tensor(&mut bat, &layout.tensors[ids[4]], codes, &alpha);
+            blk.b_ssd_a = read_u16_tensor(&bat);
+            if blk.b_ssd_a.len() != p.dstate {
+                // shape sanity preserved from the placeholder era
+                panic!("unpack: b_ssd_a len {} != dstate {}", blk.b_ssd_a.len(), p.dstate);
+            }
             let mut bt = WTensor::new(1, p.nh, p.slab, Rung::R0);
-            unpack_tensor(&mut bt, &layout.tensors[ids[4]], codes, &alpha);
+            unpack_tensor(&mut bt, &layout.tensors[ids[5]], codes, &alpha);
             blk.b = read_u16_tensor(&bt);
             let mut nt = WTensor::new(1, p.nh, p.slab, Rung::R0);
-            unpack_tensor(&mut nt, &layout.tensors[ids[5]], codes, &alpha);
+            unpack_tensor(&mut nt, &layout.tensors[ids[6]], codes, &alpha);
             blk.norm_g = read_u16_tensor(&nt);
             let mut dt = WTensor::new(1, p.nh, p.slab, Rung::R0);
-            unpack_tensor(&mut dt, &layout.tensors[ids[6]], codes, &alpha);
+            unpack_tensor(&mut dt, &layout.tensors[ids[7]], codes, &alpha);
             blk.d_skip = read_u16_tensor(&dt);
             continue;
         }

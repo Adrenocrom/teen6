@@ -47,23 +47,35 @@ pub fn ssd_block_step(
         }
         x_vec[j] = acc;
     }
-    let mut logit = 0.0f32;
-    for j in 0..n {
-        logit += blk.w_ssd_a.dequant(0, j) * x[j];
+    // LAW (per-head gate, memo item 1). Head i's logit is
+    // dot(w_ssd_a_row_i, x) + b_ssd_a[i]; the bias travels as one fp16 code
+    // per head and is decoded with the crate's canonical host fp16 codec
+    // (u::f16_to_f32) — the same number the WGSL R0 dequant arm produces from
+    // the word read. On the GPU pack b_ssd_a is ALSO a trained R0 tensor
+    // (slot 4, 1·p codes — Adam lanes included, so layout == param_count);
+    // the GPU gate reads the dequantized w staging of those same codes, no
+    // separate bias buffer.
+    let mut a: Vec<f32> = vec![0.0f32; p];
+    for i in 0..p {
+        let mut logit = crate::u::f16_to_f32(blk.b_ssd_a[i]);
+        for j in 0..n {
+            logit += blk.w_ssd_a.dequant(i, j) * x[j];
+        }
+        a[i] = crate::u::sigmoid(logit);
     }
-    let a = crate::u::sigmoid(logit);
     let mut s2 = vec![0.0f32; p * n];
     for i in 0..p {
+        let ai = a[i];
         let bi = b_vec[i];
         for j in 0..n {
-            s2[i * n + j] = a * s[i * n + j] + bi * x_vec[j];
+            s2[i * n + j] = ai * s[i * n + j] + bi * x_vec[j];
         }
     }
     let mut y = vec![0.0f32; n];
     for j in 0..n {
         let mut acc = 0.0f32;
         for i in 0..p {
-            acc += c_vec[i] * s2[i * n + j];
+            acc += c_vec[i] * (a[i] * s[i * n + j] + b_vec[i] * x_vec[j]);
         }
         y[j] = acc + crate::u::f16_to_f32(blk.d_skip[j]) * x_vec[j];
     }
@@ -209,4 +221,37 @@ pub struct EvalTick {
     pub tick: u64,
     pub ce: f32,
     pub delta1: f32,
+}
+
+/// LAW (per-head gate backward, memo item 1). One-step partials of
+/// `ssd_block_step` for ONE head row: dz_i = ssum_i · a_i·(1−a_i), where
+/// ssum_i = Σ_j dS[i,j]·S_t[i,j] (the scalar rowsum the WGSL walk already
+/// carries per head), dW_a[i,j] += dz_i·x[j] (x = RMSNorm'd input the WGSL
+/// reads at k_ssd_bwd_dx), d_b_ssd_a[i] += dz_i. The dW_a/dbias contributions
+/// are returned as deltas (sum over the caller's steps/chunks happens
+/// upstream, exactly like gwbc/staging in the WGSL lane map). Everything
+/// downstream (dS carry, dC/dB/dX/D) is unchanged by the per-head gate: the
+/// a-row enters dS' only through the already-per-head state law.
+#[allow(clippy::too_many_arguments)]
+pub fn ssd_gate_backward_fixture(
+    blk: &crate::model::DeepLayer,
+    u: &[f32],
+    s_prev: &[f32],
+    ds: &[f32],
+) -> (f32, Vec<f32>, f32) {
+    let n = u.len();
+    let x = rmsnorm(u, &blk.norm_g, DEEP_RMS_EPS);
+    let (s_t, _) = ssd_block_step(blk, u, s_prev);
+    let mut ssum = 0.0f32;
+    for j in 0..n {
+        ssum += ds[j] * s_t[j];
+    }
+    let mut logit = crate::u::f16_to_f32(blk.b_ssd_a[0]);
+    for j in 0..n {
+        logit += blk.w_ssd_a.dequant(0, j) * x[j];
+    }
+    let a = crate::u::sigmoid(logit);
+    let dz = ssum * a * (1.0 - a);
+    let dwa_row = (0..n).map(|j| dz * x[j]).collect::<Vec<f32>>();
+    (dz, dwa_row, dz)
 }

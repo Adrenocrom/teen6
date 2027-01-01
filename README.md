@@ -31,7 +31,8 @@ sections; legacy savefiles are refused (exit 3).
 **input-only** (the two recurrent `n×n` matrices per block are omitted), so
 each chunk is evaluated by an exact parallel prefix scan over per-step affine
 coefficient pairs — not an approximation. `--ssd` opts into the SSD/Mamba-2
-spine: a scalar decay gate `a_t = sigmoid(w_a·x)` and projections
+spine: a per-head (multi-scale) decay gate `a_{t,i} = sigmoid(w_ssd_a_row_i·x +
+b_ssd_a[i])` and projections
 `B_t, C_t` (p-wide) plus `X_t`, with a p×n state matrix `S` per layer,
 evaluated chunk-parallel over the same section-27 coefficient machinery
 (`--dstate` sets `p`, default 16, range 1..=256). `--scan` and `--ssd` are
@@ -190,13 +191,17 @@ R1/int8; `--adam-state int8` writes a v2 sidecar and is legal at any
 ```
 P(n,L)      = 4L·n² + (2L + 513)·n + 256    (recurrent blocks, section 26)
 P_scan(n,L) = 2L·n² + (2L + 513)·n + 256    (scan blocks, section 27)
-P_ssd(n,L,p) = L·n² + 2L·n·p + 4L·n + 513·n + 256   (ssd blocks, section 28)
+P_ssd(n,L,p) = L·(n² + 3L·n·p + 3L·n + p) + 513·n + 256   (ssd blocks, section 28)
 ```
 
 `P_scan` omits the two recurrent `n×n` matrices per block — exactly `2L·n²`
-fewer parameters. `P_ssd` carries `w_ssd_b` (p×n), `w_ssd_c` (p×n), `w_ssd_x`
-(n×n), `w_ssd_a` (1×n) and the D skip vector (n) per block. `tests/laws.rs`
-pins all three formulas against the tensor composition.
+fewer parameters. `P_ssd` carries the per-head gate: `w_ssd_b` (p×n), `w_ssd_c`
+(p×n), `w_ssd_x` (n×n), `w_ssd_a` (p×n, one row per head — exact-zero rows at
+init) and `b_ssd_a` (p logits, one per head; ladder init S4D-log) plus the D
+skip vector (n) per block. `tests/laws.rs` pins all three formulas against the
+tensor composition, and the GPU pack layout's Adam lane universe equals
+`P_ssd` (slot 4 = `b_ssd_a` is a real trained 1·p R0 tensor — the layout and
+the savefile law agree, so resume validates).
 
 ## CLI spine flags
 
@@ -255,7 +260,7 @@ Legacy v1/v2 sidecars (`196 + 8·P` and `220 + 136·ceil(P/64)`) still load.
 | `--chunk N` | `1` | Integer in `1..=4096`; bytes per BPTT chunk / optimizer update; 1 = per-byte online. |
 | `--mixed-rungs` | off | Boolean flag (no value): embedding/head/norms R0/fp16, middle matrices forced to R1/int8. |
 | `--scan` | off | Boolean flag (no value): input-only candidate/gate with an exact parallel prefix scan; savefile section 27; must match on `--resume`. |
-| `--ssd` | off | Boolean flag (no value): the SSD/Mamba-2 spine (scalar decay gate, B/C/X projections, D skip; p×n state per layer); savefile section 28; mutually exclusive with `--scan`; must match on `--resume`. |
+| `--ssd` | off | Boolean flag (no value): the SSD/Mamba-2 spine (per-head decay gate, B/C/X projections, D skip; p×n state per layer); savefile section 28; mutually exclusive with `--scan`; must match on `--resume`. |
 | `--dstate N` | `16` | Integer in `1..=256`; the ssd state dimension `p`. Requires `--ssd` (refused off that spine); recorded in section 28 and validated on `--resume`. |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
@@ -669,7 +674,9 @@ The repo was cut to the **deep-only** layout:
   framing, sections 1/5/6/7/8/9 semantics of deep files, the 26/27 payloads
   and sidecar v1/v2 formats are unchanged (v3 adds the update counter and
   chunk geometry). The GPU adapter gate asked for 28 storage buffers at the
-  cut (33 before); the ssd spine added one workspace buffer, for today's 29.
+  cut (33 before); the ssd spine added one workspace buffer and the per-head
+  wave a static bias buffer (30) — the slot-4 fix retired the bias buffer
+  again, for today's 29.
 - New integration tests: `tests/laws.rs`, `tests/deep_host.rs`,
   `tests/cli_blackbox.rs`, `tests/gpu_smoke.rs` (GPU tests skip cleanly
   without an adapter).

@@ -9,6 +9,38 @@ pub const SSD_DSTATE_MIN: usize = 1;
 pub const SSD_DSTATE_MAX: usize = 256;
 pub const SSD_DSTATE_DEFAULT: usize = 16;
 
+// LAW (ssd multi-scale decay init, memo item 1). The per-head decay gate's
+// deterministic init is a log-ladder over dt: dt_i = DT_MIN *
+// (DT_MAX/DT_MIN)^(i/max(p-1,1)) for i = 0..p-1, and the per-head bias is the
+// logit of exp(-dt_i): b_ssd_a[i] = ln(exp(-dt_i) / (1 - exp(-dt_i))) so that
+// with an EXACT-ZERO w_ssd_a row the gate fires a_i = sigmoid(b_ssd_a[i]) =
+// exp(-dt_i) at init (S4D-log: some heads track fast, others remember long).
+// The biases are stored as fp16 codes (crate::matter::f16_code), so the init
+// gate holds only up to fp16 quantization of the two edge logits (~7.6 and
+// ~-0.0136; both are exactly representable in fp16 range). Pure helpers, no
+// RNG: the ladder never consumes a seed-stream draw.
+pub const SSD_DT_MIN: f64 = 0.0005;
+pub const SSD_DT_MAX: f64 = 0.7;
+
+/// The log-spaced dt ladder: dt_i spans SSD_DT_MIN..=SSD_DT_MAX log-uniformly
+/// over i = 0..p-1 (dt_0 = SSD_DT_MIN, dt_{p-1} = SSD_DT_MAX; p == 1 collapses
+/// to SSD_DT_MIN via the max(p-1,1) clamp).
+pub fn ssd_dt_ladder(p: usize) -> Vec<f64> {
+    let p = p.max(1);
+    let denom = (p - 1).max(1);
+    (0..p)
+        .map(|i| SSD_DT_MIN * (SSD_DT_MAX / SSD_DT_MIN).powf(i as f64 / denom as f64))
+        .collect()
+}
+
+/// The gate bias for one ladder rung: the logit of exp(-dt) — sigmoid(bias) =
+/// exp(-dt) exactly (host f64; stored as fp16 later, see the ssd_init_dstate
+/// pin). Monotone in dt.
+pub fn ssd_gate_bias(dt: f64) -> f32 {
+    let dd = (-dt).exp();
+    (dd / (1.0 - dd)) .ln() as f32
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q8AdamMoments {
     pub param_count: usize,
@@ -114,6 +146,9 @@ pub struct DeepLayer {
     pub w_ssd_x: WTensor,
     pub w_ssd_a: WTensor,
     pub d_skip: Vec<u16>,
+    /// Per-head gate bias (fp16 codes; p = dstate entries on ssd layers,
+    /// empty on recurrent/scan): b_ssd_a[i] = logit of exp(-dt_i) at init.
+    pub b_ssd_a: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -150,9 +185,24 @@ pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
     let n = nh as u128;
     let l = layers as u128;
     let p = p as u128;
+    // LAW (ssd parameter count). Per layer: w_ssd_x n² + w_ssd_b p·n +
+    // w_ssd_c p·n + w_ssd_a p·n (p rows, one per dstate head — the per-head
+    // gate) + b_ssd_a p + b n + norm_g n + d_skip n = n² + 3·n·p + 3·n + p.
+    // Shared: embed 256·n + out_norm_g n + w_out 256·n + b_out 256.
+    // P_ssd = L·(n² + 3·n·p + 3·n + p) + 513·n + 256. (+L·p vs the old 4·L·n
+    // = L·(2np + 4n): +L·n·p from w_ssd_a + p, from b_ssd_a, −4L·n + 3L·n.)
+    // The scalar-gate layout of the pre-2027-01-02 spine (w_ssd_a 1×n, no
+    // b_ssd_a) is a DIFFERENT formula: old section-28 payloads fail the new
+    // clen law by construction — that is the memo-item-1 format break.
+    // GPU law (2027-01-01 slot-4 fix): the layout's Adam lane universe EQUALS
+    // this law — the per-head bias is a REAL packed R0 tensor (slot 4, 1·p
+    // codes like d_skip), so its +p lanes are counted; the resume sidecar
+    // (sized from P_ssd) and the pack layout now agree exactly (previously a
+    // 0-word placeholder dropped L·p lanes → "moments 9456·9456 != 9464").
     let per_layer = (n.checked_mul(n))
-        .and_then(|v| v.checked_add(2usize as u128 * p.checked_mul(n)?))
-        .and_then(|v| v.checked_add(4 * n));
+        .and_then(|v| v.checked_add(3usize as u128 * p.checked_mul(n)?))
+        .and_then(|v| v.checked_add(3 * n))
+        .and_then(|v| v.checked_add(p));
     let pc = per_layer
         .and_then(|pl| l.checked_mul(pl))
         .and_then(|v| v.checked_add(256 * n))
@@ -224,6 +274,7 @@ impl DeepLayer {
             w_ssd_x: WTensor::new(0, 0, slab, rung),
             w_ssd_a: WTensor::new(0, 0, slab, rung),
             d_skip: Vec::new(),
+            b_ssd_a: Vec::new(),
         }
     }
 
@@ -232,11 +283,28 @@ impl DeepLayer {
         let mut w_ssd_b = WTensor::new(p, nh, slab, rung);
         let mut w_ssd_c = WTensor::new(p, nh, slab, rung);
         let mut w_ssd_x = WTensor::new(nh, nh, slab, rung);
-        let mut w_ssd_a = WTensor::new(1, nh, slab, rung);
+        // LAW (per-head gate). w_ssd_a is p×n: one row per dstate head. Rows
+        // are seeded EXACT ZERO (every dequant 0.0) instead of sigma noise, so
+        // at init logit_i = b_ssd_a[i] exactly and a_i = exp(-dt_i) up to the
+        // fp16 quantization of the bias. NOTE on the draw stream: the old
+        // 1×n w_ssd_a consumed n seed-stream draws here; seeding zeros
+        // consumes none, so the draw order for the tensors seeded AFTER this
+        // layer (l+1..L-1 ssd layers, then b_out) SHIFTS vs the scalar-gate
+        // spine. That is the documented deterministic-init trade-off: old
+        // section-28 savefiles are rejected by the new clen law anyway (see
+        // deep_param_count_ssd); fresh runs are reproducible (same seed → same
+        // model), only cross-version files are affected.
+        let w_ssd_a = WTensor::new(p, nh, slab, rung);
         seed_tensor_fresh(&mut w_ssd_b, rng, sigma, anchor);
         seed_tensor_fresh(&mut w_ssd_c, rng, sigma, anchor);
         seed_tensor_fresh(&mut w_ssd_x, rng, sigma, anchor);
-        seed_tensor_fresh(&mut w_ssd_a, rng, sigma, anchor);
+        // w_ssd_a stays zero: no seed_tensor_fresh draw for it.
+        let mut ladder = ssd_dt_ladder(p);
+        let b_ssd_a: Vec<u16> = ladder
+            .iter()
+            .map(|&dt| crate::matter::f16_code(ssd_gate_bias(dt)))
+            .collect();
+        ladder.clear();
         Self {
             w_in_c: WTensor::new(0, 0, slab, rung),
             w_in_g: WTensor::new(0, 0, slab, rung),
@@ -249,6 +317,7 @@ impl DeepLayer {
             w_ssd_x,
             w_ssd_a,
             d_skip: vec![crate::matter::f16_code(1.0); nh],
+            b_ssd_a,
         }
     }
 }

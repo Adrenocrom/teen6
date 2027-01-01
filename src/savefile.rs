@@ -346,6 +346,7 @@ fn read_deep_payload(
             w_ssd_x: crate::matter::WTensor::new(0, 0, slab, mid_rung),
             w_ssd_a: crate::matter::WTensor::new(0, 0, slab, mid_rung),
             d_skip: Vec::new(),
+            b_ssd_a: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -495,6 +496,7 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
             w_ssd_x: crate::matter::WTensor::new(0, 0, slab, rec_rung),
             w_ssd_a: crate::matter::WTensor::new(0, 0, slab, rec_rung),
             d_skip: Vec::new(),
+            b_ssd_a: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -542,6 +544,7 @@ fn ssd_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
         len += tensor_blob_len(&blk.w_ssd_c);
         len += tensor_blob_len(&blk.w_ssd_x);
         len += tensor_blob_len(&blk.w_ssd_a);
+        len += 8 + 2 * blk.b_ssd_a.len() as u64;
         len += 8 + 2 * blk.b.len() as u64;
         len += 8 + 2 * blk.norm_g.len() as u64;
         len += 8 + 2 * blk.d_skip.len() as u64;
@@ -576,6 +579,7 @@ fn put_ssd_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) {
         put_tensor(o, &blk.w_ssd_c);
         put_tensor(o, &blk.w_ssd_x);
         put_tensor(o, &blk.w_ssd_a);
+        put_u16_vec(o, &blk.b_ssd_a);
         put_u16_vec(o, &blk.b);
         put_u16_vec(o, &blk.norm_g);
         put_u16_vec(o, &blk.d_skip);
@@ -626,15 +630,27 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
         let w_ssd_b = read_tensor(b, &mut o, dstate, nh, slab)?;
         let w_ssd_c = read_tensor(b, &mut o, dstate, nh, slab)?;
         let w_ssd_x = read_tensor(b, &mut o, nh, nh, slab)?;
-        let w_ssd_a = read_tensor(b, &mut o, 1, nh, slab)?;
+        // LAW (section 28 wire format, per-head gate). Payload order per
+        // layer: w_ssd_b (p×n), w_ssd_c (p×n), w_ssd_x (n×n), w_ssd_a (p×n —
+        // one row per dstate head), b_ssd_a (u16[·] of length p), b, norm_g,
+        // d_skip, S (p·n fp32), S_q. The old scalar-gate layout (w_ssd_a 1×n,
+        // no b_ssd_a) never validates here: the 1-row gate tensor fails the
+        // p-row read_tensor and/or the trailing clen check fires — a clean
+        // SaveError (exit 3), never a panic. That is the memo-item-1 format
+        // break; old section-28 files must be retrained.
+        let w_ssd_a = read_tensor(b, &mut o, dstate, nh, slab)?;
         for t in [&w_ssd_b, &w_ssd_c, &w_ssd_x, &w_ssd_a] {
             if t.rows * t.cols == 0 {
                 return Err(SaveError::RangeViolation);
             }
         }
+        let b_ssd_a = read_u16_vec(b, &mut o)?;
         let bias = read_u16_vec(b, &mut o)?;
         let norm_g = read_u16_vec(b, &mut o)?;
         let d_skip = read_u16_vec(b, &mut o)?;
+        if b_ssd_a.len() != dstate {
+            return Err(SaveError::RangeViolation);
+        }
         if bias.len() != nh || norm_g.len() != nh || d_skip.len() != nh {
             return Err(SaveError::RangeViolation);
         }
@@ -656,6 +672,7 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
             w_ssd_x,
             w_ssd_a,
             d_skip,
+            b_ssd_a,
         });
         h_layers.push(h);
         h_q_layers.push(hq);

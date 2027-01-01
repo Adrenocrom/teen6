@@ -7,7 +7,15 @@ use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
 pub const DEEP_STORAGE_BUFFERS: u32 = 29;
-const UNI_WORDS: usize = 65;
+// LAW (uni budget). 66 words = 0..45 named shared/ssd scalars + 46..65 the
+// ssd workspace chain (20 live ssd words: M/G/A/a_t/B/C/X/dD/scratch/S/dY/
+// rdb/rdc/rdp/dza + ds-traj + rdx + dzss + dnm + din). The per-head wave
+// re-uses rdp for the per-(t,l,i) da-stage and added dza; the trailing slots
+// shifted by +1 vs the scalar-gate spine. The static b_ssd buffer is RETIRED:
+// slot 4 (b_ssd_a) is a real packed tensor, so the uniform sits at binding 29
+// again. Growing further means bumping THIS
+// and the uniform min_binding_size (which derives from UNI_WORDS·4) together.
+const UNI_WORDS: usize = 66;
 const CUR_WORDS: usize = 16;
 const STEP_WORDS: usize = 8;
 
@@ -18,7 +26,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 75] = [
+    pub const ENTRY_POINTS: [&'static str; 76] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -74,7 +82,6 @@ impl DeepPipelines {
         "k_ssd_scan_init",
         "k_ssd_scan_step",
         "k_ssd_scan_emit",
-        "k_ssd_m",
         "k_ssd_g",
         "k_ssd_state_traj",
         "k_ssd_y",
@@ -88,6 +95,8 @@ impl DeepPipelines {
         "k_ssd_bwd_rowsums",
         "k_ssd_bwd_dval",
         "k_ssd_bwd_proj_bc",
+        "k_ssd_grad_dwa",
+        "k_ssd_grad_dba",
         "k_ssd_bwd_gwbc",
         "k_ssd_bwd_proj_x",
         "k_ssd_bwd_dx",
@@ -321,6 +330,11 @@ fn bytewise(words: &[u32]) -> Vec<u8> {
     b
 }
 
+/// (Law note) The per-head gate biases are a REAL GPU slot-4 tensor since the
+/// resume-identity fix wave: they pack/unpack with deep_pack exactly like
+/// d_skip and train through k_decode → k_adam → k_writeback — no separate
+/// words snapshot exists anymore (the old BiasWords/layer_bias_words static
+/// buffer and the uni-mirror are gone; the uniform sits at binding 29 again).
 fn q8_moment_words(scales: &[f32], codes: &[u8], nb: usize) -> Vec<u32> {
     let mut out = vec![0u32; nb * 17];
     for (b, slot) in out.iter_mut().enumerate().take(nb) {
@@ -406,32 +420,47 @@ impl DeepGpuEngine {
         let sw = self.state_words() as u32;
         u[43] = if self.ssd { p } else { 0 };
         u[44] = sw;
-        u[45] = if self.ssd { 7 } else { 6 };
+        // u[45]: layer_tensors stride (6 on 26/27, 8 on 28 — slot 4 is the
+        // b_ssd_a bias tensor, a real 1·p R0 entry on the per-head map).
+        u[45] = if self.ssd { 8 } else { 6 };
         if self.ssd {
             let cc = c * c;
             let clp = c * l * p;
             let cln = c * l * n;
             let ln = l * n;
             let scr = p * n + n + 3 * p + 2;
-            u[46] = 0; // M base (c²)
-            u[47] = cc; // G base (c²)
-            u[48] = 2 * cc; // A_t base (c)
-            u[49] = 2 * cc + c; // a_t cache base (c·l·p; the S-3 fix)
-            u[50] = 2 * cc + c + clp; // B_t base (c·l·p)
-            u[51] = 2 * cc + c + 2 * clp; // C_t base (c·l·p)
-            u[52] = 2 * cc + c + 3 * clp; // X_t base (c·l·n)
-            u[53] = 2 * cc + c + 3 * clp + cln; // dD base (l·n)
-            u[54] = 2 * cc + c + 3 * clp + cln + ln; // bwd scratch base
-            u[55] = 2 * cc + c + 3 * clp + cln + ln + scr; // S traj base (c·l·p·n)
-            u[56] = 2 * cc + c + 3 * clp + cln + ln + scr + clp * n;
-            u[57] = u[56] + cln; // rdb (row-db staging, clp)
-            u[58] = u[57] + clp; // rdc (row-dc staging, clp)
-            u[59] = u[58] + clp; // rdp (row-dap staging, clp)
-            u[60] = u[59] + clp; // ds-traj staging (clp·n)
-            u[61] = u[60] + clp * n; // rdx (per-t dx staging, cln)
-            u[62] = u[61] + cln; // (dz, ssum) pairs (2·c·l)
-            u[63] = u[62] + 2 * c * l; // dnm (per-t dnormed, cln)
-            u[64] = u[63] + cln; // din (per-t d_in, cln)
+            // LAW (uni chain fill). The WGSL accessors define the truth —
+            // k_ssd_g writes `ssd_off_g` (slot 47: G Gram), k_ssd_scan_emit
+            // writes `ssd_off_aa` (48: A_t head-0 staging), `ssd_a_at` reads
+            // `ssd_off_a` (49: per-head a_t cache), `ssd_b_at`→50 (B),
+            // `ssd_c_at`→51 (C), `ssd_x_at`→52 (X), `dd`→53, `scr`→54,
+            // `ssd_s_at`→55 (S traj), `ssd_dy_at`→56 (dY), rdb(57), rdc(58),
+            // rdp(59), dza(60), ds(61), rdx(62), dzss(63), dnm(64), din(65).
+            // `ssd_off_m` (46) is RETIRED (no M staging on the per-head spine
+            // — the recompute-per-head law) and stays 0. Sizes: G(c²),
+            // A(c), a_t/B/C(3·clp), X(cln), dD(ln), scr(pn+n+3p+2), S(clp·n),
+            // dY(cln), rdb/rdc/rdp/dza(4·clp), ds(clp·n), rdx(cln),
+            // dzss(2cl), dnm(cln), din(cln).
+            u[46] = 0;                                 // retired M slot
+            u[47] = 0;                                 // G (c²)
+            u[48] = cc;                                // A_t staging (c)
+            u[49] = cc + c;                            // a_t (clp)
+            u[50] = cc + c + clp;                      // B (clp)
+            u[51] = cc + c + 2 * clp;                  // C (clp)
+            u[52] = cc + c + 3 * clp;                  // X (cln)
+            u[53] = cc + c + 3 * clp + cln;            // dD (ln)
+            u[54] = cc + c + 3 * clp + cln + ln;       // scratch
+            u[55] = cc + c + 3 * clp + cln + ln + scr; // S traj (clp·n)
+            u[56] = u[55] + clp * n;                   // dY (cln)
+            u[57] = u[56] + cln;                       // rdb
+            u[58] = u[57] + clp;                       // rdc
+            u[59] = u[58] + clp;                       // rdp
+            u[60] = u[59] + clp;                       // dza
+            u[61] = u[60] + clp;                       // ds (clp·n)
+            u[62] = u[61] + clp * n;                   // rdx
+            u[63] = u[62] + cln;                       // dzss
+            u[64] = u[63] + 2 * c * l;                 // dnm
+            u[65] = u[64] + cln;                       // din
         }
         u
     }
@@ -512,12 +541,16 @@ impl DeepGpuEngine {
                 }
             }
         }
-        let mut layer_tensors = Vec::with_capacity(layers * 7);
+        let mut layer_tensors = Vec::with_capacity(layers * 8);
         for ids in &layout.layer_tensors {
             for &id in ids {
                 layer_tensors.push(id as u32);
             }
         }
+        // Per-head gate biases ride INSIDE the packed codes blob now (slot 4,
+        // a real 1·p R0 tensor): k_decode dequantizes them into the w staging
+        // and k_adam/k_writeback train them through the ordinary Adam+SR path.
+        // No separate static bias snapshot exists.
         let misc = vec![
             layout.embed_tid as u32,
             layout.out_norm_tid as u32,
@@ -577,11 +610,15 @@ impl DeepGpuEngine {
             let p = dstate;
             let cc = chunk * chunk;
             let clp = chunk * layers * p;
-            cc * 2
-                + chunk
-                + clp * 6
-                + chunk * layers * n * 5
-                + 2 * chunk * layers
+            let cln = chunk * layers * n;
+            // G(c²) + A_t(c) + a_t/B/C(clp·3) + X(cln) + dD(ln) + scr + 
+            // S(clp·n) + dY(cln) + rdb/rdc/rdp/dza(clp·4) + ds(clp·n) +
+            // rdx(cln) + dzss(2cl) + dnm(cln) + din(cln) — the recompute-per-
+            // head law (no M staging at all).
+            cc + chunk
+                + clp * 7
+                + cln * 5
+                + chunk * layers * 2
                 + layers * n
                 + (p * n + n + 3 * p + 2)
                 + chunk * layers * p * n * 2
@@ -620,7 +657,7 @@ impl DeepGpuEngine {
             &b_aux,
             &b_ssd_ws,
         ];
-        let bind_group = pipes.bind_group(&gpu, &bufs, &b_uni);
+        let bind_group_bg = pipes.bind_group(&gpu, &bufs, &b_uni);
         let bufs_swap: [&wgpu::Buffer; DEEP_STORAGE_BUFFERS as usize] = [
             &b_codes,
             &b_alpha,
@@ -730,7 +767,7 @@ impl DeepGpuEngine {
             wb_changes: exec.wb_changes,
             eval_shift_host: exec.eval_shift,
             template: deep.clone(),
-            bind_group,
+            bind_group: bind_group_bg,
             bind_group_swap,
             rng_pipe,
             pending_ces: None,
@@ -1140,7 +1177,10 @@ impl DeepGpuEngine {
                     .dispatch(&mut pass, bg0, "k_ssd_proj_bc", c_u * p, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_proj_x", c_u * n, 64);
-                self.pipes.dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u, 64);
+                // per-head gate: one lane per (t, head) (uni bias window
+                // uploaded before the pass — see uni_words)
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u * p, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_scan_init", c_u, 64);
                 let mut swapped = false;
@@ -1154,11 +1194,13 @@ impl DeepGpuEngine {
                 let bg_cur = if swapped { bg1 } else { bg0 };
                 self.pipes
                     .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
-                self.pipes.dispatch(&mut pass, bg0, "k_ssd_m", c_u, 64);
+                // shared Gram G[t,s] = dot(C_t, B_s) — stays cross-head
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_g", c_u * c_u, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
+                // k_ssd_y recomputes the per-head running products by
+                // multiplication (no M staging — the recompute-per-head law)
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
@@ -1192,8 +1234,21 @@ impl DeepGpuEngine {
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", c_u * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", c_u * p, 64);
+                // LAW (dW_a/dbias dispatch order). k_ssd_grad_dwa writes the
+                // g[·a] rows and k_ssd_grad_dba writes the g[slot-4] biases;
+                // both MUST run after k_ssd_bwd_gwbc (which overwrote the
+                // g[·b/·c] words) and before k_ssd_bwd_dx, whose d_in path is
+                // the only remaining reader of the untouched a-row w values.
+                // dbias has NO x-path into d_in (the gate bias gradient carries
+                // no weight column: dbias_i = Σ_t dz_{t,i}; no read of w at
+                // all). Moving either breaks the per-head gate gradients —
+                // pinned.
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_gwbc", p * n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_grad_dwa", p * n, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_grad_dba", p, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n * n + n, 64);
                 self.pipes
