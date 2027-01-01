@@ -424,8 +424,6 @@ impl DeepGpuEngine {
             u[54] = 2 * cc + c + 3 * clp + cln + ln; // bwd scratch base
             u[55] = 2 * cc + c + 3 * clp + cln + ln + scr; // S traj base (c·l·p·n)
             u[56] = 2 * cc + c + 3 * clp + cln + ln + scr + clp * n;
-            // G3 staging bases: a running chain after the dY stash (the
-            // uniform now uses all 65 words: u[0..=64] live).
             u[57] = u[56] + cln; // rdb (row-db staging, clp)
             u[58] = u[57] + clp; // rdc (row-dc staging, clp)
             u[59] = u[58] + clp; // rdp (row-dap staging, clp)
@@ -579,9 +577,6 @@ impl DeepGpuEngine {
             let p = dstate;
             let cc = chunk * chunk;
             let clp = chunk * layers * p;
-            // G3: + db/dc/dap row-grad staging (3·c·l·p), per-t dx (c·l·n),
-            // (dz, ssum) pairs (2·c·l), per-t dnormed (c·l·n), per-t d_in
-            // (c·l·n); see the G3 block in uni_words for the exact bases.
             cc * 2
                 + chunk
                 + clp * 6
@@ -1189,15 +1184,6 @@ impl DeepGpuEngine {
             self.pipes
                 .dispatch(&mut pass, bg0, "k_ssd_bwd_layer_init", 1, 1);
             for _li in 0..self.layers {
-                // G3: chunk-parallel backward — 12 launches per layer, O(1)
-                // in c (was 8·c+4 serial launches): the ds recurrence walks
-                // t in registers (bit-exact by construction), the row sums
-                // / dz / dnormed stagings are intra-t, the weight-grad
-                // chains are per-word descending-t replays
-                // (association-identical), and the norm SS tree replicates
-                // the serial geometry per t inside one workgroup. cur[10]
-                // walks the layers descending; dy[(t, l-1)] is stashed from
-                // the per-t d_in staging by the gnorm kernel.
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_ds_traj", pn, 64);
                 self.pipes

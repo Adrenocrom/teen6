@@ -159,26 +159,18 @@ fn ssd_row_dx_at(t: u32, l: u32, j: u32) -> u32 {
 }
 
 fn ssd_ds_at(t: u32, l: u32, i: u32, j: u32) -> u32 {
-    // G3: per-t staged dS values (the elementwise-in-(i,j) recurrence
-    // outputs); same layout as the S trajectory but slots 0..chunk-1. The
-    // S-trajectory carry slot (chunk) is NEVER touched by backward.
     return uni.ssd_off_ds + (t * uni.layers + l) * uni.ssd_p * uni.n + i * uni.n + j;
 }
 
 fn ssd_dz_at(t: u32, l: u32, idx: u32) -> u32 {
-    // G3: staged per-t (dz, norm-ssum) pairs — 2 words per (t,l).
     return uni.ssd_off_dzss + 2u * (t * uni.layers + l) + idx;
 }
 
 fn ssd_dnormed_at(t: u32, l: u32, j: u32) -> u32 {
-    // G3: staged per-t dnormed (the k_ssd_bwd_dx output, read by the
-    // chunk-parallel k_bwd_norm work-alike).
     return uni.ssd_off_dnm + (t * uni.layers + l) * uni.n + j;
 }
 
 fn ssd_din_at(t: u32, l: u32, j: u32) -> u32 {
-    // G3: staged per-t d_in (the k_bwd_norm work-alike output; the
-    // cross-layer dy carrier) — read/written by that kernel's walk lanes.
     return uni.ssd_off_din + (t * uni.layers + l) * uni.n + j;
 }
 
@@ -1826,10 +1818,6 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lane >= pn { return; }
     let i = lane / uni.n;
     let j = lane % uni.n;
-    // G3: the serial backward per-t cursor (cur[1] = cur[10] set by
-    // k_ssd_bwd_t_init) is gone; commit reads cur[10] (the backward layer
-    // cursor) directly. Same value, same chunk math (state carry slot c of
-    // the S trajectory is preserved, as before).
     let l = cur[10];
     h_state[l * pn + i * uni.n + j] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
 }
@@ -1892,19 +1880,6 @@ fn k_ssd_layer_bwd_next(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3 hatch (bit-exactness law (1)): the serial state-gradient recurrence
-    // dS_t = dS_{t+1} + C_t ⊙ dY_t (then d_hstate ← a_t⊙dS_t) is a LINEAR
-    // recurrence per (i,j) lane over DESCENDING t. One launch per layer walks
-    // t = chunk-1 → 0 in registers, reproducing the serial per-t kernel's
-    // exact fp32 nesting, op order and d_hstate start value (K_zero's 0.0):
-    //   lane lane(i,j): ds = carry + cv(t)·dy  → stage → ds *= a_t (a_t cache
-    //   untouched) → next iteration. All inputs (dy stash, C_t cache, a_t
-    //   cache, S trajectory incl. the never-written slot 0 → h_state) are
-    //   forward-pass values, identical reads at every t — the walk sees
-    //   exactly the serial values in exactly the serial order.
-    // The dD cross-t SUM (Σ_t dy·X_t, descending-t, in-place per word, from
-    // the K_zero zero) is a cross-t accumulator: per-lane walk reading the
-    // PRE-chunk word then replaying the serial chain is association-identical.
     let lane = lid(gid);
     let pn = uni.ssd_p * uni.n;
     if lane >= pn { return; }
@@ -1925,23 +1900,12 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
         carry = ssd_ws[ssd_a_at(t, l)] * ds;
         dD = dD + dy * ssd_ws[ssd_x_at(t, l, j)];
     }
-    // G3: the serial walk's final d_hstate slot value is the carry register
-    // at t=0 for EVERY (i,j) lane — rewritten here (same value, one write).
     d_hstate[l * pn + i * uni.n + j] = carry;
     ssd_ws[uni.ssd_off_dd + l * uni.n + j] = dD;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_rowsums(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: the three per-(t,i) row sums (dap, db, dc) of the serial dstate
-    // kernel are pure intra-t sums over j — outputs are functions of lane-
-    // local data at (t, l, i) plus read-only forward-pass staging — so they
-    // are trivially chunk-parallel (bit-exactness law (3c)): identical op
-    // order per (t,i), summed over j bottom-up as in the serial kernel.
-    // dS reads use the G3 ds-traj; the S trajectory (and its carry slot) is
-    // read-only here. dY: stash slots (l>0) are pre-written by the layer's
-    // grad-norm walk; the L-1 layer reads dacts[d_stream(l-1)] directly, as
-    // the serial kernel's `select` did.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.ssd_p { return; }
     let t = lane / uni.ssd_p;
@@ -1969,9 +1933,6 @@ fn k_ssd_bwd_rowsums(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: pure per-(t,j) elementwise stage (bit-exactness law (3c)). The
-    // dD cross-t sum moved into the ds-traj walk (association-identical);
-    // dx is staged per t (row-dx) for the g-chain kernels.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.n { return; }
     let t = lane / uni.n;
@@ -1988,11 +1949,6 @@ fn k_ssd_bwd_dval(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: chunk-parallel dz staging — the serial proj_bc `i == 0u` block per
-    // t (the law-checked p-lane dap sum, r ASCENDING 0..p, exactly the
-    // serial association; the p-lane lanes are now per (t,i) but the inner
-    // sum is UNCHANGED) — law (3c): outputs are functions of lane-local
-    // data at (t, l). The Wb/Wc g-word chains live in k_ssd_bwd_proj_x.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.ssd_p { return; }
     let t = lane / uni.ssd_p;
@@ -2010,10 +1966,6 @@ fn k_ssd_bwd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_gwbc(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: one lane per in-use g-word (row i < p, col k of Wb and of Wc),
-    // each walking the FULL descending-t chain for its word (association-
-    // identical to the serial per-t adds — law (2); starts at the pre-chunk
-    // g value, which is k_zero's 0.0).
     let lane = lid(gid);
     if lane >= uni.ssd_p * uni.n { return; }
     let i = lane / uni.n;
@@ -2041,13 +1993,6 @@ fn k_ssd_bwd_gwbc(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: one lane per in-use g-word, each walking its own DESCENDING-t
-    // chain (association-identical to the serial per-t adds — law (2)):
-    //   (a) lanes [0, n²): word (r, c) — g[Wx_row_r + c]: the serial per-t
-    //       row-r walk adds row_dx[t,r]·normed[t,c], r fixed per row, c
-    //       = 0..n-1; the word's chain is the descending-t replay of its own
-    //       terms (one add per t, serial t-order).
-    //   (b) lanes [n², n²+n): the bias words g[b_bias + j].
     let lane = lid(gid);
     let lanes = uni.n * uni.n + uni.n;
     if lane >= lanes { return; }
@@ -2083,14 +2028,6 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3, two lane families (no barrier needed — disjoint targets):
-    //  (a) lanes [0, c·n): per-(t,k) dnormed staging — the serial
-    //      k_ssd_bwd_dx body VERBATIM per (t,k) (dxv/dbv/dcv/dz now read from
-    //      the G3 stagings; intra-t sums keep the serial j/i order), a pure
-    //      function of staged per-t values (law (3c)).
-    //  (b) lanes [c·n, c·n + n): the W_a g-word chains — descending-t
-    //      replay on the pre-chunk g word (k_zero 0.0), one add per t in
-    //      serial t-order (association identical to the serial per-t adds).
     let lane = lid(gid);
     let cn = uni.chunk * uni.n;
     let l = cur[10];
@@ -2133,17 +2070,6 @@ fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: the serial k_bwd_norm's per-t body (SS tree + the dx/d_in math),
-    // one 64-lane workgroup per t (the tree replication is geometry-
-    // identical: lane-strided acc over j, stride-32..1 tree). dnormed reads
-    // the G3 per-t staging (k_ssd_bwd_dx family (a)); d_in + the
-    // (elementwise) ng-grad input terms are staged for the word-chain
-    // kernel k_ssd_bwd_gnorm. NO cross-t sum lives here (the serial's
-    // per-t ng/embed adds are cross-t per-word sums → they are the gnorm
-    // chains; the l>0 dacts write was an ASSIGNMENT — last write t=0 —
-    // not a sum; the serial dacts[l-1] slot was dead on the ssd spine,
-    // so no dacts write happens at all; see the dy_stash law in
-    // k_ssd_bwd_gnorm).
     let t = gid.x / 64u;
     let lane = gid.x % 64u;
     if t >= uni.chunk { return; }
@@ -2188,21 +2114,6 @@ fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // G3: one lane per g-word family (association-identical to the serial
-    // per-t adds — law (2); the serial's per-t `g += term` walks had, per
-    // word, exactly c terms in descending-t order on the k_zero 0.0 start):
-    //   (a) lanes [0, n): the w_norm_g words g[ng_base + j] — terms
-    //       dnormed[t,j]·x[t,j]·inv[t].
-    //   (b) lanes [n, 2n) at l > 0: the dY stash copies dy[t,l-1,j] =
-    //       d_in[t,l,j] (elementwise per (t,j) — the serial k_ssd_stash_dy
-    //       read of the just-written dacts slot, staged here; one lane per
-    //       (t,j) is law (3c)).
-    //   (c) lanes [n, 2n) at l == 0: the embedding g-word chains — for row
-    //       j, the serial walked g[emb + j·VOC + x_t] += d_in_t with x_t =
-    //       step_info[t]·; repeated x_t words accumulate their terms in the
-    //       same descending-t order inside one lane's chain (each lane's
-    //       word set is disjoint: j·VOC offset).
-    // Family (b)/(c) are mutually exclusive per layer (same lanes).
     let lane = lid(gid);
     if lane >= 2u * uni.n { return; }
     let l = cur[10];
@@ -2248,9 +2159,6 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn k_ssd_grad_dskip(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lid(gid);
     if j >= uni.n { return; }
-    // G3: the serial backward per-t cursor (cur[1], set by k_ssd_bwd_t_init)
-    // is gone; cur[10] (the backward layer cursor) holds the same current
-    // layer index at this point in the chunk build.
     let l = cur[10];
     let ds = layer_tid(l, 6u);
     g[du(ds, D_SCRATCH_OFF) + j] =

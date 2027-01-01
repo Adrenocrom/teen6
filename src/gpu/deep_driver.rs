@@ -584,23 +584,6 @@ pub fn train_stream_gpu_deep(
     let mut last_rate: f64 = 0.0;
     let mut rate_seeded = false;
 
-    // At most ONE snapshot writer in flight. The snapshot's synchronous part
-    // is sync_to_host (device readback + host unpack); everything after it —
-    // the savefile re-pack (~µs–ms host work), the two temp+fsync+rename
-    // artifact writes and the prune — runs on a background thread so slow
-    // disks cannot stall the chunk loop (the tok/s-plateau collapse class at
-    // every --save-every boundary; sidecars reach ~132 MB at n=1024/L=4).
-    // Laws preserved: write_atomic per artifact (unchanged), the sidecar
-    // still never materializes as a Vec (it streams on the thread), the
-    // Adam moments are handed off zero-copy (the next sync_to_host re-reads
-    // them from the device, so the emptied holder is never read in
-    // between), a failed snapshot write is still reported (from the thread)
-    // and the run continues, and pruning runs only while NO writer is in
-    // flight (join first) so it can never sweep an artifact that is still
-    // being written. Prune runs inside the writer after that boundary's
-    // artifact landed (one boundary later than a synchronous prune only when
-    // the run ends mid-sweep); the final pair is never pruned (unchanged) and
-    // the trailing join settles the directory state.
     let mut snap_writer: Option<std::thread::JoinHandle<()>> = None;
 
     while t < target {
@@ -665,24 +648,12 @@ pub fn train_stream_gpu_deep(
 
         if let Some(base) = save_path.as_ref() {
             if save_every > 0 && tokens_now % save_every == 0 {
-                // Join any previous snapshot writer first: keeps at most one
-                // writer in flight and lets prune see a settled directory.
                 if let Some(h) = snap_writer.take() {
                     let _ = h.join();
                 }
                 let (p_thread, mut e_thread) = ge.sync_to_host(&mut adam);
                 e_thread.n_tokens = tokens_now;
                 let snap_path = format!("{base}.snap{tokens_now}");
-                // Hand the model/moments zero-copy to the writer thread; the
-                // next sync_to_host reads them fresh from the device, so the
-                // emptied holders are never read in between. (The readback
-                // above already populated `adam` — fp32 or q8 — and the
-                // engine host-mirror.) Everything after the readback — the
-                // savefile re-pack (~1.3 MB host work), the artifact writes
-                // and the prune — happens ON THE THREAD: the loop's
-                // synchronous cost at a boundary is the device readback
-                // alone. The Adam moments are handed off too, and the next
-                // sync_to_host re-reads them from the device.
                 let adam_handoff = AdamMoments {
                     m: std::mem::take(&mut adam.m),
                     v: std::mem::take(&mut adam.v),
@@ -728,12 +699,6 @@ pub fn train_stream_gpu_deep(
         }
     }
 
-    // Drain the in-flight snapshot writer before the final save: the final
-    // sidecar reads fresh values from `ge` (key/stream_pos/updates never
-    // change after the loop), the moments were handed off to the last
-    // writer thread, so sync_to_host must run against a settled writer —
-    // this keeps at-most-one user of `adam` and settles artifact/prune
-    // state before the process finalizes.
     if let Some(h) = snap_writer.take() {
         let _ = h.join();
     }
