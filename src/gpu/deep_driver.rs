@@ -90,7 +90,10 @@ fn deep_pregate(
     } else {
         deep_param_count(nh, layers)
     };
-    let sw = if ssd { dstate * nh } else { nh };
+    // LAW (ssd state row, item 2): the state row is [S (p·n), ring (3·n)];
+    // savefile::deep_state_words and deep_engine::state_words_per_layer
+    // mirror this.
+    let sw = if ssd { dstate * nh + 3 * nh } else { nh };
     let state = (layers as u64).saturating_mul(sw as u64);
     if pc.checked_add(state).map_or(true, |v| v >= (1u64 << 32)) {
         return Err(TrainFail::Usage(format!(
@@ -180,13 +183,16 @@ fn deep_pregate(
         // LAW (per-head ssd workspace, memo item 1): G(c²) + A_t(c) +
         // a_t/B/C(3·clp) + X(cln) + dD(ln) + scratch(pn+n+3p+2) + S(clp·n) +
         // dY(cln) + rdb/rdc/rdp/dza(4·clp) + ds-traj(clp·n) + rdx(cln) +
-        // dzss(2cl) + dnm(cln) + din(cln). NO M staging: the per-head running
+        // dzss(2cl) + dnm(cln) + din(cln) + dxc(cln, the item-2 x̃ staging),
+        // the conv backward re-stages into the dnm region (no new backward
+        // words).
+        // NO M staging: the per-head running
         // products are recomputed inside k_ssd_y by multiplication (the
         // recompute-per-head law), so C²·p NEVER enters the budget.
         let ws_words = cc
             .checked_add(c)
             .and_then(|v| v.checked_add(clp.checked_mul(7).unwrap_or(u64::MAX)))
-            .and_then(|v| v.checked_add(cln_ssd.checked_mul(5).unwrap_or(u64::MAX)))
+            .and_then(|v| v.checked_add(cln_ssd.checked_mul(6).unwrap_or(u64::MAX)))
             .and_then(|v| v.checked_add(c.checked_mul(l).unwrap_or(u64::MAX).saturating_mul(2)))
             .and_then(|v| v.checked_add(l.checked_mul(n).unwrap_or(u64::MAX)))
             .and_then(|v| {
@@ -533,7 +539,8 @@ pub fn train_stream_gpu_deep(
         );
         let mut exec = Exec::new(nh, 14);
         exec.state = state_rung;
-        let sw = if deep.ssd { deep.dstate * nh } else { nh };
+        // item-2 state row: [S (p·n), ring (3·n)] — mirrors deep_state_words
+        let sw = if deep.ssd { deep.dstate * nh + 3 * nh } else { nh };
         exec.h_layers = vec![vec![0.0; sw]; layers];
         let state_len = match state_rung {
             StateMatter::Fp32 => 0,

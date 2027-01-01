@@ -47,15 +47,29 @@ fn ssd_step_matches_independent_per_head_rederivation() {
     let params = fresh_ssd(n, 2, p, Rung::R0, 0xE1F1);
     let blk = &params.deep.blocks[0];
     let u: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37 - 1.3).sin()).collect();
-    let s: Vec<f32> = (0..p * n).map(|i| ((i as f32) * 0.11 - 0.5).cos()).collect();
+    // full state row: [S (p·n), ring (3·n)] — the ring rides the row (item 2)
+    let s: Vec<f32> = (0..p * n + 3 * n).map(|i| ((i as f32) * 0.11 - 0.5).cos()).collect();
     let (s2, y) = ssd_block_step(blk, &u, &s);
-    // independent re-derivation
+    // independent re-derivation (item 2: x̃ = taps ⊛ ring, then project x̃)
     let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
+    let x_tilde = {
+        let pn = p * n;
+        let ring = &s[pn..];
+        let mut xt = vec![0.0f32; n];
+        for j in 0..n {
+            let mut acc = blk.w_conv.dequant(j, 0) * x[j];
+            for r in 0..3usize {
+                acc += blk.w_conv.dequant(j, r + 1) * ring[r * n + j];
+            }
+            xt[j] = acc;
+        }
+        xt
+    };
     let mut b = vec![0.0f32; p];
     for i in 0..p {
         let mut acc = 0.0f32;
         for j in 0..n {
-            acc += blk.w_ssd_b.dequant(i, j) * x[j];
+            acc += blk.w_ssd_b.dequant(i, j) * x_tilde[j];
         }
         b[i] = acc;
     }
@@ -63,7 +77,7 @@ fn ssd_step_matches_independent_per_head_rederivation() {
     for j in 0..n {
         let mut acc = f16_to_f32(blk.b[j]);
         for i in 0..n {
-            acc += blk.w_ssd_x.dequant(j, i) * x[i];
+            acc += blk.w_ssd_x.dequant(j, i) * x_tilde[i];
         }
         xv[j] = acc;
     }
@@ -72,7 +86,7 @@ fn ssd_step_matches_independent_per_head_rederivation() {
     for i in 0..p {
         let mut logit = f16_to_f32(blk.b_ssd_a[i]);
         for j in 0..n {
-            logit += blk.w_ssd_a.dequant(i, j) * x[j];
+            logit += blk.w_ssd_a.dequant(i, j) * x_tilde[j];
         }
         let a = sigmoid(logit);
         a_re[i] = a;
@@ -80,12 +94,13 @@ fn ssd_step_matches_independent_per_head_rederivation() {
             assert_eq!(s2[i * n + j], a * s[i * n + j] + b[i] * xv[j], "head {i}");
         }
     }
-    // y = Σ_i C_i·S'[i,·] + D⊙X, j-ascending
+    // y = Σ_i C_i·S'[i,·] + D⊙X (X = W_x·x̃ + b: the conv-routed projection),
+    // j-ascending
     let mut c = vec![0.0f32; p];
     for i in 0..p {
         let mut acc = 0.0f32;
         for j in 0..n {
-            acc += blk.w_ssd_c.dequant(i, j) * x[j];
+            acc += blk.w_ssd_c.dequant(i, j) * x_tilde[j];
         }
         c[i] = acc;
     }
@@ -114,7 +129,28 @@ fn per_head_model_diverges_heads_and_outputs_differ_from_scalar_gate() {
     let blk = multihead_fixture(n, p, &biases, Some(&rows));
     let u: Vec<f32> = (0..n).map(|i| (i as f32).cos() * 1.1).collect();
     let s0 = vec![1.0f32; p * n];
-    let (s1, _y1) = ssd_block_step(&blk, &u, &s0);
+    let s0_full: Vec<f32> = s0
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(0.0).take(3 * n))
+        .collect();
+    let s1_full: Vec<f32>;
+    {
+        let (s1, _y1) = ssd_block_step(&blk, &u, &s0_full);
+        // ring roll: from the zero ring, the new ring tail is [0, 0, x_t]
+        // (S itself moves by the ssd step — decay + write — by design)
+        let xf = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
+        assert!(
+            s1[p * n..p * n + n].iter().all(|&v| v == 0.0),
+            "the two carried zero ring rows stay zero"
+        );
+        assert_eq!(
+            &s1[p * n + 2 * n..p * n + 3 * n],
+            &xf[..],
+            "ring rolled to (0, 0, x_t)"
+        );
+        s1_full = s1;
+    }
     // heads must NOT all move by the same factor: decay row i multiplies
     // row i of S by a_i — with distinct a_i the rows differ per head.
     let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
@@ -151,7 +187,7 @@ fn per_head_model_diverges_heads_and_outputs_differ_from_scalar_gate() {
     );
     for i in 0..p {
         for j in 0..n {
-            assert_eq!(s1[i * n + j], row_factors[i] * s0[i * n + j] + b[i] * xv[j]);
+            assert_eq!(s1_full[i * n + j], row_factors[i] * s0[i * n + j] + b[i] * xv[j]);
         }
     }
     // scalar-gate control: every head gated by row 0's factor
@@ -160,8 +196,8 @@ fn per_head_model_diverges_heads_and_outputs_differ_from_scalar_gate() {
     let samed: Vec<f32> = vec![biases[p / 2]; p];
     let blk_scalar = multihead_fixture(n, p, &samed, Some(&scalar_rows));
     let blk_head = multihead_fixture(n, p, &biases, Some(&rows));
-    let (_s_sc, y_sc) = ssd_block_step(&blk_scalar, &u, &s0);
-    let (_s_hd, y_hd) = ssd_block_step(&blk_head, &u, &s0);
+    let (_s_sc, y_sc) = ssd_block_step(&blk_scalar, &u, &s0_full);
+    let (_s_hd, y_hd) = ssd_block_step(&blk_head, &u, &s0_full);
     assert_ne!(y_sc, y_hd, "per-head vs scalar-gate outputs must differ");
 }
 
@@ -174,7 +210,7 @@ fn ssd_a_near_one_identity_per_head() {
     let mut blk = params.deep.blocks[0].clone();
     blk.b_ssd_a = vec![f16_code(30.0); p]; // sigmoid(30) = 1.0 in fp32
     let u: Vec<f32> = (0..n).map(|i| (i as f32 + 0.5) * 0.4 - 1.0).collect();
-    let s: Vec<f32> = (0..p * n).map(|i| (i as f32) * 0.07 - 0.2).collect();
+    let s: Vec<f32> = (0..p * n + 3 * n).map(|i| (i as f32) * 0.07 - 0.2).collect();
     let (s2, _) = ssd_block_step(&blk, &u, &s);
     let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
     for i in 0..p {
@@ -206,7 +242,7 @@ fn ssd_zero_wb_identity_per_head() {
     let zero = teen6::matter::WTensor::new(p, n, 64, Rung::R0);
     blk.w_ssd_b = zero;
     let u: Vec<f32> = (0..n).map(|i| (i as f32).sin()).collect();
-    let s: Vec<f32> = (0..p * n).map(|i| (i as f32) * 0.13 - 0.4).collect();
+    let s: Vec<f32> = (0..p * n + 3 * n).map(|i| (i as f32) * 0.13 - 0.4).collect();
     let (s2, _) = ssd_block_step(&blk, &u, &s);
     let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
     for i in 0..p {
@@ -232,7 +268,7 @@ fn ssd_zero_wc_identity_per_head() {
     let zero = teen6::matter::WTensor::new(p, n, 64, Rung::R0);
     blk.w_ssd_c = zero;
     let u: Vec<f32> = (0..n).map(|i| (i as f32).cos() * 0.9).collect();
-    let s: Vec<f32> = (0..p * n).map(|i| (i as f32) * 0.19 + 0.1).collect();
+    let s: Vec<f32> = (0..p * n + 3 * n).map(|i| (i as f32) * 0.19 + 0.1).collect();
     let (_s2, y) = ssd_block_step(&blk, &u, &s);
     let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
     for j in 0..n {
@@ -303,7 +339,10 @@ fn ssd_backward_fixture_matches_hand_computation() {
     let params = fresh_ssd(n, 1, p, Rung::R0, 0xBEEF2);
     let blk = &params.deep.blocks[0];
     let u: Vec<f32> = vec![0.5, -0.25, 0.75, -0.125];
-    let s_prev: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let s_prev: Vec<f32> = vec![
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, // S (p·n)
+        0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.11, 0.22, 0.33, 0.44, // ring
+    ];
     let ds = vec![0.1f32; n];
     let (dz, dwa, dbias) = ssd_gate_backward_fixture(blk, &u, &s_prev, &ds);
     // hand computation

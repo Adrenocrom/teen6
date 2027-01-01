@@ -9,7 +9,7 @@ use teen6::model::{
     deep_param_count, deep_param_count_scan, deep_param_count_ssd, ssd_dt_ladder, ssd_gate_bias,
     DeepLayer, Exec, Params, SSD_DSTATE_MAX, SSD_DT_MAX, SSD_DT_MIN,
 };
-use teen6::savefile::{EvalMeta, SaveError};
+use teen6::savefile::{deep_state_words, EvalMeta, SaveError};
 use teen6::u::{f16_to_f32, SplitMix64};
 
 fn meta() -> EvalMeta {
@@ -26,14 +26,18 @@ fn fresh_ssd(n: usize, l: usize, p: usize, rung: Rung, seed: u64) -> (Params, Ex
     let mut rng = SplitMix64::new(seed);
     let params = Params::new_deep_ssd_ex(n, 64, l, rung, false, false, true, p, &mut rng);
     let mut exec = Exec::new(n, 14);
-    exec.h_layers = vec![vec![0.0; p * n]; l];
+    // LAW (ssd state row, item 2): the per-layer state row is [S (p·n),
+    // ring (3·n)] — sized via deep_state_words, never by a literal.
+    exec.h_layers = vec![vec![0.0; deep_state_words(&params.deep)]; l];
     (params, exec)
 }
 
 // ---- param formulas -------------------------------------------------------
 
-/// P_ssd = L·(n² + 3·n·p + 3·n + p) + 513·n + 256, re-derived from the tensor
-/// composition by summing every per-layer tensor/vector by hand.
+/// P_ssd = L·(n² + 3·n·p + 7·n + p) + 513·n + 256, re-derived from the tensor
+/// composition by summing every per-layer tensor/vector by hand. The +4·n per
+/// layer over the item-1 formula is w_conv (item 2's n×4 tap tensor, always
+/// R0).
 #[test]
 fn ssd_param_formula_matches_tensor_composition() {
     let n = 8usize;
@@ -57,34 +61,39 @@ fn ssd_param_formula_matches_tensor_composition() {
                 norm_g,
                 d_skip,
                 b_ssd_a,
-                ..
+                w_conv,
+                w_in_c: _,
+                w_in_g: _,
+                w_rec_c: _,
+                w_rec_g: _,
             } = blk;
             assert_eq!((w_ssd_b.rows, w_ssd_b.cols), (p, n));
             assert_eq!((w_ssd_c.rows, w_ssd_c.cols), (p, n));
             assert_eq!((w_ssd_x.rows, w_ssd_x.cols), (n, n));
             assert_eq!((w_ssd_a.rows, w_ssd_a.cols), (p, n)); // per-head: p rows
             assert_eq!(b_ssd_a.len(), p);
+            assert_eq!((w_conv.rows, w_conv.cols), (n, 4)); // item-2 taps
+            assert_eq!(w_conv.rung, Rung::R0, "w_conv is ALWAYS R0");
             sum += (p * n + p * n + n * n + p * n) as u64;
             sum += (b.len() + norm_g.len() + d_skip.len() + b_ssd_a.len()) as u64;
+            sum += (w_conv.rows * w_conv.cols) as u64; // +4·n per layer
         }
         assert_eq!(params.param_count(), sum);
         assert_eq!(params.param_count(), deep_param_count_ssd(n, l, p));
         // closed form
         let closed =
-            (l as u64) * ((n as u64) * (n as u64) + 3 * (n as u64) * (p as u64) + 3 * (n as u64) + (p as u64))
+            (l as u64) * ((n as u64) * (n as u64) + 3 * (n as u64) * (p as u64) + 7 * (n as u64) + (p as u64))
                 + 513 * (n as u64)
                 + 256;
         assert_eq!(deep_param_count_ssd(n, l, p), closed);
     }
-    // Delta vs the old scalar-gate law (w_ssd_a 1×n, no b_ssd_a vector):
-    // per layer the gate tensor grows (p−1)·n and the bias adds p:
-    // Δ = L·(n·(p−1) + p).
+    // Delta vs the item-1 (per-head gate) law: +L·4n for w_conv.
+    // item-1 per layer: n² + 3np + 3n + p = 64 + 384 + 24 + 16 = 488;
+    // new per layer: n² + 3np + 7n + p = 520 → +4n = 32 per layer, +64 total.
     let new = deep_param_count_ssd(8, 2, 16);
-    let old_per_layer = 8 * 8 + 2 * 16 * 8 + 4 * 8 + 0; // 1×n gate folded into 4n? no:
-    let _ = old_per_layer;
-    let old = 2 * (64 + 2 * 16 * 8 + 4 * 8) as u64 + 513 * 8 + 256; // 1·n = 8 inside "4·n"
-    let delta = 2 * (8 * (16 - 1) + 16);
-    assert_eq!(new, old + delta as u64);
+    let item1 = 2 * (8 * 8 + 3 * 16 * 8 + 3 * 8 + 16) as u64 + 513 * 8 + 256;
+    assert_eq!(item1, 5336);
+    assert_eq!(new, item1 + 2 * 4 * 8);
 }
 
 #[test]
@@ -267,10 +276,10 @@ fn scan_savefile_still_roundtrips() {
     assert_eq!(bytes.len() as u64, teen6::savefile::model_len(&p2, &e2, &m2));
 }
 
-// ---- pack layout (stride 8) -------------------------------------------------
+// ---- pack layout (stride 9) -------------------------------------------------
 
 #[test]
-fn ssd_pack_layout_roundtrip_stride8() {
+fn ssd_pack_layout_roundtrip_stride9() {
     let (params, _exec) = fresh_ssd(16, 2, 4, Rung::R0, 0x70AD);
     let state = teen6::state_matter::StateMatter::Fp32;
     let hq: Vec<Vec<u8>> = vec![Vec::new(); 2];
@@ -278,14 +287,18 @@ fn ssd_pack_layout_roundtrip_stride8() {
         teen6::gpu::deep_pack::pack_params(&params.deep, state, &hq);
     assert!(layout.ssd);
     // THE RESUME-IDENTITY LAW (the 9456/9456-vs-9464 regression): the GPU
-    // pack's Adam lane universe equals the savefile param_count law.
+    // pack's Adam lane universe equals the savefile param_count law. Item 2
+    // grew the law by L·4n (w_conv) and the pack lays the matching slot 8:
+    // 9592 lanes at (16, 2, 4).
     assert_eq!(
         layout.param_count,
         params.deep.param_count() as usize,
         "layout lane universe must equal deep_param_count_ssd (bias lanes included)"
     );
     for ids in &layout.layer_tensors {
-        assert_eq!(ids.len(), 8, "ssd layer_tensors stride is 8: got {:?}", ids);
+        // SLOT MAP (item 2, wave B): item 2 makes the ssd stride 9 — slot map
+        // [0..=8] with [8]=w_conv (n×4, always R0), appended AFTER d_skip.
+        assert_eq!(ids.len(), 9, "ssd layer_tensors stride is 9: got {:?}", ids);
     }
     // unpack must reproduce every packed tensor bitwise
     let (p2, _hq2) = teen6::gpu::deep_pack::unpack_params(
@@ -311,6 +324,20 @@ fn ssd_pack_layout_roundtrip_stride8() {
         assert_eq!(b0.d_skip, b1.d_skip);
         assert_eq!(b0.norm_g, b1.norm_g);
         assert_eq!(b0.b, b1.b);
+        // item 2: slot 8 is the w_conv taps — n×4 always-R0, surviving
+        // pack→unpack bitwise (codes AND alphas).
+        let ids8 = &layout.layer_tensors[0];
+        let tc = &layout.tensors[ids8[8]];
+        assert_eq!((tc.rows, tc.cols), (16, 4), "w_conv slot is n×4");
+        assert_eq!(tc.rung, teen6::matter::Rung::R0, "w_conv is ALWAYS R0");
+        assert_eq!(b0.w_conv.codes, b1.w_conv.codes, "w_conv codes survive the wire");
+        assert_eq!(b0.w_conv.alpha, b1.w_conv.alpha, "w_conv alphas survive the wire");
+        assert_eq!(b0.w_conv.rows, b1.w_conv.rows);
+        assert_eq!(b0.w_conv.cols, b1.w_conv.cols);
+        assert_eq!(
+            b0.w_conv.rung, b1.w_conv.rung,
+            "w_conv rung survives the wire (always R0)"
+        );
     }
 }
 
@@ -319,13 +346,18 @@ fn ssd_pack_layout_roundtrip_stride8() {
 /// "moments 9456·9456 words != param_count(16) = 9464" (the missing L·p bias
 /// lanes). Slot 4 (b_ssd_a) is a real 1·p R0 tensor, mirroring d_skip; the
 /// static b_ssd snapshot buffer and its uni-mirror are retired.
+///
+/// ITEM-2 (wave-B) LANDED: P_ssd = L·(n² + 3np + 7n + p) + 513n + 256
+/// (each want below hand-recomputed); the pack's Adam lane universe now
+/// carries the +L·4n w_conv slot (slot 8), so the layout-vs-law assertion is
+/// GREEN against the real pack.
 #[test]
 fn ssd_layout_lane_universe_equals_param_count() {
     for (n, l, p, want) in [
-        (16usize, 2usize, 4usize, 9464u64),   // the resume-identity fixture
-        (8usize, 2usize, 4usize, 4736),       // tiny-n odd-p coverage (re-derived)
-        (16, 2, 16, 10640),                   // the sidecar-formula fixture
-        (256, 2, 4, 270344),                  // the P_ssd doc example
+        (16usize, 2usize, 4usize, 9592u64),   // resume-identity fixture: 2·(256+192+112+4)+513·16+256
+        (8usize, 2usize, 4usize, 4800),       // tiny-n odd-p coverage: 2·(64+96+56+4)+513·8+256
+        (16, 2, 16, 10768),                   // sidecar-formula fixture: 2·(256+768+112+16)+513·16+256
+        (256, 2, 4, 272392),                  // doc example: 2·(65536+3072+1792+4)+513·256+256
     ] {
         let (params, _exec) = fresh_ssd(n, l, p, Rung::R0, 0x70AD + p as u64);
         let state = teen6::state_matter::StateMatter::Fp32;
@@ -335,12 +367,14 @@ fn ssd_layout_lane_universe_equals_param_count() {
         // the closed forms
         let law = deep_param_count_ssd(n, l, p);
         let closed =
-            (l as u64) * ((n as u64) * (n as u64) + 3 * (n as u64) * (p as u64) + 3 * (n as u64) + (p as u64))
+            (l as u64) * ((n as u64) * (n as u64) + 3 * (n as u64) * (p as u64) + 7 * (n as u64) + (p as u64))
                 + 513 * (n as u64)
                 + 256;
         assert_eq!(law, closed, "closed form at (n={n}, l={l}, p={p})");
         assert_eq!(want, law, "fixture law value at (n={n}, l={l}, p={p})");
-        // THE LAW: layout lanes == savefile law
+        // THE LAW: layout lanes == savefile law — landed by wave B (the pack
+        // pushes the n×4 R0 w_conv slot, scratch_off advance covers the
+        // +L·4n lanes).
         assert_eq!(
             layout.param_count as u64,
             law,
@@ -374,17 +408,21 @@ fn ssd_s5_mirror_words_follow_p_n() {
         let (params, exec) = fresh_ssd(n, 2, p, Rung::R0, 0x51E5);
         let bytes = teen6::savefile::save(&params, &exec, &meta());
         let (p2, _e2, _m2) = teen6::savefile::load(&bytes).expect("load");
-        // s5 section: find, verify its h-payload length == p·n + hq bytes
+        // s5 section: find, verify its h-payload length == state words + hq
+        // bytes (item 2: the state row is [S p·n, ring 3·n] — sized via
+        // deep_state_words, never a literal)
         let mut cur = 8usize;
         let end = bytes.len() - 4;
         while cur < end {
             let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
             let len64 = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap());
             if id == 5 {
-                // 16 header + p·n·4 (hq empty for fp32)
-                assert_eq!(len64, 16 + ((p * n) * 4) as u64);
+                // 16 header + state_words·4 (hq empty for fp32); ring rides h
+                let state_words = deep_state_words(&p2.deep);
+                assert_eq!(state_words, p * n + 3 * n, "state row words");
+                assert_eq!(len64, 16 + (state_words * 4) as u64);
                 // cross-check against the recomputation
-                assert_eq!(len64 as usize, 16 + (p * n) * 4 + 0);
+                assert_eq!(len64 as usize, 16 + (p * n + 3 * n) * 4 + 0);
             }
             cur = cur + 20 + len64 as usize;
         }
@@ -405,19 +443,19 @@ fn ssd_sidecar_v3_sizes_follow_new_p() {
     assert_eq!(
         pc,
         deep_param_count_ssd(16, 2, 16),
-        "P_ssd(16,2,16) = L(n² + 3·n·p + 3·n + p) + 513·n + 256"
+        "P_ssd(16,2,16) = L(n² + 3·n·p + 7·n + p) + 513·n + 256"
     );
     // closed-form cross-check (same arithmetic the composition pin does):
-    assert_eq!(pc, 2 * (16 * 16 + 3 * 16 * 16 + 3 * 16 + 16) + 513 * 16 + 256);
+    assert_eq!(pc, 2 * (16 * 16 + 3 * 16 * 16 + 7 * 16 + 16) + 513 * 16 + 256);
     let fp32_len = 212 + 8 * pc;
     let q8_len = 236 + 136 * pc.div_ceil(64);
     assert_eq!(fp32_len, 212 + 8 * pc);
     assert_eq!(q8_len, 236 + 136 * pc.div_ceil(64));
-    // at P=10,640 the two formulas cross: 8·P dominates 136·ceil(P/64)
-    // (85120 vs 19,384); q8 wins only at SMALL P. That is the formula's own
-    // behavior — pin the crossing, not an ordering.
-    assert!(fp32_len > q8_len, "fp32 sidecar is larger at P=10,640");
-    assert_eq!(pc, 10640);
+    // sidecar crossing numbers at the new P (formula behavior, not a law):
+    // 8·10768 = 86144 vs 136·ceil(10768/64) = 136·169 = 22984; q8 wins only
+    // at SMALL P — pin the crossing, not an ordering.
+    assert!(fp32_len > q8_len, "fp32 sidecar is larger at P=10,768");
+    assert_eq!(pc, 10768);
 }
 
 #[test]
@@ -526,4 +564,221 @@ fn ssd_gate_bias_is_logit_of_exp_neg_dt() {
     assert!((c_low as f64 - 7.6006522178649902).abs() < 1e-3);
     assert!((c_high as f64 - (-0.01365899760276079)).abs() < 1e-5);
     let _ = (&c_low, &c_high);
+}
+
+// ---- item-2 conv laws -------------------------------------------------------
+
+/// ssd state row words: ssd = dstate·nh + 3·nh (the 3·n conv ring rides the
+/// state row), non-ssd unchanged (n). Hand-derived pins: (16, 4) → 112,
+/// (256, 4) → 1792; s5 mirror and every wire-length formula follow
+/// automatically.
+#[test]
+fn ssd_state_row_words_law() {
+    assert_eq!(deep_state_words(&fresh_ssd(16, 2, 4, Rung::R0, 0x1).0.deep), 4 * 16 + 3 * 16);
+    assert_eq!(deep_state_words(&fresh_ssd(256, 2, 4, Rung::R0, 0x2).0.deep), 4 * 256 + 3 * 256);
+    assert_eq!(deep_state_words(&fresh_ssd(16, 2, 16, Rung::R0, 0x3).0.deep), 16 * 16 + 3 * 16);
+    // non-ssd spines unchanged
+    let mut rng = SplitMix64::new(0x5CA5);
+    let rec = Params::new_deep_ex(16, 64, 2, Rung::R0, false, false, &mut rng);
+    assert_eq!(deep_state_words(&rec.deep), 16);
+    let mut rng = SplitMix64::new(0x5CA6);
+    let scan = Params::new_deep_ex(16, 64, 2, Rung::R0, false, true, &mut rng);
+    assert_eq!(deep_state_words(&scan.deep), 16);
+}
+
+/// Conv tap init: identity codes [1,0,0,0] on every row, ALWAYS R0 — and the
+/// init consumes NO seed-stream draws, so every tensor seeded after it has the
+/// SAME codes as a construction that skips the conv entirely (b_out
+/// byte-equality is the pin; recall the w_ssd_a zero-rows event, which WAS
+/// forced by a row count and does shift the stream).
+#[test]
+fn ssd_conv_identity_init_no_draws_law() {
+    let n = 16usize;
+    let l = 2usize;
+    let p = 4usize;
+    // (a) every w_conv row dequantizes to exactly [1, 0, 0, 0]
+    let (params, _exec) = fresh_ssd(n, l, p, Rung::R0, 0xC0DE);
+    for blk in &params.deep.blocks {
+        assert_eq!(blk.w_conv.rung, Rung::R0, "always-R0 (same rule as w_out)");
+        assert_eq!((blk.w_conv.rows, blk.w_conv.cols), (n, 4));
+        for j in 0..n {
+            let taps: Vec<f32> = (0..4).map(|r| blk.w_conv.dequant(j, r)).collect();
+            assert_eq!(taps, vec![1.0, 0.0, 0.0, 0.0], "row {j} identity codes");
+        }
+    }
+    // (b) the seed-stream position is unchanged: build a full model WITH the
+    // conv-init step (the only path in the engine), then rebuild the SAME
+    // model by hand skipping the conv entirely — the subsequent tensor
+    // (b_out, the last-seeded) must be bit-identical, proving zero draws.
+    let tap_codes: Vec<Vec<u8>> = params
+        .deep
+        .blocks
+        .iter()
+        .map(|b| b.w_conv.codes.clone())
+        .collect();
+    let b_out_ref = params.deep.b_out.clone();
+    let mut rng = SplitMix64::new(0xC0DE);
+    let re = DeepParamsNoConv::build(n, l, p, &mut rng);
+    // the conv-less rebuild re-derives the ladder biases + b_out itself
+    assert_eq!(re.b_out, b_out_ref, "b_out bit-equal with vs without the conv draws");
+    // and the identity codes match a direct quantize (proving the codes ARE
+    // identity, not an artifact of the draw stream)
+    for (blk_codes, jc) in tap_codes.iter().zip(re.tap_codes.iter()) {
+        assert_eq!(blk_codes.len(), n * 8, "R0 row_len(4) codes are 8 bytes/row (alpha is a separate vector)");
+        assert_eq!(blk_codes[..8], jc[..8], "row 0 identity fp16 codes survive verbatim");
+    }
+}
+
+/// Minimal hand-builder mirroring DeepParams::new_ssd_ex MINUS w_conv (the
+/// w_ssd_a zero-rows + ladder + b_out stream), used by the no-draws pin.
+struct DeepParamsNoConv {
+    b_out: Vec<u16>,
+    tap_codes: Vec<Vec<u8>>,
+}
+
+impl DeepParamsNoConv {
+    fn build(n: usize, l: usize, p: usize, rng: &mut SplitMix64) -> Self {
+        use teen6::matter::{f16_code, WTensor};
+        let mut blocks_taps = Vec::new();
+        // embed seed (sigma 0.05 R0, no anchor — mixed_rungs false)
+        let _embed = {
+            let mut t = WTensor::new(n, 256, 64, Rung::R0);
+            let mut row = vec![0.0f32; 256];
+            for r in 0..n {
+                for j in 0..256 {
+                    row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * 0.05;
+                }
+                t.quantize_row(r, &row);
+            }
+            t
+        };
+        for _ in 0..l {
+            let mut w_ssd_b = WTensor::new(p, n, 64, Rung::R0);
+            let mut w_ssd_c = WTensor::new(p, n, 64, Rung::R0);
+            let mut w_ssd_x = WTensor::new(n, n, 64, Rung::R0);
+            let _w_ssd_a = WTensor::new(p, n, 64, Rung::R0); // zero rows, no draws
+            for t in [&mut w_ssd_b, &mut w_ssd_c, &mut w_ssd_x] {
+                let mut row = vec![0.0f32; t.cols];
+                for r in 0..t.rows {
+                    for j in 0..t.cols {
+                        row[j] = (rng.next_f32_unit() - 0.5) * 2.0 * 0.05;
+                    }
+                    t.quantize_row(r, &row);
+                }
+            }
+            let mut w_conv = WTensor::new(n, 4, 64, Rung::R0);
+            for j in 0..n {
+                w_conv.quantize_row(j, &[1.0, 0.0, 0.0, 0.0]);
+            }
+            blocks_taps.push(w_conv.codes.clone());
+        }
+        let mut b_out = vec![0u16; 256];
+        for b in b_out.iter_mut() {
+            let mag =
+                (teen6::u::LN_1E3 + rng.next_f01() * (teen6::u::LN_8 - teen6::u::LN_1E3)).exp();
+            let v = if rng.next_f32_unit() < 0.5 {
+                -(mag as f32)
+            } else {
+                mag as f32
+            };
+            *b = f16_code(v);
+        }
+        Self {
+            b_out,
+            tap_codes: blocks_taps,
+        }
+    }
+}
+
+/// At init (identity taps, zero ring) the model is BIT-EQUAL to the pre-conv
+/// model: x̃ ≡ x per channel. Pinned honestly at the property the step
+/// guarantees: with taps (1,0,0,0) and ring == 0 the conv output equals x
+/// exactly, per channel (the same arithmetic op order ssd_block_step uses).
+#[test]
+fn ssd_conv_equivalence_at_init_law() {
+    let n = 8usize;
+    let p = 3usize;
+    let (params, _exec) = fresh_ssd(n, 1, p, Rung::R0, 0x1D1);
+    let blk = &params.deep.blocks[0];
+    let u: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.29 - 0.7).sin()).collect();
+    let x = teen6::eval::rmsnorm(&u, &blk.norm_g, teen6::eval::DEEP_RMS_EPS);
+    let zero_ring = vec![0.0f32; 3 * n];
+    // the exact op order of ssd_block_step's conv (tap0·x + zero ring terms)
+    let mut xt = vec![0.0f32; n];
+    for j in 0..n {
+        xt[j] = blk.w_conv.dequant(j, 0) * x[j]
+            + blk.w_conv.dequant(j, 1) * zero_ring[j]
+            + blk.w_conv.dequant(j, 2) * zero_ring[n + j]
+            + blk.w_conv.dequant(j, 3) * zero_ring[2 * n + j];
+    }
+    assert_eq!(xt, x, "identity taps + zero ring ⇒ x̃ ≡ x (bit-equal, per channel)");
+
+    // hand-checked conv fixtures (tiny dims), pinning the wave-A backward
+    // references `ssd_conv_grad_fixture` / `ssd_conv_bwd_fixture` semantics.
+    // taps (1,0,0,1) with ring (1,0,0): x̃ = x + shift2(x).
+    let mut blk2 = blk.clone();
+    let mut t = teen6::matter::WTensor::new(n, 4, 64, Rung::R0);
+    for j in 0..n {
+        t.quantize_row(j, &[1.0, 0.0, 0.0, 1.0]);
+    }
+    blk2.w_conv = t;
+    let ring: Vec<f32> = (0..3 * n)
+        .map(|i| if i / n == 2 { 1.0 } else { 0.0 })
+        .collect();
+    let xt2 = {
+        let mut xt = vec![0.0f32; n];
+        for j in 0..n {
+            xt[j] = blk2.w_conv.dequant(j, 0) * x[j]
+                + blk2.w_conv.dequant(j, 1) * ring[j]
+                + blk2.w_conv.dequant(j, 2) * ring[n + j]
+                + blk2.w_conv.dequant(j, 3) * ring[2 * n + j];
+        }
+        xt
+    };
+    for j in 0..n {
+        assert_eq!(xt2[j], x[j] + 1.0, "tap3 picks ring slot 2 (r=3)");
+    }
+
+    // ssd_conv_grad_fixture: grad_j[r] = dX̃_t[j]·x_{t-r}[j] with xs[0] the
+    // OLDEST entry (so grad index r counts BACK in time; the tap's r=0 lands
+    // at index 3) — one token hand-check plus caller-side accumulation.
+    let xs = vec![
+        vec![0.5f32; n], // x_{t-3} (oldest → grad index 0)
+        vec![1.5; n],    // x_{t-2} → index 1
+        vec![2.5; n],    // x_{t-1} → index 2
+        vec![3.5; n],    // x_t → index 3
+    ];
+    let dxs_t: Vec<f32> = (0..n).map(|i| 2.0 + i as f32).collect();
+    let grad = teen6::eval::ssd_conv_grad_fixture(blk, &xs, &dxs_t);
+    for j in 0..n {
+        let want_t: Vec<f32> = [0.5, 1.5, 2.5, 3.5].iter().map(|&v| dxs_t[j] * v).collect();
+        assert_eq!(grad[j], want_t, "grad fixture, hand-checked (token t)");
+    }
+    let grad_b = teen6::eval::ssd_conv_grad_fixture(blk, &xs, &dxs_t);
+    // caller-side sum over two tokens (dxs doubled): total[j][r] =
+    // (dxs_t[j] + dxs_t2[j])·xs[r][j] = 2·dxs_t[j]·xs[r][j]; spot-check the
+    // extremal cell (j=0, oldest input):
+    let mut total = vec![vec![0.0f32; 4]; n];
+    for j in 0..n {
+        for r in 0..4 {
+            total[j][r] = grad[j][r] + grad_b[j][r];
+        }
+    }
+    assert_eq!(total[0][0], 2.0 * dxs_t[0] * 0.5);
+    assert_eq!(total[0][3], 2.0 * dxs_t[0] * 3.5);
+
+    // ssd_conv_bwd_fixture: dx[j] = Σ_r tap[j][r]·dxt[r][j]; with identity taps
+    // only dxt[0] flows; with taps (1,0,0,1) dxt[t] and dxt[t+3] co-flow.
+    let dxt: Vec<Vec<f32>> = vec![
+        dxs_t.clone(),
+        vec![0.0f32; n],
+        vec![0.0f32; n],
+        (0..n).map(|i| -(1.0 + i as f32)).collect(),
+    ];
+    let dx = teen6::eval::ssd_conv_bwd_fixture(blk, &dxt);
+    assert_eq!(dx, dxs_t, "identity taps: only the current-row term flows");
+    let dx2 = teen6::eval::ssd_conv_bwd_fixture(&blk2, &dxt);
+    for j in 0..n {
+        assert_eq!(dx2[j], dxs_t[j] + dxt[3][j], "taps (1,0,0,1): rows t and t+3 co-flow");
+    }
 }

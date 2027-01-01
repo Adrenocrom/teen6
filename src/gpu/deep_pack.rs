@@ -211,13 +211,27 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
                 Rung::R0,
                 false,
             );
-            // LAW (ssd slot map, stride 8): [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x
-            // [3]=w_ssd_a (p·n codes) [4]=b_ssd_a (1·p REAL R0 codes, one per
-            // head — a trained tensor whose Adam lanes are part of param_count,
-            // mirroring d_skip; the savefile law P_ssd includes +p per layer
-            // and the layout's lane universe now equals it) [5]=b [6]=norm_g
-            // [7]=d_skip.
-            layer_tensors.push(vec![wb, wc, wx, wa, ba, b, ng, ds]);
+            let wcv = push_tensor(
+                &mut tensors,
+                &mut codes_words,
+                &mut alpha_bytes,
+                &mut scratch_off,
+                p.nh,
+                4,
+                p.slab,
+                Rung::R0,
+                false,
+            );
+            // LAW (ssd slot map, stride 9, item 2): [0]=w_ssd_b [1]=w_ssd_c
+            // [2]=w_ssd_x [3]=w_ssd_a (p·n codes) [4]=b_ssd_a (1·p REAL R0
+            // codes, one per head — a trained tensor whose Adam lanes are part
+            // of param_count, mirroring d_skip) [5]=b [6]=norm_g [7]=d_skip
+            // [8]=w_conv (the item-2 n×4 conv taps, ALWAYS R0, appended AFTER
+            // d_skip — slots 0..=7 keep their order). The scratch_off advance
+            // inside push_tensor (+rows·cols) covers the taps automatically,
+            // so the lane universe now EQUALS the deep_param_count_ssd law
+            // L·(n²+3np+7n+p)+513n+256 (the resume-identity contract).
+            layer_tensors.push(vec![wb, wc, wx, wa, ba, b, ng, ds, wcv]);
             continue;
         }
         let in_c = push_tensor(
@@ -427,6 +441,10 @@ pub fn pack_params(
             pack_tensor_into(&nt, &layout.tensors[ids[6]], &mut codes, &mut alpha);
             let dt = u16_tensor(p.nh, p.slab, &blk.d_skip);
             pack_tensor_into(&dt, &layout.tensors[ids[7]], &mut codes, &mut alpha);
+            // w_conv slot 8: the item-2 n×4 tap tensor is a REAL WTensor
+            // (always R0) — pack its codes/alpha blobs exactly like w_ssd_a,
+            // no u16 round-trip needed.
+            pack_tensor_into(&blk.w_conv, &layout.tensors[ids[8]], &mut codes, &mut alpha);
             continue;
         }
         pack_tensor_into(&blk.w_in_c, &layout.tensors[ids[0]], &mut codes, &mut alpha);
@@ -548,6 +566,9 @@ pub fn unpack_params(
             let mut dt = WTensor::new(1, p.nh, p.slab, Rung::R0);
             unpack_tensor(&mut dt, &layout.tensors[ids[7]], codes, &alpha);
             blk.d_skip = read_u16_tensor(&dt);
+            // w_conv slot 8: n×4 always-R0 — read the tap codes back into the
+            // template's n×4 R0 tensor.
+            unpack_tensor(&mut blk.w_conv, &layout.tensors[ids[8]], codes, &alpha);
             continue;
         }
         unpack_tensor(&mut blk.w_in_c, &layout.tensors[ids[0]], codes, &alpha);
@@ -576,7 +597,10 @@ pub fn unpack_params(
     unpack_tensor(&mut bot, &layout.tensors[layout.b_out_tid], codes, &alpha);
     p.b_out = read_u16_tensor(&bot);
     let state_words_per_layer = if layout.ssd {
-        layout.dstate * layout.nh
+        // LAW (ssd state row, item 2): the state row is [S (p·n), ring (3·n)]
+        // — the last three normed inputs ride the row, mirroring
+        // savefile::deep_state_words.
+        layout.dstate * layout.nh + 3 * layout.nh
     } else {
         layout.nh
     };

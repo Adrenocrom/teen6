@@ -64,7 +64,18 @@ struct Uni {
     ssd_off_rdx: u32, // 62: per-t (dz, ssum) pairs (2·c·layers)
     ssd_off_dzss: u32, // 63: per-t dnormed staging (c·layers·n)
     ssd_off_dnm: u32, // 64: per-t d_in staging (c·layers·n)
-    ssd_off_din: u32, // 65
+    ssd_off_din: u32, // 65: per-t d_in staging (c·layers·n)
+    ssd_off_dxc: u32, // 66: item-2 x̃ staging (c·layers·n) — the conv OUTPUT
+    //   per (t,l,j). Written by k_ssd_conv right after k_scan_norm; consumed
+    //   by k_ssd_proj_bc / k_ssd_proj_x / k_ssd_proj_a, the four weight-grad
+    //   accumulators (gwbc, dwa, proj_x, gnorm) and k_ssd_grad_wconv. On the
+    //   ssd spine the x-consumers route through the conv (x̃), never the raw
+    //   normed cache. The raw normed x cache (acts off_a_normed) stays the
+    //   conv INPUT (item-2 ring/grad law); downstream X-consumers of ssd_x_at
+    //   are untouched.
+    cur_chunk_base: u32, // 67: GLOBAL first-token index T₀ of the current
+    //   chunk (k_ssd_conv ring reads + k_ssd_ring_commit roll + weight-grad
+    //   pairing key all index with it); 0 when the engine has not armed it.
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -173,6 +184,66 @@ fn ssd_dnormed_at(t: u32, l: u32, j: u32) -> u32 {
 
 fn ssd_din_at(t: u32, l: u32, j: u32) -> u32 {
     return uni.ssd_off_din + (t * uni.layers + l) * uni.n + j;
+}
+
+fn ssd_xc_dxt_at(t: u32, l: u32, j: u32) -> u32 {
+    // item-2 dX̃ staging region (dxc): during the FORWARD walk k_ssd_conv
+    // stages the conv output x̃ here; during the BACKWARD walk
+    // k_ssd_bwd_dx re-uses the same region for dX̃ (the contributor
+    // staging) — each wave fully consumes its predecessor's contents, so
+    // one region serves both per (t, l). k_ssd_grad_wconv reads it before
+    // the next layer's forward re-stages x̃ into it.
+    return uni.ssd_off_dxc + (t * uni.layers + l) * uni.n + j;
+}
+
+// LAW (item-2 conv, GPU lane). The x-consumers (B/C/X projections + per-head
+// gate) read the conv output x̃ staged at ssd_off_dxc, never the raw normed
+// cache: the raw x = rmsnorm(u) IS the conv input (ring law). Semantics:
+//   • GLOBAL token ring: the per-layer state row is [S (p·n), ring (3·n)];
+//     ring before the chunk = (x_{T0-3}, x_{T0-2}, x_{T0-1}) normed x's
+//     (global token indexing, zeros below global token 0).
+//   • RING READ: for chunk start T0, in-chunk token t, tap-step r the conv
+//     input is x_tilde[t][j]'s source at global token T0+t-r:
+//       source = (t ≥ r) ? x_normed[t-r] : (T0+t-r < 0 → 0.0; else
+//                                        old_ring[t-r+3]).
+//     x_normed is the cached chunk-wide rmsnorm at acts[off_a_normed].
+//   • CHUNK ROLL (per-chunk, chunk length T ≥ 1): new slot k (k=0 oldest..2
+//     newest) = (k+T < 3) ? old_ring[k+T] : x_normed[T-3+k]. IDENTICAL to
+//     per-token rolling for every T (1, 2, 3, …) — k_ssd_ring_commit.
+//   • BACKWARD (chunk-truncated BPTT): the engine zeroes d_hstate EVERY step
+//     and k_ssd_bwd_ds_traj's initial carry is therefore 0 — NO future dX̃
+//     carry exists. k_ssd_bwd_conv is purely within-chunk:
+//     dx_normed[t][j] = Σ_{r=0..3} w_conv[j][r]·dX̃[t+r][j] for t+r < T
+//     (beyond-chunk dX̃ rows = 0), and k_ssd_grad_wconv accumulates
+//     g_wconv[j][r] += dX̃[t][j]·x[t-r][j] over IN-CHUNK (t, t-r) pairs only
+//     (the (t, t-r) pair with t-r < T0 belongs to the PREVIOUS chunk's
+//     backward, which runs in the existing chunk walk's order — each pair is
+//     counted exactly once globally, no cross-chunk weight-grad carry).
+//   • TAPS: w_conv is slot 8 (n×4, ALWAYS R0 fp16 — identity codes [1,0,0,0]
+//     are exact in fp16, i8/trit rungs are not; same always-R0 rule as w_out),
+//     read dequantized from the w staging `layer_tid(l, 8)`. The conv is
+//     DRAW-FREE: taps are seeded only by their pack/unpack codes (zero
+//     seed-stream draws), and k_state_wb quantizes the ring rows out of
+//     rng_state_base slots that already existed (per-USER-word draw law
+//     unchanged; the total word cap grew by the +3·n words).
+fn ssd_xc_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.ssd_off_dxc + (t * uni.layers + l) * uni.n + j;
+}
+
+// Ring helpers (item 2). The host state row is [S (p·n), ring (3·n)]; on the
+// GPU the S region of h_state/d_hstate is indexed by the helper below (ring
+// region = slots [p·n .. p·n+3·n) of the same row).
+fn ssd_h_row_stride() -> u32 {
+    return uni.ssd_p * uni.n + 3u * uni.n;
+}
+
+fn ssd_h_at(l: u32, i: u32, j: u32) -> u32 {
+    return l * ssd_h_row_stride() + i * uni.n + j;
+}
+
+fn ssd_ring_at(l: u32, k: u32, j: u32) -> u32 {
+    // k = 0 oldest .. 2 newest; ring region starts at p·n
+    return l * ssd_h_row_stride() + uni.ssd_p * uni.n + k * uni.n + j;
 }
 
 
@@ -1244,6 +1315,15 @@ fn k_scan_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = acts[uni.off_a_in + act_off(t, l, i)];
         acts[uni.off_a_normed + act_off(t, l, i)] = x * inv * w[ng_base + i];
     }
+    // LAW (item-2 conv staging). On the ssd spine exactly one lane (the
+    // (t=0, i=0) lane) records the CURRENT in-chunk token index in cur[4]
+    // AFTER this whole kernel — the layer's conv kernel (k_ssd_conv) runs
+    // next in the same dispatch stream and reads cur[4] as its chunk start
+    // T₀. The lane's write is ordered before the NEXT dispatch's reads;
+    // within this dispatch every lane only READS cur (uniform registers).
+    if uni.ssd_p != 0u && t == 0u {
+        cur[4] = uni.cur_chunk_base;
+    }
 }
 
 @compute @workgroup_size(64)
@@ -1659,7 +1739,10 @@ fn k_ssd_proj_bc(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sb: f32 = 0.0;
     var sc: f32 = 0.0;
     for (var j: u32 = 0u; j < uni.n; j++) {
-        let xv = acts[uni.off_a_normed + act_off(t, l, j)];
+        // item-2: B/C project the conv output x̃ (identity-init: x̃ ≡ x, same
+        // numbers as the pre-conv spine); the raw normed cache stays the
+        // conv INPUT (ring law), never a projection input.
+        let xv = ssd_ws[ssd_xc_at(t, l, j)];
         sb = sb + w[bb + j] * xv;
         sc = sc + w[bc + j] * xv;
     }
@@ -1680,17 +1763,19 @@ fn k_ssd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     var s: f32 = w[du(bt, D_SCRATCH_OFF) + j];
     let bx = du(tx, D_SCRATCH_OFF) + j * uni.n;
     for (var k: u32 = 0u; k < uni.n; k++) {
-        s = s + w[bx + k] * acts[uni.off_a_normed + act_off(t, l, k)];
+        // item-2: X projects the conv output x̃ + slot-5 bias (unchanged).
+        s = s + w[bx + k] * ssd_ws[ssd_xc_at(t, l, k)];
     }
     ssd_ws[ssd_x_at(t, l, j)] = s;
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_proj_a(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // Per-head gate, memo item 1. One lane per (t, head i):
-    //   logit_i = dot(w_ssd_a_row_i, x_t) + b_ssd_a[i]
+    // Per-head gate, memo item 1 + item 2 routing. One lane per (t, head i):
+    //   logit_i = dot(w_ssd_a_row_i, x̃_t) + b_ssd_a[i]
     //   a_{t,l,i} = sigmoid(logit_i)  → ssd_ws[ssd_a_at(t,l,i)]
-    // b_ssd_a is slot 4 (1·p R0 codes): read from the w staging dequantized
+    // The gate consumes the conv output x̃ (identity-init: ≡ x). b_ssd_a is
+    // slot 4 (1·p R0 codes): read from the w staging dequantized
     // by k_decode from the SAME codes the host wire carries — single source
     // of truth, no separate bias buffer.
     // The shared A_t prefix product (k_ssd_scan_*) stays the SCALAR head-0
@@ -1707,7 +1792,7 @@ fn k_ssd_proj_a(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bbase = du(tba, D_SCRATCH_OFF) + i;
     var s: f32 = w[bbase];
     for (var k: u32 = 0u; k < uni.n; k++) {
-        s = s + w[ba + k] * acts[uni.off_a_normed + act_off(t, l, k)];
+        s = s + w[ba + k] * ssd_ws[ssd_xc_at(t, l, k)];
     }
     ssd_ws[ssd_a_at(t, l, i)] = sigmoid_one(s);
 }
@@ -1784,7 +1869,9 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
-    var s: f32 = h_state[l * pn + i * uni.n + j];
+    // item-2 state row law: the S region of the [S, ring] row — stride is
+    // p·n + 3·n, not p·n.
+    var s: f32 = h_state[ssd_h_at(l, i, j)];
     for (var t: u32 = 0u; t < uni.chunk; t++) {
         s = ssd_ws[ssd_a_at(t, l, i)] * s
             + ssd_ws[ssd_b_at(t, l, i)] * ssd_ws[ssd_x_at(t, l, j)];
@@ -1812,7 +1899,6 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
-    let pn = uni.ssd_p * uni.n;
     var y: f32 = 0.0;
     let gbase = uni.ssd_off_g + t * uni.chunk;
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
@@ -1831,8 +1917,9 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // prod is now A_{t,i}: the carry term (per head) — the scalar-gate
         // spine's A_t·(C·S₀) carry is exactly this at head 0.
+        // item-2: h_state's S region is the [S, ring] row — stride p·n + 3·n.
         y = y + ssd_ws[ssd_c_at(t, l, i)]
-            * (prod * h_state[l * pn + i * uni.n + j] + inner);
+            * (prod * h_state[ssd_h_at(l, i, j)] + inner);
     }
     let ds = layer_tid(l, 7u);
     y = y + w[du(ds, D_SCRATCH_OFF) + j] * ssd_ws[ssd_x_at(t, l, j)];
@@ -1853,13 +1940,17 @@ fn k_ssd_layer_next(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // item-2: h_state's S region is the [S, ring] row — stride p·n + 3·n
+    // (the ring region below is rolled by k_ssd_ring_commit, which runs
+    // right after this dispatch); the ring content comes from this chunk's
+    // committed tokens via the k+T<3 roll formula.
     let lane = lid(gid);
     let pn = uni.ssd_p * uni.n;
     if lane >= pn { return; }
     let i = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
-    h_state[l * pn + i * uni.n + j] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
+    h_state[ssd_h_at(l, i, j)] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
 }
 
 
@@ -1927,7 +2018,10 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lane % uni.n;
     let l = cur[10];
     let cv_base = uni.ssd_off_c + l * uni.ssd_p + i;
-    var carry: f32 = d_hstate[l * pn + i * uni.n + j];
+    // item-2 state row law: d_hstate rows are [dS (p·n), — ] — the dS
+    // region of the new stride (ring region exists on h_state only; the
+    // truncated-BPTT initial carry is 0 by the k_zero law).
+    var carry: f32 = d_hstate[ssd_h_at(l, i, j)];
     var dD: f32 = ssd_ws[uni.ssd_off_dd + l * uni.n + j];
     var t = uni.chunk;
     loop {
@@ -1940,7 +2034,7 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
         carry = ssd_ws[ssd_a_at(t, l, i)] * ds;
         dD = dD + dy * ssd_ws[ssd_x_at(t, l, j)];
     }
-    d_hstate[l * pn + i * uni.n + j] = carry;
+    d_hstate[ssd_h_at(l, i, j)] = carry;
     ssd_ws[uni.ssd_off_dd + l * uni.n + j] = dD;
 }
 
@@ -1958,7 +2052,7 @@ fn k_ssd_bwd_rowsums(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var j: u32 = 0u; j < uni.n; j++) {
         let ds = ssd_ws[ssd_ds_at(t, l, i, j)];
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
-        var s_prev: f32 = h_state[l * pn + i * uni.n + j];
+        var s_prev: f32 = h_state[ssd_h_at(l, i, j)];
         if t > 0u {
             s_prev = ssd_ws[ssd_s_at(t, l, i, j)];
         }
@@ -2024,8 +2118,10 @@ fn k_ssd_grad_dwa(@builtin(global_invocation_id) gid: vec3<u32>) {
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
+        // item-2: dW_a's input factor is the conv output x̃ (the gate's
+        // input tensor), not the raw normed cache.
         acc = acc + ssd_ws[ssd_row_dza_at(t2, l, i)]
-            * acts[uni.off_a_normed + act_off(t2, l, k)];
+            * ssd_ws[ssd_xc_at(t2, l, k)];
     }
     g[ba + k] = acc;
 }
@@ -2072,7 +2168,9 @@ fn k_ssd_bwd_gwbc(@builtin(global_invocation_id) gid: vec3<u32>) {
         t2 = t2 - 1u;
         let dbv = ssd_ws[ssd_row_db_at(t2, l, i)];
         let dcv = ssd_ws[ssd_row_dc_at(t2, l, i)];
-        let xv = acts[uni.off_a_normed + act_off(t2, l, k)];
+        // item-2: the B/C projections consumed the conv output x̃, so their
+        // weight grads carry the x̃ factor (identity-init: same numbers).
+        let xv = ssd_ws[ssd_xc_at(t2, l, k)];
         accb = accb + dbv * xv;
         accc = accc + dcv * xv;
     }
@@ -2098,8 +2196,9 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
         loop {
             if t2 == 0u { break; }
             t2 = t2 - 1u;
+            // item-2: dW_x's input factor is the conv output x̃.
             let dxv = ssd_ws[ssd_row_dx_at(t2, l, r)];
-            acc = acc + dxv * acts[uni.off_a_normed + act_off(t2, l, c)];
+            acc = acc + dxv * ssd_ws[ssd_xc_at(t2, l, c)];
         }
         g[bx] = acc;
         return;
@@ -2139,11 +2238,15 @@ fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
             d = d + w[bbb + i * uni.n + k] * ssd_ws[ssd_row_db_at(t, l, i)];
             d = d + w[bcc + i * uni.n + k] * ssd_ws[ssd_row_dc_at(t, l, i)];
         }
-        // d_in gets NO gate term here: the per-head gate backward lives in
+        // item-2 RETARGET: this staging IS the dX̃ region (dxc) — the conv
+        // backward k_ssd_bwd_conv consumes it (next dispatch) and re-stages
+        // the conv input grad (dx_normed) into dnm for the norm consumers
+        // (k_ssd_bwd_norm / k_ssd_bwd_gnorm). d_in gets NO gate term here:
+        // the per-head gate backward lives in
         // its own kernels (k_ssd_bwd_proj_bc → k_ssd_grad_dwa / k_ssd_grad_dba;
         // d_b_ssd_a has no x-path into d_in). The eval-logit dz staging of the
         // scalar-gate spine is gone.
-        ssd_ws[ssd_dnormed_at(t, l, k)] = d;
+        ssd_ws[ssd_xc_dxt_at(t, l, k)] = d;
         return;
     }
     let k = lane - cn;
@@ -2214,6 +2317,9 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
         loop {
             if t2 == 0u { break; }
             t2 = t2 - 1u;
+            // item-2: dnm holds the conv-backward dx_normed (pre-norm ds)
+            // after k_ssd_bwd_conv; the RAW x norm-grad factor x = a_in is
+            // UNCHANGED (rmsnorm is un-touched by item 2).
             let x = acts[uni.off_a_in + act_off(t2, l, j)];
             acc = acc + ssd_ws[ssd_dnormed_at(t2, l, j)] * x
                 * acts2[uni.off_a_inv + t2 * uni.layers + l];
@@ -2252,3 +2358,126 @@ fn k_ssd_grad_dskip(@builtin(global_invocation_id) gid: vec3<u32>) {
     g[du(ds, D_SCRATCH_OFF) + j] =
         g[du(ds, D_SCRATCH_OFF) + j] + ssd_ws[uni.ssd_off_dd + l * uni.n + j];
 }
+
+// ===================== item-2 conv kernels (wave B) ========================
+
+@compute @workgroup_size(64)
+fn k_ssd_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // item-2 causal depthwise k=4 conv on the normed x (see the LAW comment
+    // block above the ring helpers). One lane per (t, j). Dispatched per
+    // layer right after k_scan_norm (which synced cur[4] = T₀ from uni[67]
+    // on the ssd spine), BEFORE every projection/gate.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let T0 = cur[4];
+    // taps: slot 8 (n×4, ALWAYS R0) — k_decode staged every row_map row,
+    // including the conv slot, into the w staging.
+    let tc = layer_tid(l, 8u);
+    let cbase = du(tc, D_SCRATCH_OFF) + j * 4u;
+    var acc: f32 = 0.0;
+    for (var r: u32 = 0u; r < 4u; r++) {
+        // WGSL select(f, t, cond) picks t when cond is true: here cond is
+        // (t >= r) — the t-branch is the IN-CHUNK acts read, the f-branch is
+        // the cross-chunk ring read (with the below-global-0 zero rule).
+        let src = select(
+            // cond FALSE (t < r): cross-chunk ring read; global g = T0+t-r,
+            // below global 0 → 0.0 (ring is zero there by construction)
+            select(
+                ssd_ws[ssd_ring_at(l, t - r + 3u, j)],
+                0.0,
+                T0 + t < r,
+            ),
+            // cond TRUE (t >= r): in-chunk x_normed[t-r]
+            acts[uni.off_a_normed + act_off(t - r, l, j)],
+            t >= r,
+        );
+        acc = acc + w[cbase + r] * src;
+    }
+    ssd_ws[ssd_xc_dxt_at(t, l, j)] = acc;
+}
+
+@compute @workgroup_size(3u * 64u)
+fn k_ssd_ring_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // item-2 ring roll (after k_ssd_commit_layer wrote S at the chunk end):
+    //   new slot k (k = 0 oldest .. 2 newest) =
+    //     (k + T < 3) ? old_ring[k+T] : x_normed[T-3+k]
+    // for chunk length T ≥ 1 — IDENTICAL to per-token rolling (token t
+    // rolls (r0,r1,r2) ← (r1,r2,x_t); composing T of those gives the
+    // formula above). Below-global-0 zeros are automatic: h_state's ring
+    // starts all-zero at construction and only ever appends real x's.
+    let lane = lid(gid);
+    if lane >= 3u * uni.n { return; }
+    let k = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let T = uni.chunk;
+    var nv: f32;
+    if k + T < 3u {
+        nv = h_state[ssd_ring_at(l, k + T, j)];
+    } else {
+        // x_normed[(T-3+k)] is in-chunk: T-3+k < T always
+        nv = acts[uni.off_a_normed + act_off(T - 3u + k, l, j)];
+    }
+    h_state[ssd_ring_at(l, k, j)] = nv;
+}
+
+@compute @workgroup_size(64)
+fn k_ssd_bwd_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // item-2 conv INPUT grad, purely within-chunk (chunk-truncated BPTT —
+    // the engine zeroes d_hstate every step and ds_traj's initial carry is
+    // 0, so NO future dX̃ carry exists; beyond-chunk dX̃ rows = 0):
+    //   dx_normed[t][j] = Σ_{r=0..3} w_conv[j][r]·dX̃[t+r][j],  t+r < T
+    // Reads the dX̃ staging (dxc — see ssd_xc_dxt_at) written by
+    // k_ssd_bwd_dx and re-stages the pre-norm ds region (dnm) for
+    // k_ssd_bwd_norm / k_ssd_bwd_gnorm.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let tc = layer_tid(l, 8u);
+    let cbase = du(tc, D_SCRATCH_OFF) + j * 4u;
+    var acc: f32 = 0.0;
+    for (var r: u32 = 0u; r < 4u; r++) {
+        if t + r < uni.chunk {
+            acc = acc + w[cbase + r] * ssd_ws[ssd_xc_dxt_at(t + r, l, j)];
+        }
+    }
+    ssd_ws[ssd_dnormed_at(t, l, j)] = acc;
+}
+@compute @workgroup_size(64)
+fn k_ssd_grad_wconv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // item-2 conv WEIGHT grad accumulator (per-lane descending-t walk, same
+    // style as k_ssd_grad_dwa / k_ssd_bwd_gwbc):
+    //   g_wconv[j][r] = Σ_{t in-chunk} dX̃[t][j]·x_{t-r}[j]
+    // IN-CHUNK pairs only: the (t, t-r) pair with t-r < T0 belongs to the
+    // previous chunk's backward (which runs in whatever order the existing
+    // chunk walk runs) — each pair is counted exactly once globally, and NO
+    // cross-chunk carry is needed for weight grads.
+    let lane = lid(gid);
+    if lane >= 4u * uni.n { return; }
+    let j = lane / 4u;
+    let r = lane % 4u;
+    let l = cur[10];
+    let T0 = cur[4];
+    let tc = layer_tid(l, 8u);
+    let cbase = du(tc, D_SCRATCH_OFF) + j * 4u;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        if t2 >= r {
+            acc = acc + ssd_ws[ssd_xc_dxt_at(t2, l, j)]
+                * acts[uni.off_a_normed + act_off(t2 - r, l, j)];
+        }
+        // t2 < r: source is t2 - r < 0 (BEFORE the chunk start) → belongs
+        // to the PREVIOUS chunk's backward; not accumulated here.
+    }
+    g[cbase + r] = acc;
+}
+
+// ------------------------ end of deep.wgsl (wave B) ------------------------

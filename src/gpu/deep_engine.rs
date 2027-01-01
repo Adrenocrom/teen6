@@ -7,15 +7,20 @@ use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
 pub const DEEP_STORAGE_BUFFERS: u32 = 29;
-// LAW (uni budget). 66 words = 0..45 named shared/ssd scalars + 46..65 the
-// ssd workspace chain (20 live ssd words: M/G/A/a_t/B/C/X/dD/scratch/S/dY/
-// rdb/rdc/rdp/dza + ds-traj + rdx + dzss + dnm + din). The per-head wave
+// LAW (uni budget). 68 words = 0..45 named shared/ssd scalars + 46..66 the
+// ssd workspace chain (21 live ssd words: M/G/A/a_t/B/C/X/dD/scratch/S/dY/
+// rdb/rdc/rdp/dza + ds-traj + rdx + dzss + dnm + din + dxc) + 67 = the
+// item-2 T₀ mirror (cur_chunk_base). Wave B first landed a separate
+// conv-backward staging slot, then removed it: k_ssd_bwd_conv re-stages
+// dx_normed into the PRE-EXISTING dnm region (the norm consumers' input) —
+// zero new backward words, no re-association, the dispatch insert point per
+// the item-2 law. The per-head wave
 // re-uses rdp for the per-(t,l,i) da-stage and added dza; the trailing slots
 // shifted by +1 vs the scalar-gate spine. The static b_ssd buffer is RETIRED:
 // slot 4 (b_ssd_a) is a real packed tensor, so the uniform sits at binding 29
 // again. Growing further means bumping THIS
 // and the uniform min_binding_size (which derives from UNI_WORDS·4) together.
-const UNI_WORDS: usize = 66;
+const UNI_WORDS: usize = 68;
 const CUR_WORDS: usize = 16;
 const STEP_WORDS: usize = 8;
 
@@ -26,7 +31,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 76] = [
+    pub const ENTRY_POINTS: [&'static str; 80] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -100,6 +105,10 @@ impl DeepPipelines {
         "k_ssd_bwd_gwbc",
         "k_ssd_bwd_proj_x",
         "k_ssd_bwd_dx",
+        "k_ssd_bwd_conv",
+        "k_ssd_conv",
+        "k_ssd_grad_wconv",
+        "k_ssd_ring_commit",
         "k_ssd_bwd_norm",
         "k_ssd_bwd_gnorm",
         "k_ssd_grad_dskip",
@@ -286,6 +295,10 @@ pub struct DeepGpuEngine {
     pub wb_changes: u64,
     pub eval_shift_host: u32,
     pub template: DeepParams,
+    // item-2: the GLOBAL first-token index T₀ of the next engine chunk
+    // (mirrored into uni[67] for the ssd conv/carry kernels; the engine
+    // bumps it after every committed chunk).
+    cur_chunk_base: u64,
     bind_group: wgpu::BindGroup,
     bind_group_swap: wgpu::BindGroup,
     rng_pipe: RngPipeline,
@@ -298,8 +311,11 @@ pub struct DeepGpuEngine {
 }
 
 pub fn state_words_per_layer(spd: bool, n: usize, p: usize) -> usize {
+    // LAW (ssd state row, item 2): the per-layer state row is
+    // [S (p·n), ring (3·n)] — the last three normed inputs ride the row
+    // (savefile::deep_state_words mirrors this). Non-ssd spines stay n.
     if spd {
-        p * n
+        p * n + 3 * n
     } else {
         n
     }
@@ -420,9 +436,10 @@ impl DeepGpuEngine {
         let sw = self.state_words() as u32;
         u[43] = if self.ssd { p } else { 0 };
         u[44] = sw;
-        // u[45]: layer_tensors stride (6 on 26/27, 8 on 28 — slot 4 is the
-        // b_ssd_a bias tensor, a real 1·p R0 entry on the per-head map).
-        u[45] = if self.ssd { 8 } else { 6 };
+        // u[45]: layer_tensors stride (6 on 26/27, 9 on 28 — slot 4 is the
+        // b_ssd_a bias tensor and slot 8 the item-2 w_conv tap tensor on the
+        // stride-9 per-head map).
+        u[45] = if self.ssd { 9 } else { 6 };
         if self.ssd {
             let cc = c * c;
             let clp = c * l * p;
@@ -461,6 +478,15 @@ impl DeepGpuEngine {
             u[63] = u[62] + cln;                       // dzss
             u[64] = u[63] + 2 * c * l;                 // dnm
             u[65] = u[64] + cln;                       // din
+            // item-2 conv staging (wave B): x̃ cache (u[66], dxc) — c·l·n
+            // words, written by k_ssd_conv and read by the projections,
+            // gate, weight-grad accumulators and k_ssd_bwd_conv.
+            u[66] = u[65] + cln;                       // dxc (cln)
+            // item-2 (wave B): T₀ global-first-token mirror of the chunk
+            // (the engine keeps cur[4] — the ssd chunk-base slot — synced
+            // from this value; k_ssd_conv's ring reads and
+            // k_ssd_grad_wconv's pair-count bookkeeping index with it).
+            u[67] = self.cur_chunk_base as u32;
         }
         u
     }
@@ -541,7 +567,7 @@ impl DeepGpuEngine {
                 }
             }
         }
-        let mut layer_tensors = Vec::with_capacity(layers * 8);
+        let mut layer_tensors = Vec::with_capacity(layers * 9);
         for ids in &layout.layer_tensors {
             for &id in ids {
                 layer_tensors.push(id as u32);
@@ -611,13 +637,16 @@ impl DeepGpuEngine {
             let cc = chunk * chunk;
             let clp = chunk * layers * p;
             let cln = chunk * layers * n;
-            // G(c²) + A_t(c) + a_t/B/C(clp·3) + X(cln) + dD(ln) + scr + 
+            // ssd workspace (deep_driver pregate mirrors this budget): G(c²)
+            // + A_t(c) + a_t/B/C(clp·3) + X(cln) + dD(ln) + scr + 
             // S(clp·n) + dY(cln) + rdb/rdc/rdp/dza(clp·4) + ds(clp·n) +
-            // rdx(cln) + dzss(2cl) + dnm(cln) + din(cln) — the recompute-per-
-            // head law (no M staging at all).
+            // rdx(cln) + dzss(2cl) + dnm(cln) + din(cln) + dxc the item-2 x̃
+            // staging (cln) — the recompute-per-head law (no M staging at all;
+            // the conv backward re-stages into dnm, so dxc is the one new
+            // cln region).
             cc + chunk
                 + clp * 7
-                + cln * 5
+                + cln * 6
                 + chunk * layers * 2
                 + layers * n
                 + (p * n + n + 3 * p + 2)
@@ -767,6 +796,10 @@ impl DeepGpuEngine {
             wb_changes: exec.wb_changes,
             eval_shift_host: exec.eval_shift,
             template: deep.clone(),
+            // item-2: the rings' global token count at construction = the
+            // total tokens the checkpoint has consumed (exec.n_tokens); a
+            // resume continues the taps at the right global index.
+            cur_chunk_base: exec.n_tokens,
             bind_group: bind_group_bg,
             bind_group_swap,
             rng_pipe,
@@ -840,7 +873,17 @@ impl DeepGpuEngine {
         self.stream_pos = self.rng.true_draws();
         self.wb_writes += self.param_count;
         self.pending_ces = Some(outs[0].iter().map(|&w| f32::from_bits(w)).collect());
+        let committed_c = self.deferred_c;
         self.deferred_c = 0;
+        // item-2 (wave B): the ssd rings just consumed this chunk's c = 
+        // deferred_c tokens (k_ssd_ring_commit rolled them at every layer
+        // inside the pass) — the rings' GLOBAL chunk base advances by the
+        // CHUNK LENGTH T (c; the final partial chunk is smaller than
+        // self.chunk). consume fires exactly once per committed chunk (a
+        // step_chunk whose pass failed leaves deferred_c == 0: no bump).
+        if self.ssd {
+            self.cur_chunk_base += committed_c as u64;
+        }
     }
 
     pub fn sync_rng_bookkeeping(&mut self) {
@@ -1173,6 +1216,11 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_scan_embed", c_u * n, 64);
             for _ in 0..self.layers {
                 self.pipes.dispatch(&mut pass, bg0, "k_scan_norm", c_u, 64);
+                // item-2 conv (x̃ staging) must precede every projection/gate
+                // read of it; k_scan_norm also synced cur[4] (= uni T₀) for
+                // this layer's ring read.
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_conv", c_u * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_proj_bc", c_u * p, 64);
                 self.pipes
@@ -1202,6 +1250,12 @@ impl DeepGpuEngine {
                 // k_ssd_y recomputes the per-head running products by
                 // multiplication (no M staging — the recompute-per-head law)
                 self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
+                // LAW (commit timing, item 2): NO commit here — h_state's S
+                // (S₀) is read by this chunk's BACKWARD (k_ssd_bwd_rowsums's
+                // t=0 s_prev) and the chunk-end S + ring roll are committed
+                // at the END of each layer's BACKWARD (k_ssd_commit_layer +
+                // k_ssd_ring_commit below); the next chunk's k_ssd_conv then
+                // reads the committed ring with its bumped T₀.
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
             }
@@ -1253,14 +1307,33 @@ impl DeepGpuEngine {
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n * n + n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", c_u * n + n, 64);
+                // item-2 conv backward (chunk-truncated BPTT — d_hstate is
+                // zeroed every chunk step, ds_traj's carry starts at 0, so
+                // NO future dX̃ carry exists and the conv backward is purely
+                // within-chunk): k_ssd_bwd_conv maps dX̃ (dxc) → dx_normed
+                // (rds staging), then k_ssd_bwd_norm consumes ds. Insert
+                // point per the item-2 law: BETWEEN contributor staging
+                // (bwd_dx) and the norm consumer.
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_conv", c_u * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", c_u * 64, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_gnorm", 2 * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_grad_dskip", n, 64);
+                // k_ssd_commit_layer's lanes keep their dispatch budget (the
+                // ring commit kernel k_ssd_ring_commit rolls the ring below).
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_commit_layer", pn, 64);
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_ring_commit", 3u32 * n, 192);
+                // item-2 weight grad: per-(j,r) accumulator, lanes 4n,
+                // staged in the same reverse-walk as the other grad
+                // kernels — LAST in the layer's backward chain before the
+                // layer-next counter (reads dxc + the raw normed x cache).
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_ssd_grad_wconv", 4u32 * n, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_layer_bwd_next", 1, 1);
             }
@@ -1381,6 +1454,11 @@ impl DeepGpuEngine {
         exec.e_state_ema = self.e_state_ema;
         exec.wb_writes = self.wb_writes;
         exec.wb_changes = self.wb_changes;
+        // item-2 (note): the ring's global position rides h_state's ring
+        // region; a LATER engine construction (resume/next session) derives
+        // its T₀ from exec.n_tokens — the exact count of tokens the rings
+        // have consumed — so no Exec field was needed (model.rs is wave-A
+        // owned).
         let params = Params {
             nh: self.n,
             slab: self.layout.slab,

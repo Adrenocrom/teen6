@@ -149,6 +149,12 @@ pub struct DeepLayer {
     /// Per-head gate bias (fp16 codes; p = dstate entries on ssd layers,
     /// empty on recurrent/scan): b_ssd_a[i] = logit of exp(-dt_i) at init.
     pub b_ssd_a: Vec<u16>,
+    /// Causal depthwise k=4 conv taps (item 2): n×4, ALWAYS Rung::R0 — fp16
+    /// codes are exact at 1.0/0.0 while i8/trit rungs derive per-slab alphas
+    /// from the data and cannot represent the identity (1,0,0,0) exactly
+    /// (same always-R0 rule as w_out). ssd-only; empty 0×0 placeholders off
+    /// the ssd spine. Identity-init taps, zero seed-stream draws.
+    pub w_conv: WTensor,
 }
 
 #[derive(Clone)]
@@ -187,13 +193,22 @@ pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
     let p = p as u128;
     // LAW (ssd parameter count). Per layer: w_ssd_x n² + w_ssd_b p·n +
     // w_ssd_c p·n + w_ssd_a p·n (p rows, one per dstate head — the per-head
-    // gate) + b_ssd_a p + b n + norm_g n + d_skip n = n² + 3·n·p + 3·n + p.
+    // gate) + b_ssd_a p + b n + norm_g n + d_skip n + w_conv 4·n (the item-2
+    // causal depthwise k=4 conv: n rows of 4 taps, always R0) =
+    // n² + 3·n·p + 7·n + p.
     // Shared: embed 256·n + out_norm_g n + w_out 256·n + b_out 256.
-    // P_ssd = L·(n² + 3·n·p + 3·n + p) + 513·n + 256. (+L·p vs the old 4·L·n
-    // = L·(2np + 4n): +L·n·p from w_ssd_a + p, from b_ssd_a, −4L·n + 3L·n.)
+    // P_ssd = L·(n² + 3·n·p + 7·n + p) + 513·n + 256. (+L·4n for w_conv on
+    // top of the item-1 formula L·(n² + 3np + 3n + p); the item-1 step was
+    // +L·(n·(p−1) + p) vs the old scalar-gate spine 4·L·n.)
     // The scalar-gate layout of the pre-2027-01-02 spine (w_ssd_a 1×n, no
     // b_ssd_a) is a DIFFERENT formula: old section-28 payloads fail the new
     // clen law by construction — that is the memo-item-1 format break.
+    // This w_conv term is the memo-item-2 format break ON TOP of it: an old
+    // (item-1-era) s28 payload now ALSO fails the state-payload length law
+    // (state words grew from p·n to p·n + 3·n; the S/h read fires
+    // SaveError::StatePayload before the parse ends) and its per-layer tensor
+    // stream is one tensor short (SaveError::Truncated/Range at the w_conv
+    // read). No new spine identifier: old s26/s27 files are untouched.
     // GPU law (2027-01-01 slot-4 fix): the layout's Adam lane universe EQUALS
     // this law — the per-head bias is a REAL packed R0 tensor (slot 4, 1·p
     // codes like d_skip), so its +p lanes are counted; the resume sidecar
@@ -201,6 +216,7 @@ pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
     // 0-word placeholder dropped L·p lanes → "moments 9456·9456 != 9464").
     let per_layer = (n.checked_mul(n))
         .and_then(|v| v.checked_add(3usize as u128 * p.checked_mul(n)?))
+        .and_then(|v| v.checked_add(4usize as u128 * n))
         .and_then(|v| v.checked_add(3 * n))
         .and_then(|v| v.checked_add(p));
     let pc = per_layer
@@ -275,6 +291,7 @@ impl DeepLayer {
             w_ssd_a: WTensor::new(0, 0, slab, rung),
             d_skip: Vec::new(),
             b_ssd_a: Vec::new(),
+            w_conv: WTensor::new(0, 0, slab, rung),
         }
     }
 
@@ -305,6 +322,20 @@ impl DeepLayer {
             .map(|&dt| crate::matter::f16_code(ssd_gate_bias(dt)))
             .collect();
         ladder.clear();
+        // LAW (conv tap init, item 2). w_conv is n×4 and ALWAYS Rung::R0
+        // (fp16 codes are exact at 1.0/0.0; i8/trit rungs would break the
+        // identity — same always-R0 rule as w_out). The identity
+        // initialization quantizes row j = [1, 0, 0, 0] DIRECTLY
+        // (t.quantize_row), consuming NO seed-stream draws — unlike the
+        // w_ssd_a zero-rows shift above (which was forced by the row count),
+        // the draw order of every tensor seeded after it is UNCHANGED vs the
+        // pre-conv spine. At init the whole model is therefore bit-equal to
+        // the pre-conv model: x̃ ≡ x (single live tap = 1.0 exactly, ring
+        // zeros) under the same arithmetic op order as ssd_block_step.
+        let mut w_conv = WTensor::new(nh, 4, slab, Rung::R0);
+        for j in 0..nh {
+            w_conv.quantize_row(j, &[1.0, 0.0, 0.0, 0.0]);
+        }
         Self {
             w_in_c: WTensor::new(0, 0, slab, rung),
             w_in_g: WTensor::new(0, 0, slab, rung),
@@ -318,6 +349,7 @@ impl DeepLayer {
             w_ssd_a,
             d_skip: vec![crate::matter::f16_code(1.0); nh],
             b_ssd_a,
+            w_conv,
         }
     }
 }

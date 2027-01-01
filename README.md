@@ -586,10 +586,30 @@ The source documents its behavior as law-comments; `tests/` pins them.
     the ssd reads in the shared kernels; the other two — u[44] (per-layer
     state words, read by `k_zero`) and u[45] (the layer-tensor stride, read
     by `layer_tid`) — are written and read on every spine.
+    Wave B (item-2 conv) grew the ssd branch to 68 words (UNI_WORDS):
+    0..45 named + u[46..66] the ssd workspace chain (+u[66] = the x̃
+    staging c·l·n) + u[67] = the item-2 global-token chunk-base mirror for
+    the conv ring/roll reads; the same bump moves `UNI_WORDS` and the
+    uniform `min_binding_size` together (they did).
     Growing past the pad budget means bumping `UNI_WORDS` and the uniform
     `min_binding_size` together; the dead `state_words`/`adam_fmt`/
     `adam_qblock`/`scan` fields and the 4·n scratch slots were removed in the
     post-review cleanup.
+11. **s28 conv law.** Every ssd block applies a causal depthwise k=4 conv on
+    the normed input x before B/C/X/a: x̃_t[j] = Σ_{r=0..3} w_conv[j][r]·
+    x_{t-r}[j]; taps w_conv (n×4, always R0 fp16) train via Adam, init =
+    identity codes [1,0,0,0] with zero seed-stream draws (model bit-equal to
+    pre-conv at init). The last three normed inputs ride the per-layer state
+    row (ssd state words = dstate·nh + 3·nh, ring rolls per token/chunk with
+    identical global-token semantics). P_ssd = L·(n² + 3·n·p + 7·n + p) +
+    513·n + 256; old s28 savefiles refuse by the clen + state-payload laws
+    (retrain required; s26/s27 unaffected). GPU wave-B: the four
+    x-consumers stage k_ssd_conv's x̃ at uni[66] (dxc) and never the raw
+    normed cache; the backward maps dX̃ → dx_normed purely within-chunk
+    (truncated BPTT — d_hstate is zeroed per step), weight grads pair
+    in-chunk (t, t−r) only; the conv and its ring/roll use ZERO seed-stream
+    draws — state-ring quantization rides the per-user-word draw law
+    (rng_state_base words that already existed, now +3·n longer).
 
 ### Deep-stack contract
 

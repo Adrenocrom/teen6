@@ -248,18 +248,21 @@ fn gpu_ssd_q8_int8_state_smoke() {
     assert_eq!(e.state, StateMatter::Int8Sr);
     // the int8 state payload: words + ceil(words/64) per layer (ONE code byte
     // per state word plus one e4m3 scale byte per 64-word slab — the
-    // k_state_wb int8 arm / state_len driver formula)
+    // k_state_wb int8 arm / state_len driver formula). item 2: the ssd state
+    // row is [S (p·n), ring (3·n)] → words = p·n + 3·n (at (p=4, n=16):
+    // 64 + 48 = 112 words → 112 + ceil(112/64) = 114 bytes).
     let p_dim = p.deep.dstate;
     let n = p.deep.nh;
-    let words = p_dim * n;
+    let words = p_dim * n + 3 * n;
     let expect = words + words.div_ceil(64);
     for l in 0..p.deep.layers {
         assert_eq!(
             e.h_q_layers[l].len(),
             expect,
-            "int8 state payload length law (per-head words)"
+            "int8 state payload length law ([S, ring] words)"
         );
     }
+    assert_eq!(expect, 114, "hand-pinned int8 payload at (4, 16): 112 words");
     // a warm generate over the saved model must be finites-only (host)
     let prompt = b"th";
     let out = teen6::gen::deep_generate_warm(
@@ -308,6 +311,11 @@ fn gpu_ssd_state_commits_match_the_host_mirror() {
         states = s2;
     }
     for (gl, hl) in e.h_layers.iter().zip(states.iter()) {
+        assert_eq!(
+            gl.len(),
+            hl.len(),
+            "GPU committed state row == host mirror row ([S, ring] both)"
+        );
         let mut max_dev = 0.0f32;
         for (gv, hv) in gl.iter().zip(hl.iter()) {
             max_dev = max_dev.max((gv - hv).abs());
