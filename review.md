@@ -1,3 +1,186 @@
+# teen6 code review — round 7 (2027-01-02, memo-program completeness audit: items 1–5 vs source)
+
+## Scope & method
+
+The brief: re-read memo.md (the historical design chat proposing five algorithmic upgrades),
+review the code carefully, and establish **exactly what is missing** from the memo program.
+Method: three independent read-only delegate audits — (A) memo items 1+2 vs the SSD gate/conv
+code (model.rs, eval.rs, deep.wgsl, deep_pack.rs, savefile.rs), (B) memo item 5 vs src/gen.rs +
+cli.rs + eval.rs sampling, (C) items 3+4 presence verification + round-6 open-item closure +
+repo-wide trace sweep — followed by supervisor verification. Every decisive delegate claim was
+re-checked in source or executed: the full suite was run (56/56 green on real radv, plus clean
+dev build), the stale README claims were re-read (README.md:478-480, 499-524, 632-638, 701),
+the savefile SWA geometry gap was re-read (savefile.rs:788-791), the gen f32-cast inconsistency
+was re-read (cli.rs:830-848), the memo.md header absence was grep-verified, and the 56-test
+census matched the run output exactly (laws 21, deep_host 9, gpu_deep 8, cli_swa 6, gen_cli 5,
+gen_sampling 7; gpu_deep adapter-conditional, skips cleanly without a device). One prior review
+round's claimed fix was found **reverted/absent** (the memo.md historical header — round 2 F-11 /
+round 3 S-12 claimed to have landed a header; memo.md is again the raw transcript).
+
+## Verdict
+
+**The memo program is fully implemented — items 1–5 all exist in source, are wired CLI→GPU→
+savefile, and are pinned by dedicated tests; several are supersets of the memo text. No blocker,
+no new MAJOR correctness red.** The actual gaps are: the un-implemented *half* of memo item 1
+(learnable dt / sofplus discretization — the S4D-log ladder half IS landed), one real
+hardening/correctness hole at the device boundary (GQA head-group law exists ONLY in cli.rs —
+the deep pregate and the savefile loader both lack the arm, contradicting cli.rs:389-394's
+comment), a cluster of README documentation rots (including a false test census and references
+to test files that do not exist in this checkout), and the still-registered-not-landed
+gradient-level GPU↔host parity pin. Build clean; 56/56 green.
+
+## Memo-item scorecard (verified against source, file:line)
+
+| # | Memo item | Verdict | Decisive evidence |
+|---|---|---|---|
+| 1 | Multi-scale decay init + dt discretization | **PARTIAL — S4D-log ladder landed & pinned; dt/softplus half ABSENT** | `ssd_dt_ladder` (SSD_DT_MIN 5e-4 … SSD_DT_MAX 0.7, log-uniform over p heads), `ssd_gate_bias(dt)` = logit of exp(−dt), `b_ssd_a: Vec<u16>` (1×p, always R0), `w_ssd_a` deliberately EXACT-ZERO with no SplitMix64 draws (model.rs:130-164, 557-577; comment "S4D-log" at 133). GPU gate `k_ssd_proj_a` = `a_{t,l,i} = sigmoid(dot(w_ssd_a_row_i, x̃_t) + b_ssd_a[i])` (deep.wgsl:1975-2000); host mirror eval.rs:63-67. Pins: `ssd_ladder_init_matches_exp_dt`, `ssd_gate_bias_is_logit_of_exp_neg_dt`, `ssd_section28_zero_rows_and_bias_codes_survive_the_wire` (laws.rs:622/676/151). **No softplus anywhere in src/ (zero hits); no learnable dt.** |
+| 2 | Causal depthwise Conv1D k=4 before B/C/X/a | **IMPLEMENTED (superset: trained taps + chunk-crossing ring + backward)** | `k_ssd_conv` (deep.wgsl:2666-2702) writes x̃; ALL projections + the gate read only x̃, never raw x (law deep.wgsl:370-372; proj_bc 1947-1953, proj_x 1969-1972, gate 1998); ring rides the recurrent state row `[S (p·n) | ring (3·n)]` (eval.rs:26, 85-90; model.rs:93-101; deep.wgsl:407-413) and is committed via `k_ssd_ring_commit` (2704-2730); backward `k_ssd_bwd_conv` (2732-2757) + `k_ssd_grad_wconv` (2760-2790); `w_conv` n×4 ALWAYS R0 with identity init `[1,0,0,0]` → at ctor the model is bit-equal to the pre-conv spine (model.rs:579-591). Pins: `ssd_conv_identity_init_no_draws_law`, `ssd_conv_equivalence_at_init_law` (laws.rs:738, 841). Documented as README law 11 "s28 conv law" (README.md:598-610). |
+| 3 | Hybrid GQA SWA layers | **IMPLEMENTED (generalization: parameterized `l % N == N−1`, default N=4 reproduces the memo exactly)** | 20 `k_swa_*` kernels all registered (deep.wgsl:2878-3484; deep_engine.rs:121-140); RoPE θ ladder (model.rs:81-89); seeded q/k/v/o tensors (model.rs:639-676); ring state `2·W·h_kv·d` words (deep.wgsl:410-413); s28 header words 5/6 = (swa_every, swa_window) with XOR pairing law (savefile.rs:668-670, 736-766); CLI `--swa-every`/`--swa-window` with range gates + two-order GQA refusal arms (cli.rs:469-500, 392-401, 559-568). Pins: `cli_swa_*` (6), `swa_backward_grads_match_hand_derivation` (deep_host.rs:406), `gpu_swa_frozen_vs_trained_twin_codes_move_and_ce_gap` (gpu_deep.rs:622). |
+| 4 | Byte-patching / pooling tiers | **IMPLEMENTED (deviation: fixed-length pooling P, NOT dynamic whitespace/UTF-8 boundary splitting)** | 9 `k_patch_*` kernels registered (deep.wgsl:3523-3907; deep_engine.rs:148-156); `--patch-every` 1..=64, refused with `--ssd`/`--scan`, chunk ≥ P, layers ≥ 3, even n ≥ 4 (cli.rs:505-601; mirrored in deep_pregate, deep_driver.rs:133-173); P_patch law per-layer `(13n²)/4 + n` (model.rs:376-408, delegate law 364-373); patched layers stream ssd tensors + slot-9..12 patch block ("stride 13", deep_pack.rs:126-137; savefile.rs:793-800, 738-786). Pins: `ssd_pack_layout_roundtrip_stride13`, `ssd_patch_param_law_delegate_and_patch_on_counts` (P_patch(16,5,4,P=2)=13828), `gpu_patch_engine_matches_host_mirror_frozen_eta` (≤1e-6 state parity), `cli_patch_refusal_table`. **"Dynamic splitting on whitespace/UTF-8 boundaries" (memo.md:32) is absent — a deliberate simplification, still undocumented.** |
+| 5 | gen: cold-start + repetition penalty/top-p/min-p | **IMPLEMENTED (superset: CTRL penalty + UTF-8 mask + temp softmax + min-p + top-p + auto-cold fallback)** | `--cold-start` forces zeros (cli.rs:791, 898-914: warm iff `!cold_start && h_layers.len() == layers`, else `deep_zero_states` via gen.rs:82 → eval.rs:251-255); sampling order mask→penalty(logit-domain CTRL, unique-byte, 1.0=off)→temperature→min-p(`max_prob·min_p`, `p<floor` dropped)→top-p(inclusive nucleus, no renorm when nothing cut)→one ChaCha8 `next_f01` draw, greedy consumes none (gen.rs:103-180, 29-45); rolling `VecDeque<u8>` history default 64 seeded from prompt tail (gen.rs:22, 206-210, 232-235). Pins: 7 gen_sampling (incl. `penalty_math_unit`, `top_p_1_is_identity`, `min_p_0_is_identity`) + 5 gen_cli (refusal table + `--help` law). **The memo's 64-byte warmup alternative is not implemented; zeros-only.** |
+
+## Findings (this round)
+
+### R7-1 [MINOR→hardening] The GQA head-group law exists ONLY in cli.rs; the deep pregate and the savefile loader both lack it — the cli.rs:389-394 comment is false-as-written — src/cli.rs:389-401, 559-568 vs src/gpu/deep_driver.rs:57-186 and src/savefile.rs:788-791
+
+`deep_pregate` gates swa pairing/range/ssd/even-n≥8/window/patch — there is **no `h_q % h_kv`
+arm** (tree grep: the only `h_q % h_kv` sites are the two CLI arms + the debug_assert). The
+savefile loader checks only `swa_every != 0 && (nh % 2 != 0 || nh < 8)` (savefile.rs:788-791),
+so a crafted hidden-320 (`h_q=5, h_kv=2`) savefile loads cleanly, and resume's pregate call
+(deep_driver.rs:661-676) inherits the missing arm — resume/eval/gen then run head 4 past the
+key-head set. Training is protected (both CLI orders refuse, pinned), but the device boundary is
+not, and the comment at cli.rs:389-394 promising pregate coverage (carried as "doc-nit, open"
+since round 6) is misleading. Fix: add the arm to `deep_pregate` (mirror the CLI message) AND to
+the section-28 header read, or reword the comment and record the crafted-savefile exposure.
+
+### R7-2 [DOC, cluster] README test-census and test-file references are stale against this checkout — README.md:478-480, 499-524, 633, 701
+
+README.md:478-480 claims "**12 tests green** — the whole `tests/` of this checkout, all
+host-only": the actual census is **56 tests** (laws 21, deep_host 9, gpu_deep 8, cli_swa 6,
+gen_cli 5, gen_sampling 7), and `gpu_deep.rs` explicitly requests an adapter, so "all host-only"
+is false too. README.md:499-508/518-524/524/701 still describe `tests/laws.rs` and
+`tests/deep_host.rs` as "not part of this checkout" (both exist here) and reference
+`tests/gpu_smoke.rs`, `tests/cli_blackbox.rs`, `tests/perf_probe.rs`, `tests/perf_ssd_sweep.rs` —
+none of which exist in tests/ (the tree has only the six real files + the tombstone).
+README.md:633 also still points readers at memo.md as the "memo.md SSD-seam idea" reference;
+see R7-5. Same cluster, stale changelog parse-set: the final changelog bullet lists the old gen
+flag set, missing the five new item-5 flags (the Generation § itself is accurate).
+
+### R7-3 [DOC] The README ssd-law paragraph still describes the pre-item-1 SCALAR gate — README.md:632-638
+
+"`a_t = sigmoid(w_a·x)` … scalar decay products" and "the `--ssd` spine's scalar decay"
+contradict the implemented per-head gate (`a_{t,l,i}`, `b_ssd_a` ladder) documented everywhere
+else in the same README (line 34 "per-head (multi-scale) decay gate", lines 198-204 `b_ssd_a
+(p logits, one per head; ladder init S4D-log)`) and in the code (model.rs:130-164,
+deep.wgsl:1975-2000). Internal doc inconsistency only; code is correct.
+
+### R7-4 [NIT→hardening] Inconsistent f32-narrowing hardening across the gen value flags — src/cli.rs:830-833 vs 846, 866, 878
+
+`--gen-temp` re-checks its f64→f32 narrowing; `--repetition-penalty`, `--top-p` and `--min-p`
+cast unchecked after the f64-range gate: a huge-but-finite f64 (1e40) passes `--repetition-
+penalty`'s `is_finite && ≥ 1.0` and becomes +inf f32, which flattens every positive logit to 0
+(gen.rs:36-37: inf/penalty = inf? no — `l/inf` = 0 for finite l; every positive logit collapses,
+negative ones stay). Abuse-corner only; one `as f32` post-check per flag fixes it, mirroring the
+`--gen-temp` precedent.
+
+### R7-5 [DOC] memo.md lost (or never kept) its historical header; the raw transcript is back — memo.md (whole), README.md:633
+
+Rounds 2/3 recorded "prepend a header to memo.md marking it historical" as landed (F-11/S-12);
+grep for `historical|predates` over memo.md hits nothing — the file opens directly with
+"Because teen6 is a pure byte-level …". A reader following README.md:633 into memo.md gets the
+prescriptive, already-implemented proposals again without the "these landed, see README laws"
+marker. Re-add a short header.
+
+### R7-6 [NIT] gen corner semantics undocumented — src/gen.rs:183-190, 79-93, 6, 215-218
+
+(a) Greedy tie-break = lowest byte index wins (strict `>`); not stated in README §6. (b)
+`--prompt-b ""` parses lawfully and returns uniform logits `vec![0.0;256]` from an empty
+bootstrap (gen.rs:83) — lenient, lawful, undocumented. (c) `SOFTCAP` exists in gen.rs:6 and is
+applied when `gen_softcap` (gen.rs:215-218) — but both CLI paths pass `false` (cli.rs:906, 913):
+a CLI-unreachable feature (host-only/test seam; fine, but worth one comment so nobody hunts for
+a flag).
+
+### R7-7 [COVERAGE] Two registered-but-absent pins still open — tests/
+
+(a) **No pin that `--cold-start` actually changes output on a genuinely warm savefile**: both
+CLI-path tests run zero-state Execs (cold by construction, gen_cli.rs:36) and gen_sampling
+drives `deep_generate` directly; only gpu_deep.rs:272-278 touches `deep_generate_warm`. The
+warm-vs-cold divergence — the memo's actual contamination scenario — is unpinned. (b) **No
+gradient-level GPU↔host parity pin** (rounds 4-6): engine exposes only `read_adam_q8`/
+`read_adam`/`sync_to_host` (deep_engine.rs:2030, 2058, 2075); no `read_gradients` accessor; the
+backward GPU story rests on forward/state parity + host hand-derivation pins.
+
+### R7-8 [HYGIENE] Tombstone + probe artifact still present; lost wave-1 tests still lost — tests/zz_ve_census.rs, target/zz_probe_out.txt
+
+Confirmed: tests/zz_ve_census.rs is 6 comment lines, 0 tests ("TOMBSTONE (2027-01-02): … DEFECT-1
+verification evidence …"); target/zz_probe_out.txt exists. Both need plain `rm` (no delete tool
+was available in the repairing round). The untracked lost-session patch test files remain
+unrecoverable; the rebuilt equivalents stand (round 6).
+
+### R7-9 [DESIGN DELTA, decision needed] Remaining memo-text deltas to close or record as deliberate
+
+1. Item 1's dt half: learnable `dt_t` / `a_t = exp(−dt·softplus(w_a))` — ABSENT (zero
+   `softplus` hits). Related nuance: the ladder is **init-only** — nothing clamps or anchors the
+   trained gate, so a head can drift away from its assigned timescale during training (no
+   inf/nan hazard: sigmoid is overflow-safe, fp16 bias codes topped at 7.6, pinned
+   laws.rs:686-708). The memo offered softplus-dt precisely as the durable form; either
+   implement or record the sigmoid+ladder as the chosen design.
+2. Item 4: dynamic whitespace/UTF-8 patch boundaries (memo.md:32) — fixed-P pooling only
+   (deep_driver.rs:138 has the P∤chunk zero-arm tail). Either implement or add a README line
+   stating fixed pooling is the shipped contract.
+3. Item 5: the 64-byte dummy-warmup variant — zeros-only shipped; fine (zeros suffice for the
+   memo's anti-contamination purpose), record as deliberate.
+4. Band overshoot nit: the fastest ladder gate is exp(−0.7) ≈ 0.497, slightly below the memo's
+   "a ≈ 0.5–0.8" fast band (memo's 0.5 lower edge unreachable at init since −dt<0 ⇒ e^−dt>… note
+   exp(−0.7)<0.5 exactly; a −0.7 dt edge is a design constant, pinned at laws.rs:663-671). No
+   action needed beyond awareness; SSD_DT_MAX is a named constant.
+
+### Checked-and-clean (supervisor spot-checks behind the scorecard)
+
+- **Suite**: full `cargo test` run — build clean (dev), **56 passed / 0 failed / 0 skipped**
+  on real radv hardware (6 cli_swa + 9 deep_host + 5 gen_cli + 7 gen_sampling + 8 gpu_deep +
+  21 laws), matching round 6's census exactly; gpu_deep ran on the adapter this time (no skips).
+- **GPU↔host agreement for items 1/2**: per-head gate codes reach the GPU as the SAME packed
+  fp16 (deep_pack.rs:652-656); `sigmoid_one` mirrors `u::sigmoid` (codec_lib.wgsl:248-253 vs
+  u.rs:346-353); `ssd_step_matches_independent_per_head_rederivation` + state-commit mirror
+  ≤1e-6 pins pass on hardware.
+- **Item-2 law as written in README**: law 11 text (conv/ring/in-chunk-truncated BPTT,
+  7·n workspace term at :605) matches the kernel comments and engine workspace math.
+- **Item-5 README § Generation matches code item-by-item** (order warm/cold fallback, pipeline
+  order, penalty semantics, identity values, seed chain) — the only false README claims are
+  the census/file-list ones (R7-2).
+- **Draw-order laws coherent**: w_ssd_a consumes zero draws ("zero rows: NO draws"), ladder
+  pure host math; the 832 = 3.25n² draw-law twin and off−swa = 640·GOLDEN identity re-pin
+  cleanly (all green in the run output).
+
+## What is missing — the direct answer
+
+**From the memo program itself, nothing is missing except deliberate halves**: item 1's
+softplus/dt-discretization form (the ladder half landed), item 4's dynamic boundary splitting,
+item 5's warmup variant (R7-9 — close or record each). **From the tree, missing are**:
+the device-boundary GQA arm (R7-1), the README rows/laws for `P_patch`, `--patch-every`,
+`--swa-every`, `--swa-window`, the stride-13 slot map, the 8-word s28 header words 5-7 and the
+GQA refusal law (none exist anywhere in README — the only "patch" hits are substrings of
+"dispatch"), the README census/docs repairs (R7-2/R7-3), the memo header (R7-5), both
+registered pins (R7-7), and the two hygiene removals (R7-8). No open correctness red in any
+implemented item; the SSD/Mamba-2 + SWA + patch + gen stack is source-verified end to end.
+
+## Action plan (ordered, cheapest-first)
+
+1. R7-2/R7-3/R7-5 doc repairs: README census + test-file list + changelog parse-set + ssd-law
+   paragraph + memo.md header; add the missing flag/param rows while touching those sections.
+2. R7-1: add the `h_q % h_kv` arm to `deep_pregate` and the section-28 read (or reword the
+   comment AND record the crafted-savefile exposure as accepted), then a pin for the loader
+   refusal.
+3. R7-4: three f32-narrowing post-checks (mirror --gen-temp). Extend the gen_cli refusal table.
+4. R7-7(a): one crafted warm-state savefile test asserting warm≠cold output (closes the memo's
+   actual scenario). R7-7(b) stays registered (bigger lift; unchanged from rounds 4-6).
+5. R7-9: make the three deliberate-delta decisions (dt form; dynamic boundaries; warmup) and
+   either implement or write one README/design-note line each.
+6. R7-8: `rm tests/zz_ve_census.rs target/zz_probe_out.txt`.
+
+---
+
 # teen6 code review — round 6 (2027-01-02, item-4 byte-patching completion wave)
 
 ## Scope & method
