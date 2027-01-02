@@ -120,6 +120,25 @@ pub(crate) fn deep_pregate(
                 crate::model::SWA_WINDOW_MAX
             )));
         }
+        // item-3 (round-7 R7-1): the GQA head-group law at the device
+        // boundary. The CLI arms (the --hidden block gate and the post-parse
+        // consistency arm) cover both flag orders; the resume path does NOT
+        // go through cli.rs — it loads the savefile and calls THIS gate
+        // (both deep_pregate call sites) — so the law lives here too: the
+        // host mirror and the WGSL kernels map query -> key head by
+        // kvh = h / (h_q / h_kv) (integer division), which only covers every
+        // query head when h_q % h_kv == 0 (the first broken width is
+        // n = 320: d 64, h_kv 2, h_q 5). Refusal message mirrors the CLI
+        // arms verbatim (geometry named) — same exit-1 class as the
+        // neighboring arms (TrainFail::Usage).
+        if nh % 64 == 0 && nh / 64 >= 4 {
+            let (dd, h_kv, h_q) = crate::model::swa_geom(nh);
+            if h_q % h_kv != 0 {
+                return Err(TrainFail::Usage(format!(
+                    "train: --swa-every with --hidden {nh}: the derived GQA geometry (d {dd}, h_kv {h_kv}, h_q {h_q}) has h_q % h_kv != 0 (head-group integrity: the query->key-head map kvh = h/(h_q/h_kv) of eval::swa_block_step and the WGSL kernels does not cover every query head); refuse — no lawful h_kv exists for h_q {h_q} under the h_kv ≤ 2 law (swa_hkv_for)"
+                )));
+            }
+        }
     }
     if swa_window != 0 && swa_every == 0 {
         return Err(TrainFail::Usage(

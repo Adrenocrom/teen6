@@ -157,6 +157,50 @@ fn gen_refuses_out_of_range_values() {
     }
 }
 
+// (c3) round-7 R7-4: the f32-narrowing post-cast check. --repetition-penalty
+// 1e40 passes the f64 gate (finite, ≥ 1.0) but 1e40f64 as f32 is +inf —
+// which would divide every positive logit to 0 (the logit-domain CTRL
+// penalty). The post-cast finiteness check must refuse with exit 1, naming
+// both the flag and the too-large-for-f32 condition. (--top-p / --min-p
+// need no such row: their f64 range gates already reject 1e40 — that is
+// the old gate, not the new check.)
+#[test]
+fn gen_refuses_f32_overflowing_repetition_penalty() {
+    let dir = temp_dir();
+    let save = dir.join("gen_e.bin");
+    write_savefile(&save);
+    let save = save.to_str().expect("utf8 path").to_string();
+    let argv = vec![
+        "gen",
+        "--load",
+        save.as_str(),
+        "--prompt-b",
+        "61",
+        "--len",
+        "8",
+        "--repetition-penalty",
+        "1e40",
+    ];
+    let (stdout, stderr, code) = run_gen(&argv);
+    assert_eq!(
+        code, 1,
+        "--repetition-penalty 1e40 must be a usage error (exit 1), stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("--repetition-penalty"),
+        "stderr must name the offending flag, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("finite f32"),
+        "stderr must name the too-large-for-f32 condition, got: {stderr}"
+    );
+    assert_eq!(
+        stdout.trim_end_matches(['\r', '\n']),
+        "",
+        "nothing may be printed on stdout for a rejected flag"
+    );
+}
+
 // (c2) end-to-end no-op identity: identity-valued controls through the CLI
 // parse path must not perturb the output (the parsed values reach Sampling,
 // 1.0/0.0 keep the same bytes, same RNG chain).

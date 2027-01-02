@@ -633,9 +633,10 @@ impl DeepLayer {
     /// savefile law is about the CODEC, not the values) and keep drawing from
     /// the shared SplitMix64 stream. Draw-order change (documented
     /// init-trade-off, the w_ssd_a zero-rows precedent): the four per-swa-block
-    /// seed draws now happen BEFORE b_out draws — tests/laws.rs's
-    /// `swa_neutral_init_draw_law` pins the pre-fix counts and is ANOTHER
-    /// AGENT'S file; the follow-up owner updates it.
+    /// seed draws now happen BEFORE b_out draws. The draw counts are pinned
+    /// by tests/laws.rs's `patch_seeded_init_draw_law_and_patch_off_stream_
+    /// bit_identity` (the SWA twin arms): one seeded swa block = 1024 draws
+    /// at swa_geom(16), and the whole-build identity off − swa = 640·GOLDEN.
     fn new_swa(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
         let (dd, h_kv, _h_q) = swa_geom(nh);
         let (sigma, anchor) = seed_for_rung(rung);

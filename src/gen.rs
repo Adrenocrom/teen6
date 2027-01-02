@@ -3,6 +3,11 @@ use std::collections::VecDeque;
 use crate::model::DeepParams;
 use crate::u::ChaCha8;
 
+// NOTE: SOFTCAP is a host-only/test seam — `deep_generate(_warm)` apply it
+// only when their caller passes `gen_softcap = true`, and both CLI gen paths
+// (src/cli.rs, the warm and the cold call) pass `false`, deliberately with no
+// CLI flag. Training's softcap (see the README's law 5) is a separate
+// mechanism that already folds the same cap into its WGSL kernels.
 const SOFTCAP: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -212,6 +217,9 @@ fn deep_generate_inner(
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
         let mut sample_l = logits.clone();
+        // gen_softcap is a host-only/test seam: the CLI never sets it (both
+        // cli.rs gen paths pass `false`, no flag exists), so this branch only
+        // fires for direct library/test callers.
         if gen_softcap {
             for l in sample_l.iter_mut() {
                 *l = (*l / SOFTCAP).tanh() * SOFTCAP;

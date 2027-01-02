@@ -1351,3 +1351,59 @@ fn s28_patch_header_word_and_refusal_laws() {
     // the untampered swa file still loads (control)
     teen6::savefile::load(&bytes_swa).expect("untampered swa file loads");
 }
+
+// ---- round-7 R7-1: the GQA head-group law at the device boundary -----------
+
+/// R7-1 (crafted-savefile refusal): the GQA head-group law — when an SWA
+/// layer is active, h_q % h_kv must be 0 — lives in the two CLI refusal
+/// arms and the device deep_pregate, but NOT in the constructor (new_
+/// deep_patch_ex debug-asserts other laws only; the constructor hole is the
+/// point) and historically NOT in the section-28 loader, so a crafted
+/// hidden-320 savefile loaded cleanly and resume/eval/gen ran query head 4
+/// past the key-head set (kvh = h/(h_q/h_kv) = 4/(5/2) = 4/2 = 2 ≥ h_kv;
+/// h_kv·d = 128 key staging). The wire refuses it now: swa_geom(320) =
+/// (64, 2, 5) violates the pairing (5 % 2 != 0 — the round-5 fixture),
+/// save() through the public API must succeed (the constructor does not
+/// enforce the law), and load() must refuse with a CLEAN SaveError (no
+/// panic) BEFORE any tensor is parsed. Control: the lawful twin (hidden
+/// 256 ⇒ swa_geom = (64, 2, 4)) still roundtrips byte-identically.
+#[test]
+fn s28_crafted_gqa_head_group_geometry_is_refused() {
+    assert_eq!(teen6::model::swa_geom(320), (64, 2, 5), "the violating fixture");
+    assert!(5 % 2 != 0, "the fixture must violate the h_q % h_kv pairing");
+    // THE HOLE (R7-1): the constructor does NOT enforce the GQA law — this
+    // build succeeds in-process (release builds: no debug-assert fires at
+    // all; test builds: the ctor carries no h_q % h_kv assert).
+    let mut rng = SplitMix64::new(0x6A7A);
+    let params = Params::new_deep_swa_ex(
+        320, 64, 2, Rung::R0, false, false, true, 4, 2, 64, &mut rng,
+    );
+    assert_eq!(params.deep.swa_every, 2, "the SWA pair is active");
+    assert_eq!(params.deep.swa_window, 64);
+    let mut exec = Exec::new(320, 14);
+    exec.h_layers = vec![vec![0.0; deep_state_words(&params.deep)]; 2];
+    let bytes = teen6::savefile::save(&params, &exec, &meta());
+    match teen6::savefile::load(&bytes) {
+        Err(SaveError::RangeViolation) => {}
+        Err(e) => panic!(
+            "crafted hidden-320 savefile must refuse with a clean RangeViolation, got {e:?}"
+        ),
+        Ok(_) => panic!("crafted hidden-320 savefile must refuse, got Ok"),
+    }
+    // CONTROL: the lawful swa twin (h_q 4 % h_kv 2 == 0) loads cleanly and
+    // roundtrips byte-identically — the arm refuses geometry, not SWA.
+    assert_eq!(teen6::model::swa_geom(256), (64, 2, 4));
+    let mut rng = SplitMix64::new(0x6A7B);
+    let legal = Params::new_deep_swa_ex(
+        256, 64, 2, Rung::R0, false, false, true, 4, 2, 64, &mut rng,
+    );
+    let mut exec = Exec::new(256, 14);
+    exec.h_layers = vec![vec![0.0; deep_state_words(&legal.deep)]; 2];
+    let bytes_legal = teen6::savefile::save(&legal, &exec, &meta());
+    let (p2, e2, m2) = teen6::savefile::load(&bytes_legal).expect("lawful swa twin loads");
+    assert_eq!(
+        bytes_legal,
+        teen6::savefile::save(&p2, &e2, &m2),
+        "byte-identical lawful roundtrip"
+    );
+}

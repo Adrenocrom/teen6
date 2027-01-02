@@ -387,9 +387,13 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         // no existing pin caught it. We do NOT try to make the kernels GQA-
         // complete here: an unsupportable geometry is refused with exit 1,
         // and --hidden order is irrelevant (this arm reads deep.swa_every
-        // directly, not cfg.hidden; the --hidden before/--swa-every after
-        // order is re-checked by the device's deep_pregate — the refusal
-        // class stays exit 1 in both orders).
+        // directly, not cfg.hidden). ROUND-7 (R7-1): the law is now
+        // enforced at ALL THREE boundaries — the two CLI arms (this block
+        // gate and the post-parse consistency arm, covering both flag
+        // orders with exit 1), the device's deep_pregate (the library
+        // entry and the resume path — TrainFail::Usage, also exit 1), and
+        // the section-28 savefile loader (a crafted savefile refuses with
+        // a clean SaveError before any tensor is parsed).
         if deep.swa_every != 0 && n % 64 == 0 && n / 64 >= 4 {
             let (dd, h_kv, h_q) = crate::model::swa_geom(n);
             if h_q % h_kv != 0 {
@@ -843,7 +847,12 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
                 eprintln!("--repetition-penalty: must be a finite float ≥ 1.0 (1.0 = off) — got '{v}'");
                 return Err(1);
             }
-            Some(f as f32)
+            let p32 = f as f32;
+            if !p32.is_finite() {
+                eprintln!("--repetition-penalty: value '{v}' is not representable as a finite f32");
+                return Err(1);
+            }
+            Some(p32)
         }
         None => None,
     };
@@ -865,7 +874,12 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
                 eprintln!("--top-p: must be a finite float in (0, 1] (1.0 ≡ off) — got '{v}'");
                 return Err(1);
             }
-            Some(f as f32)
+            let p32 = f as f32;
+            if !p32.is_finite() {
+                eprintln!("--top-p: value '{v}' is not representable as a finite f32");
+                return Err(1);
+            }
+            Some(p32)
         }
         None => None,
     };
@@ -876,7 +890,12 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
                 eprintln!("--min-p: must be a finite float in [0, 1) (0 = off) — got '{v}'");
                 return Err(1);
             }
-            Some(f as f32)
+            let p32 = f as f32;
+            if !p32.is_finite() {
+                eprintln!("--min-p: value '{v}' is not representable as a finite f32");
+                return Err(1);
+            }
+            Some(p32)
         }
         None => None,
     };

@@ -1,3 +1,107 @@
+# teen6 code review — round 8 (2027-01-02, round-7 findings fix wave)
+
+## Scope & method
+
+Fix round against the round-7 report: every actionable finding delegated to independent
+sub-agents on disjoint file sets, then supervisor verification of the merged tree (full diff
+audit line by line + two full `cargo test` runs). Packages: (A) R7-1 + R7-4 → cli.rs,
+deep_driver.rs, savefile.rs, laws.rs, gen_cli.rs; (B) R7-7(a) → gpu_deep.rs; (C) R7-2/3/5/6/9
+docs → README.md, memo.md, src/gen.rs + src/model.rs comments; (D) rounds-4-6 leftover CLI
+pins → cli_swa.rs. Supervisor directly: zeroed `tests/zz_ve_census.rs`,
+`target/zz_probe_out.txt`, and (after audit) `tests/cli_swa_wave8.rs`; README first-wins
+flag-law sentence.
+
+## Findings → closed
+
+- **R7-1 [repaired, 3 boundaries]** the GQA head-group law (`h_q % h_kv == 0` when SWA is
+  active) now enforced at: `deep_pregate` (deep_driver.rs:123-142, message mirrors the CLI
+  arms verbatim; covers the resume/library path via both call sites at :680/:738),
+  `read_ssd_payload` (savefile.rs:792-806 — `dd != 0 && h_kv != 1 && h_q % h_kv != 0` →
+  `SaveError::RangeViolation` BEFORE any tensor parse; predicate provably equivalent to the
+  pregate's `nh % 64 == 0 && nh/64 >= 4` guard: every broken width has dd ≥ 64 and h_kv = 2,
+  the only lawful small-shape geometry h_kv = 1 admits no violation), and the two CLI arms.
+  The false cli.rs:389-394 comment reworded to the three-boundary truth. Pin:
+  `s28_crafted_gqa_head_group_geometry_is_refused` (laws.rs) — hidden-320 (`swa_geom = (64,
+  2, 5)`) save() succeeds (constructor hole demonstrated) then load() refuses cleanly;
+  control lawful hidden-256 twin roundtrips byte-identically.
+- **R7-4 [repaired]** f64→f32 post-cast finiteness checks on `--repetition-penalty`,
+  `--top-p`, `--min-p` (mirroring the `--gen-temp` precedent; message
+  `... value '{v}' is not representable as a finite f32`). Reachability re-derived from the
+  gates: only the f32-rep check is NEW for `--repetition-penalty` (its f64 gate admits 1e40) —
+  pinned once, properly, by `gen_refuses_f32_overflowing_repetition_penalty` asserting BOTH the
+  flag name AND the condition (the shared refusal tables only assert the flag name, which the
+  old gate would also satisfy); for `--top-p`/`--min-p` the f64 range gates already reject
+  1e40 upstream, so no extra rows (their checks are defensive).
+- **R7-7(a) [closed]** `gpu_gen_warm_states_diverge_from_cold_start_on_same_weights`
+  (gpu_deep.rs): a REAL 512-token GPU train produces a genuinely warm savefile (non-zero
+  state words asserted); the CLI's two gen seams on the same weights
+  (`deep_generate_warm(base = exec.n_tokens)` vs `deep_generate` → `deep_zero_states`) produce
+  DIVERGING streams (probe-measured bootstrap logit maxΔ 5.91 at 512 tokens; bare-greedy arms
+  differ from byte index 0 — warm 0x65 vs the cold byte-172 attractor), each arm pinned
+  deterministic (repeat call → byte-identical). The 32-token fixture was measured NOT
+  divergent enough (maxΔ 0.118, identical greedy) — recorded, not hidden. Probe removed
+  after measuring (protocol). No src change needed.
+- **R7-2/3/5/6/9 [doc wave landed]** README: rot-resistant census (six real test files +
+  roles, live count delegated to `cargo test`), phantom `tests/perf_ssd_sweep.rs` +
+  "not part of this checkout" prose removed (laws.rs/deep_host.rs exist; gpu_smoke/cli_blackbox
+  correctly described as other-checkout suites), changelog gen-flag set synced verbatim to
+  `GEN_FLAGS` (cli.rs:57-69), ssd-law paragraph rewritten to the per-head S4D-log gate on x̃,
+  new rows/laws: **P_patch(n,L,p) = P_ssd + (L−2)·((13n²)/4 + n)**, `--swa-every`/`--swa-window`
+  /`--patch-every` flag rules (ranges verified at cli.rs), the 8-word s28 header + XOR pairing
+  + stride-13 slot map (placeholder/patched/SWA arms), the GQA law sentence, greedy
+  lowest-byte-index tie-break, `--prompt-b ""` uniform-logits bootstrap law, softcap
+  documented as CLI-unreachable test seam (gen.rs comments), and three memo.md deliberate-delta
+  notes (dt form / fixed pooling / zeros-only cold start). memo.md got its historical header
+  (R7-5, third attempt landed and grep-verified).
+- **Rounds-4-6 leftovers [closed]** `cli_duplicate_seed_flag_first_occurrence_wins` (first-wins
+  confirmed in source at Argv::value BEFORE writing the pin; `--gen-temp 1` added so the seed
+  is actually observable — greedy consumes zero draws; dup ≡ lone-5 ≠ control-9, all re-run
+  byte-identical) and `cli_eval_heldout_carve_exhaustion_refusal` (exit 2 +
+  "leaves nothing held out", empty `--source` vs heldout_start=1; the refusal direction
+  documented: it fires when the PROVIDED source ≤ the stored carve, not "same source") plus
+  a control test pinning both real eval fringe notes verbatim on the success arm. README now
+  states the first-wins law.
+- **R7-8 [done]** `tests/zz_ve_census.rs`, `target/zz_probe_out.txt` zeroed (byte-empty;
+  the files themselves await `rm`, pending a shell); see honest note below.
+- **Bonus catch [repaired by the doc wave]** the README's `P_ssd` formula row contradicted
+  both source (`deep_param_count_ssd_sw`: per-layer `n² + 3np + 7n + p`) and the pinned
+  13,828 (old row gave 15,764 at (16,5,4)) — corrected together with the P_patch row.
+
+## Refuted / corrected during this round (delegate claims vs source)
+
+- R7-1's brief attributed a `h_q % h_kv` debug_assert to src/model.rs — it lives in
+  src/cli.rs:414 (consistent with round 5's own record); law arms placed per assignment.
+- The round-5 stale-comment fix target ("zero-seeded … zero draws" near
+  `deep_param_count_ssd_sw`) does not exist — the surviving stale residue was the `new_swa`
+  doc's reference to the long-replaced `swa_neutral_init_draw_law`; repointed to
+  `patch_seeded_init_draw_law...` with SEEDED wording.
+- deep_pregate direct-call pin NOT added: `pub(crate)` with no wrapper (per brief's
+  no-hack rule) — indirect coverage via every driver test (all green through the new arm).
+- Sub-agent mishap, self-caught + supervisor-cleaned: one CLI pin wave briefly wrote a stray
+  `tests/cli_swa_wave8.rs` — vacated to empty in the same session, zeroed by supervisor.
+
+## Verification state (end of round)
+
+- Full suite twice: **62 passed / 0 failed / 0 ignored** (was 56) — laws 22, cli_swa 9,
+  deep_host 9, gpu_deep 9 ALL ON REAL RADV (no skips), gen_cli 6, gen_sampling 7; build clean.
+  Net +6 pins: GQA-loader refusal, warm-vs-cold divergence, dup-seed law, carve-exhaustion
+  refusal (+ its control), f32-overflow refusal.
+- Diff audit: every hunk attributed and reviewed; refusal strings byte-mirror the CLI arms;
+  no unauthorized file touched; no behavior change outside R7-1/R7-4 scope.
+
+## Remaining open (for later rounds)
+
+- `rm tests/zz_ve_census.rs tests/cli_swa_wave8.rs target/zz_probe_out.txt` — all three are
+  zero-byte/empty and compile as 0-test empty crates (harmless), but should be deleted once a
+  shell is available.
+- R7-7(b) unchanged: gradient-level GPU↔host parity still registered (engine has no
+  `read_gradients` accessor); the backward story rests on forward/state parity + host
+  hand-derivation pins.
+- gpu_deep.rs carries two tombstone comments (probe-removed records) — idiomatic here, no action.
+- The perf-probe binaries remain non-checkout artifacts (README now says exactly that).
+
+---
+
 # teen6 code review — round 7 (2027-01-02, memo-program completeness audit: items 1–5 vs source)
 
 ## Scope & method

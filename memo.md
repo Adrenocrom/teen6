@@ -1,3 +1,16 @@
+> **HISTORICAL TRANSCRIPT (2026 design chat), kept unedited for reference.**
+> Everything below this header is a verbatim chat transcript from the memo
+> program's design phase (2026), NOT current documentation. All five
+> proposals it makes — the multi-scale decay gate, the causal depthwise conv
+> (k=4), the hybrid SWA layers, byte-patching, and the gen cold-start +
+> sampling controls — are implemented in this crate (see the README laws and
+> the `--help` usage line). Its flag/repo terms differ from this tree:
+> `--chunk-size` maps to this repo's `--chunk`, `--variant vc` does not
+> exist here, and the branch advice ("main branch", "hector branch") refers
+> to a different repo incarnation.
+
+---
+
 Yes—looking closely at teen6's architecture and implementation contract, there are five concrete algorithmic upgrades that would dramatically improve its CE loss, long-range memory, and generation quality without needing a tokenizer.
 Because teen6 is a pure byte-level, online, quantized state-space/recurrent engine (minGRU + Mamba-2/SSD), its main weaknesses are byte-level horizon dilution, fixed-scale state decay, and greedy/temperature-only decoding. Here are the highest-leverage algorithmic changes you could make to the Rust/WGSL codebase:
 

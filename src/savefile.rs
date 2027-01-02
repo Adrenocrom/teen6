@@ -789,6 +789,21 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     if swa_every != 0 && (nh % 2 != 0 || nh < 8) {
         return Err(SaveError::RangeViolation);
     }
+    // ROUND-7 GQA head-group law, same class as the neighboring geometry
+    // refusals (refused, never ignored): the host mirror and the WGSL
+    // kernels map query -> key head by kvh = h / (h_q / h_kv) (integer
+    // division), which only covers every query head when h_q % h_kv == 0.
+    // The CLI arms refuse at flag-parse time, but a CRAFTED savefile (the
+    // constructor debug-asserts only) could carry an unlawful pairing —
+    // e.g. hidden 320 (swa_geom = (64, 2, 5), the first broken width) would
+    // read head 4 past the hkvd key/v staging. The first broken width is
+    // refused here, before any tensor is parsed.
+    if swa_every != 0 {
+        let (dd, h_kv, h_q) = crate::model::swa_geom(nh);
+        if dd != 0 && h_kv != 1 && h_q % h_kv != 0 {
+            return Err(SaveError::RangeViolation);
+        }
+    }
     let _ = nh_u;
     // item-4: the per-layer stream law — PATCHED layers (interior 1..=L−2 of
     // a patch-on build; the ssd-spine positional twin of model::

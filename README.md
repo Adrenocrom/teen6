@@ -31,7 +31,7 @@ sections; legacy savefiles are refused (exit 3).
 **input-only** (the two recurrent `n×n` matrices per block are omitted), so
 each chunk is evaluated by an exact parallel prefix scan over per-step affine
 coefficient pairs — not an approximation. `--ssd` opts into the SSD/Mamba-2
-spine: a per-head (multi-scale) decay gate `a_{t,i} = sigmoid(w_ssd_a_row_i·x +
+spine: a per-head (multi-scale) decay gate `a_{t,i} = sigmoid(w_ssd_a_row_i·x̃ +
 b_ssd_a[i])` and projections
 `B_t, C_t` (p-wide) plus `X_t`, with a p×n state matrix `S` per layer,
 evaluated chunk-parallel over the same section-27 coefficient machinery
@@ -104,8 +104,8 @@ while the host encodes and submits. Measured on this tree (2026-12-30):
    (12 launches per layer, O(1) in C; the per-t ds-recurrence walks t in
    registers bit-exactly — the CE loss trace and all saved artifacts are
    byte-identical to the serial backward, pinned by
-   `gpu_ssd_state_commits_match_the_host_mirror`; 8192-token sweep
-   `tests/perf_ssd_sweep.rs`): chunk 1/2/4/8/16/32/64 → 566 / 1104 / 2099 /
+   `gpu_ssd_state_commits_match_the_host_mirror`; 8192-token sweep): chunk
+   1/2/4/8/16/32/64 → 566 / 1104 / 2099 /
    3844 / 6618 / 9867 / **14833 tok/s** (26× the recurrent default). Past 64
    the argmax keeps moving: 128/192/256/512 → 23.2k / 28.7k / 32.5k / **35.9k
    tok/s** (c=1024 sags to 32.7k). `--dstate` p at the sweep argmax → p=4
@@ -191,8 +191,18 @@ R1/int8; `--adam-state int8` writes a v2 sidecar and is legal at any
 ```
 P(n,L)      = 4L·n² + (2L + 513)·n + 256    (recurrent blocks, section 26)
 P_scan(n,L) = 2L·n² + (2L + 513)·n + 256    (scan blocks, section 27)
-P_ssd(n,L,p) = L·(n² + 3L·n·p + 3L·n + p) + 513·n + 256   (ssd blocks, section 28)
+P_ssd(n,L,p) = L·(n² + 3·n·p + 7·n + p) + 513·n + 256   (ssd blocks, section 28)
+P_patch(n,L,p) = P_ssd(n,L,p) + (L−2)·((13n²)/4 + n)    (patched ssd, section 28)
 ```
+
+The `P_ssd` per-layer term is `n² + 3·n·p + 7·n + p`: `w_ssd_x` (n×n) plus the
+three p×n tensors `w_ssd_b`/`w_ssd_c`/`w_ssd_a` (3·n·p), the item-2 conv taps
+`w_conv` (n×4) with the carried `b`/`norm_g`/`d_skip` (7·n) and the per-head
+bias `b_ssd_a` (p). `P_patch` adds its term only on a `--patch-every` build
+with `--layers ≥ 3` (where patching is lawful): the interior layers `1..=L−2`
+are patched, and each patched layer carries `W_patch n·(n/4)` + `D n·2n` +
+`W_d n·n` + the `d_0` bias = `(13n²)/4 + n` extra parameters (n even ⇒ exact;
+pinned: `P_patch(16,5,4,P=2) = 13828`).
 
 `P_scan` omits the two recurrent `n×n` matrices per block — exactly `2L·n²`
 fewer parameters. `P_ssd` carries the per-head gate: `w_ssd_b` (p×n), `w_ssd_c`
@@ -209,11 +219,43 @@ the savefile law agree, so resume validates).
 target/release/teen6 train --source shakespeare.txt \
   --hidden 512 --slab 64 --layers 4 --chunk 32 --ssd --dstate 16 \
   --max-tokens 65536 --save ssd.bin
+
+# RATE MODIFIERS — one per build: patch pooling (item 4) or SWA interleave (item 3).
+target/release/teen6 train --source shakespeare.txt \
+  --hidden 512 --slab 64 --layers 8 --chunk 16 --ssd --dstate 16 \
+  --patch-every 4 --max-tokens 65536 --save patched.bin
+target/release/teen6 train --source shakespeare.txt \
+  --hidden 512 --slab 64 --layers 8 --chunk 32 --ssd --dstate 16 \
+  --swa-every 4 --swa-window 256 --max-tokens 65536 --save swa.bin
 ```
 
+SWA flag rules (`--swa-every N`, `N` in `1..=16`; `--swa-window W`, `W` in
+`16..=1024`): presence of `--swa-every` turns SWA on (the master switch) and
+interleaves one hybrid SWA layer at every position `l` with
+`l % N == N − 1` (`N = 1` ⇒ every layer); `--swa-window` sets the unified
+causal window `W`, requires `--swa-every`, and a plain `--ssd` train without
+these flags stores the collapse pair `(0, 0)` (never refuses). The SWA build
+needs an even `--hidden ≥ 8`, and the GQA head-group law — whenever an SWA
+layer is active, `h_q % h_kv` must be `0` — is refused at CLI parse (both
+flag orders), at the device pregate, and at savefile load. Both flags are
+refused with `--scan` and off the ssd spine; the section-28 header records
+the pair.
+
+Patch flag rules (`--patch-every P`, `P` in `1..=64`; presence turns patching
+on, ssd-spine only): refused together with `--ssd`-less builds, `--scan`, and
+`--swa-every` (at most one layer-rate modifier); requires `--layers ≥ 3`
+(byte stem 0, patched interior layers 1..=L−2, byte decoder L−1), an even
+`--hidden ≥ 4` (the patch width `q = n/4` needs `n` even) and `--chunk ≥ P`
+(a chunk shorter than P has no patch tokens). `P` need not divide `--chunk`:
+the trailing partial group of a chunk pools over the bytes it actually holds
+(the zero-arm group law — the only chunk rule is the ≥ P floor). Adds
+`(13n²)/4 + n` parameters per patched layer (`P_patch` above).
+
 `--ssd` is mutually exclusive with `--scan`; `--dstate` (default 16, range
-1..=256) is the SSD state dimension `p` and requires `--ssd`. Evaluation and
-generation need no flags — the spine and `p` are recorded in the savefile.
+1..=256) is the SSD state dimension `p` and requires `--ssd`. Repeated value
+flags take the FIRST occurrence (`--seed 5 --seed 9` ≡ `--seed 5`; pinned by
+tests/cli_swa.rs). Evaluation and generation need no flags — the spine and
+`p` are recorded in the savefile.
 
 ## Size reference
 
@@ -262,6 +304,9 @@ Legacy v1/v2 sidecars (`196 + 8·P` and `220 + 136·ceil(P/64)`) still load.
 | `--scan` | off | Boolean flag (no value): input-only candidate/gate with an exact parallel prefix scan; savefile section 27; must match on `--resume`. |
 | `--ssd` | off | Boolean flag (no value): the SSD/Mamba-2 spine (per-head decay gate, B/C/X projections, D skip; p×n state per layer); savefile section 28; mutually exclusive with `--scan`; must match on `--resume`. |
 | `--dstate N` | `16` | Integer in `1..=256`; the ssd state dimension `p`. Requires `--ssd` (refused off that spine); recorded in section 28 and validated on `--resume`. |
+| `--swa-every N` | none | Integer in `1..=16`; presence turns SWA on (the master switch, ssd-spine only). Interleaves one hybrid sliding-window attention layer at every position `l` with `l % N == N−1`. Needs even `--hidden ≥ 8`; the derived GQA geometry must satisfy `h_q % h_kv == 0` (head-group law; both flag orders refused, and the device pregate + savefile load refuse a crafted geometry too). Refused with `--scan`. |
+| `--swa-window N` | none | Integer in `16..=1024`; the unified causal window `W` of the interleaved SWA layers (RoPE + GQA). Requires `--swa-every` (a plain `--ssd` train collapses the window to 0, never refuses). Recorded in the section-28 header. |
+| `--patch-every N` | none | Integer in `1..=64`; `P` = the pooled patch length in bytes; presence turns patching on (ssd only). Refused with `--scan`, `--swa-every`, or off the ssd spine; requires `--layers ≥ 3` (interior layers `1..=L−2` patched), even `--hidden ≥ 4` and `--chunk ≥ P` (`P ∤ chunk` is lawful — the partial tail group pools over the bytes it holds). Adds `(13n²)/4 + n` parameters per patched layer (`P_patch` above). |
 | `--matter-rung R` | `R0` | Case-insensitive `R0`, `R1`, or `R2`. |
 | `--state-rung S` | `fp32` | Case-sensitive `fp32`, `fp16`, or `int8`. |
 
@@ -395,11 +440,15 @@ target/release/teen6 gen --load max.bin --prompt-text "ROMEO:" --len 256 \
   otherwise); `--cold-start` always takes the zeros path.
 - `--prompt-text STR` uses the string's bytes; `--prompt-b HEXBYTES` is an
   even-length hex byte string and **takes precedence**; neither given, the
-  prompt is the single byte `0x61`.
+  prompt is the single byte `0x61`. `--prompt-b ""` parses lawfully (zero
+  bytes) and yields the **uniform-logits bootstrap** — an all-zeros 256-bin
+  logit vector with zero prompt-state, so greedy emits `0x00` as the first
+  byte.
 - `--len N` defaults to `64`, range `1..=2^28`, counting generated bytes only.
-- Decoding is **greedy by default**; `--gen-temp F` (finite, > 0) enables
-  temperature sampling. All sampling controls default off, so the no-flag
-  output is unchanged.
+- Decoding is **greedy by default** (`--gen-temp F`, finite `> 0`, enables
+  temperature sampling); on exact logit ties greedy keeps the **lowest byte
+  index** (strict comparison, first-seen argument max wins). All sampling
+  controls default off, so the no-flag output is unchanged.
 - Sampling pipeline, in order: UTF-8 mask → repetition penalty → temperature
   softmax → min-p → top-p → one RNG draw (greedy consumes none):
   `--repetition-penalty F` (finite `≥ 1.0`; `1.0` = off) is the CTRL-style
@@ -475,56 +524,47 @@ positions across resumes (budget precedence: see resume).
 
 ## Tests
 
-As of the 2027-01-01 memo-item-5 gen pass (round-6): **12 tests green** — the
-whole `tests/` of this checkout, all host-only, with 0 tests before the pass.
-If a parallel change may have touched the suite, re-run `cargo test` for the
-final count.
+The suite is a set of law pins; the live count is whatever `cargo test` prints
+(this tree is under concurrent development, so numbers are not written into a
+sentence). The six pinned files, one-line roles:
+
+| File | Role |
+|---|---|
+| `tests/laws.rs` | Savefile/param-law/RNG laws: section-28 wire laws, sidecar sizes, ladder/gate-bias init, conv identity, patch param + draw laws, crafted-header refusals. |
+| `tests/deep_host.rs` | Host deep-mirror math: per-head ssd step vs independent rederivation, backward fixture vs hand computation, SWA backward hand-derivation pin. |
+| `tests/gpu_deep.rs` | Hardware engine tests: adapter-conditional (skips cleanly with one `gpu: no adapter; skipping` line when enumeration finds none) — resume identity, chunk-commit host mirror, patch GPU↔host mirror, warm-vs-cold gen divergence. |
+| `tests/cli_swa.rs` | CLI behavior of the SWA/patch flags, incl. the run-CLI binary harness (`CARGO_BIN_EXE_teen6` over `std::process::Command`): refusal tables, stored s28 pair, a real train roundtrip. |
+| `tests/gen_cli.rs` | gen CLI: binary-harness refusals/help (f32-overflow, out-of-range, glued-value checks; `--help` lists the flags). |
+| `tests/gen_sampling.rs` | gen sampling math: default-off identity, penalty/top-p/min-p math, RNG chain and determinism pins. |
 
 ```sh
-cargo test --release                       # everything below in one go
-
+cargo test --release                        # everything above in one go
 cargo test --test gen_sampling --release    # sampling laws: default-off identity, penalty math, RNG chain
 cargo test --test gen_cli --release         # binary black-box: gen flag validation, usage text, exit codes
 ```
 
-`gen_sampling.rs` (host-only) pins the memo-item-5 sampling laws against a
-tiny freshly seeded deep model: `Sampling::default()` and penalty-1.0 identity,
-the unique-byte CTRL penalty math (incl. ±inf/NaN and duplicate history bytes),
+`gen_sampling.rs` pins the memo-item-5 sampling laws against a tiny freshly
+seeded deep model: `Sampling::default()` and penalty-1.0 identity, the
+unique-byte CTRL penalty math (incl. ±inf/NaN and duplicate history bytes),
 greedy consuming no RNG draws, `top_p 1.0`/`min_p 0.0` byte-identity, run
 determinism under a fixed seed, and the 64-byte default history window.
-`gen_cli.rs` (binary black-box, host-only) writes a tiny deep savefile via the
-public `savefile::save` API (default `Exec`, so gen runs the cold path) into
-`target/test_gen_cli/` and exercises the built binary: hex output shape on the
-plain and full-flag invocations, exit-1 refusals with the flag named in stderr
-(`--top-p 1.5`, `--min-p 1.0`, `--repetition-penalty 0.9`, `--rep-window 0`,
-and a value glued onto the boolean `--cold-start`), an end-to-end no-op pin
-(identity-valued controls reproduce the plain run byte-for-byte), and the
-`--help` listing of
-all new flags. Earlier rounds also carried deeper suites — savefile/sidecar
-laws, deep-engine host laws, GPU smoke/resume identity (`tests/laws.rs`,
-`tests/deep_host.rs`, `tests/cli_blackbox.rs`, `tests/gpu_smoke.rs`) and the
-perf probes (`tests/perf_probe.rs`, `tests/perf_ssd_sweep.rs`, the latter
-behind the Throughput numbers, not ignore-gated) — which are not part of this
-checkout; GPU tests of that era skip cleanly on adapter-less machines.
-
-`eval`/`gen` tests plus the deep-engine host laws (eval numerics, protocol,
-rounding) run on the host only; `tests/gpu_smoke` is the suite that requests
-the GPU adapter. `Gpu::try_new()` is async and driven with
-`pollster::block_on` (a `pollster` dev-dependency). GPU tests skip cleanly —
-one `gpu: no adapter; skipping` line — when adapter enumeration finds none, so
-the suite stays portable to CPU-only machines. Corpora use `shakespeare.txt`
-at the repo root when present and large enough; otherwise a deterministic
-structured synthetic corpus is generated (`tests/common::corpus`). Throughput
-probes: `tests/perf_probe.rs` (`#[ignore]`d; per-tick instantaneous rates +
-snapshot cadence) and `tests/perf_ssd_sweep.rs` (the `--ssd`
-chunk/dstate/layers sweep behind the Throughput numbers; not ignore-gated,
-~100 s GPU time). The resume-identity test pins that with `--chunk 1` a resumed run reproduces the
-uninterrupted run's artifact pair bit-for-bit, with a documented fallback to
-the weaker n_tokens property if a backend is not bit-deterministic. Notable
-device pins in `tests/gpu_smoke.rs`: `gpu_resume_identity`,
-`gpu_ssd_state_commits_match_the_host_mirror`, `gpu_q8_smoke`,
-`gpu_ssd_q8_int8_state_smoke`; notable sidecar pins in `tests/laws.rs`: the
-q8 sidecar length law `236 + 136·ceil(P/64)` and `save_q8` byte-identity.
+`gen_cli.rs` writes a tiny deep savefile via the public `savefile::save` API
+(default `Exec`, so gen runs the cold path) into `target/test_gen_cli/` and
+exercises the built binary: hex output shape on the plain and full-flag
+invocations, exit-1 refusals with the flag named in stderr (`--top-p 1.5`,
+`--min-p 1.0`, `--repetition-penalty 0.9`, `--rep-window 0`, a value
+glued onto the boolean `--cold-start`, and the too-large-for-f32
+`--repetition-penalty`), an end-to-end no-op pin (identity-valued controls
+reproduce the plain run byte-for-byte), and the `--help` listing of all new
+flags. The GPU-touching files are `tests/gpu_deep.rs` and the run-CLI
+success arms of `tests/cli_swa.rs`; both skip cleanly — one
+`gpu: no adapter; skipping` line / one exit-2 `no usable adapter` line —
+when the machine has no adapter, so the suite stays portable to CPU-only
+machines. `Gpu::try_new()` is async and driven with `pollster::block_on`
+(a `pollster` dev-dependency). The result artifacts of the historical perf
+probes still sit at the repo root (`perf_probe_results.txt`,
+`perf_ssd_sweep_results.txt`, the latter behind the Throughput numbers); the
+probe binaries that generated them are not part of this checkout.
 
 ## Implementation contract (advanced)
 
@@ -552,7 +592,9 @@ The source documents its behavior as law-comments; `tests/` pins them.
 4. **WGSL numerics.** Parity-tanh (series < 0.35, exp-form ≥ 0.35), stable
    sigmoid, RTNE codecs — shared with the host (`src/u.rs`).
 5. **Softcap.** `tanh(logits/30)·30` is training-only; generation runs with
-   it off; the WGSL kernels fold its gradient — do not simplify.
+   it off (`gen_softcap` is a test seam — both CLI gen paths pass `false`,
+   and deliberately no CLI flag exposes it); the WGSL kernels fold its
+   gradient — do not simplify.
 6. **Generation.** Prompt bootstrap with learning off, the UTF-8 continuation
    mask (`0xC2–DF`→1, `0xE0–EF`→2, `0xF0–F4`→3 pending; non-continuation
    logits −∞), greedy default, temperature sampling on the `gen_seed XOR`
@@ -569,6 +611,9 @@ The source documents its behavior as law-comments; `tests/` pins them.
    default-off output is byte-identical to the prior behavior. `--cold-start`
    bootstraps the walk from zero states (the cold path) even when the
    savefile's per-layer states would have matched.
+   **Deliberate delta vs memo.md:** `--cold-start` ships zeros-only — the
+   memo's 64-byte dummy-warmup alternative was not taken (zeros already
+   remove the training-tail contamination the memo targeted).
 7. **Savefile integrity.** TEENV600 per-section framing
    `[u32 id][u64 len][u32 0][u32 fnv1a32]` + payload; core set
    `{1, 5, 6, 7, 8, 9, 26, 27, 28}`; exactly one spine section among
@@ -629,16 +674,31 @@ The source documents its behavior as law-comments; `tests/` pins them.
 - **Scan law.** `--scan` selects input-only candidate/gate parameters (no
   recurrent matrices; `P_scan`), evaluates each chunk by an exact parallel
   prefix scan over affine coefficient pairs (doubling steps), writes section
-  27. The same coefficient machinery carries the `--ssd` spine's scalar decay
-  products (section 28; the memo.md SSD-seam idea, implemented).
+  27. The same coefficient machinery carries the `--ssd` spine's per-head
+  decay factors (section 28).
 - **ssd law.** `--ssd` selects the SSD/Mamba-2 block (`p = --dstate`, default
-  16): per-token `B_t = W_b·x, C_t = W_c·x, X_t = W_x·x + b` and a scalar
-  decay `a_t = sigmoid(w_a·x)`; state law `S_{t+1} = a_t·S_t + B_t ⊗ X_t`
-  (row-major p×n); output `y_t = S_{t+1}ᵀ·C_t + D ⊙ X_t`; the chunk-parallel
+  16): per-token `B_t = W_b·x̃_t, C_t = W_c·x̃_t, X_t = W_x·x̃_t + b` and a
+  per-head decay gate `a_{t,i} = sigmoid(dot(w_ssd_a_row_i, x̃_t) +
+  b_ssd_a[i])` (one row `i` per dstate head; the gate reads the conv output
+  `x̃`, see the s28 conv law below, not the raw normed `x`). The bias
+  inits S4D-log: `b_ssd_a[i] = logit(exp(−dt_i))` with `dt_i` drawn from a
+  fixed log-space ladder across heads within `[5e-4, 0.7]`
+  (`SSD_DT_MIN`/`SSD_DT_MAX`), so at the exact-zero `w_ssd_a` init the gate
+  fires `a_i = exp(−dt_i)` — fast heads (≈0.5) forget bytes, slow heads
+  (≈0.9995) remember context. `w_ssd_a` is exact-zero R0 at init and
+  consumes zero RNG draws; the ladder is a pure host computation. State law
+  `S_{t+1} = diag(a_{t,i})·S_t + B_t ⊗ X_t` decays per head (row-major p×n);
+  output `y_t = S_{t+1}ᵀ·C_t + D ⊙ X_t`; the chunk-parallel
   form is exact for the output (prefix products `A_t`, decay matrix `M`,
   Gram `G`), while the carried state is the per-layer trajectory's final
   sequential slot (association-exact with the host mirror; S-14); writes
   section 28 recording `p`, which `eval`/`gen`/`--resume` validate.
+  **Deliberate delta vs memo.md:** the memo's softplus/learnable-`dt`
+  discretization was not taken — shipped is the fixed S4D-log ladder plus
+  sigmoid gate, a pure init-only timescale assignment; a trained head may
+  drift away from its ladder value (nothing clamps it) and stays
+  overflow-safe by construction (sigmoid). Design constant:
+  `SSD_DT_MAX = 0.7` puts the fastest init gate at `exp(−0.7) ≈ 0.497`.
 - **q8 law.** Adam moments in 64-parameter blocks (one f32 scale per moment
   per block, int8 `m`, u8 `v`, stochastic rounding); the update uses the
   dequantized just-written moments, so resume continues exactly from the
@@ -659,11 +719,33 @@ The source documents its behavior as law-comments; `tests/` pins them.
   exactly; legacy v1/v2 sidecars fall back to `ceil(n_tokens/chunk)`.
   `--scan` must match section 26 vs 27 vs 28, `--ssd` the recorded `p`, and
   `--adam-state` sidecar v1/v2 vs v3.
+- **Wire map (section 28).** The payload opens with an **8-word u64
+  header** `[layers][mixed_rungs][nh][slab][dstate][swa_every][swa_window]
+  [patch_every]`; words 5/6 are the `(swa_every, swa_window)` pair with the
+  XOR pairing law — `swa_every ∈ {0} ∪ 1..=16`, `swa_window ∈ {0} ∪
+  16..=1024`, exactly one of them zero (a plain `--ssd` train stores
+  `(0, 0)`; word 7 is the patch rate, refused nonzero while `swa_every` is
+  nonzero). The tensor stream then walks the layers on the **stride-13 slot
+  map** (the GPU pack slot map `src/gpu/deep_pack.rs` mirrors): non-swa
+  layers `[0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a [4]=b_ssd_a [5]=b
+  [6]=norm_g [7]=d_skip [8]=w_conv`, then the `9..12` slot family (patch/swa
+  are exclusive, so exactly one arm fills it): a plain-ssd (patch-off,
+  swa-off) layer's slots `9..12` are `0×0` placeholders — lane-neutral, zero
+  wire words — a patched layer's slots `9..12` stream right after its ssd
+  block as the real patch block `[9]=w_patch [10]=D [11]=W_d [12]=d_0`, and
+  on an SWA layer the ssd slots are `0×0` placeholders except the
+  `b`/`norm_g` lanes, with `9..12` carrying the seeded `w_swa_q/k/v/o`
+  tensors.
+  **Deliberate delta vs memo.md:** patching is fixed-length pooling — every
+  group of `P` consecutive bytes pools into one patch token (a chunk's
+  trailing partial group pools over the bytes it actually holds); the
+  memo's dynamic splitting on whitespace/UTF-8 boundaries was considered
+  and not shipped.
 - **Library entry point.** `train_stream_gpu(cfg)` delegates to
   `train_stream_gpu_ex(cfg, DeepOptions::default())` (layers 1, chunk 1, fp32
-  Adam, no scan); deep runs pass
-  `DeepOptions { layers, chunk, mixed_rungs, adam_state, scan, ssd, dstate,
-  dstate_set }`; the driver is
+  Adam, no scan); deep runs pass `DeepOptions { layers, chunk, mixed_rungs,
+  adam_state, scan, ssd, dstate, dstate_set, swa_every, swa_window,
+  patch_every, patch_every_set }`; the driver is
   `crate::gpu::deep_driver::train_stream_gpu_deep`.
 
 ## Changelog note
@@ -688,8 +770,11 @@ The repo was cut to the **deep-only** layout:
 - Relaxed the CLI: `--layers` accepts 1..=64 and deep options (`--chunk > 1`,
   `--mixed-rungs`, `--scan`, `--adam-state int8`) no longer require
   `--layers ≥ 2`; `TrainCfg` lost its unused prompt/gen fields (the `gen`
-  verb still parses `--prompt-b/--prompt-text/--len/--gen-temp/--gen-seed/
-  --raw` directly from argv).
+  verb parses its full flag set directly from argv: `--load`, `--prompt-b`,
+  `--prompt-text`, `--len`, `--gen-temp`, `--gen-seed`/`--seed`,
+  `--repetition-penalty`, `--rep-window`, `--top-p`, `--min-p`, `--raw`,
+  `--cold-start`; later waves added the memo-item-5 sampling controls and
+  `--cold-start` to that parse surface).
 - Byte-compatible where it matters: the `TEENV600` magic, per-section
   framing, sections 1/5/6/7/8/9 semantics of deep files, the 26/27 payloads
   and sidecar v1/v2 formats are unchanged (v3 adds the update counter and
@@ -698,5 +783,8 @@ The repo was cut to the **deep-only** layout:
   wave a static bias buffer (30) — the slot-4 fix retired the bias buffer
   again, for today's 29.
 - New integration tests: `tests/laws.rs`, `tests/deep_host.rs`,
-  `tests/cli_blackbox.rs`, `tests/gpu_smoke.rs` (GPU tests skip cleanly
-  without an adapter).
+  `tests/cli_swa.rs`, `tests/gen_cli.rs`, `tests/gen_sampling.rs`,
+  `tests/gpu_deep.rs` (the GPU-touching tests skip cleanly without an
+  adapter);
+  the older `tests/cli_blackbox.rs`/`tests/gpu_smoke.rs` suites of that era
+  are not part of this checkout.
