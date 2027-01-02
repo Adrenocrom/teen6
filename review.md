@@ -1,3 +1,91 @@
+# teen6 code review — round 5 (2027-01-02, wave C SWA supervisor re-audit)
+
+## Scope & method
+
+Supervisor source-audit of the uncommitted wave C (memo item 3: hybrid SWA
+layers interleaved into the --ssd spine). The audit verified SIX defect
+groups and delegated the repair; the repair landed and this round re-audited
+the repaired tree — whose only red was `swa_neutral_init_draw_law`, its
+zero-draws law invalidated BY the seeding fix. Round-5 ownership:
+tests/laws.rs (re-pin), src/cli.rs (GQA gate), tests/cli_swa.rs
+(normalization pin; the pre-wave cli_blackbox.rs harness was cut in the wave,
+its run_cli pattern lives there), review.md.
+
+## The six verified wave-C defects (one-line mechanisms)
+
+1. WGSL Uni struct field order ≠ the engine's uni fill 68..86 → every SWA
+   region pointer scrambled.
+2. ssd_h_row_base divided by uni.swa_n == 0 on swa-off builds (WGSL UB) +
+   a wrong N=1 doc fallback (fix: the layers+1 no-op stride).
+3. k_swa_proj_q block-diag W_q addressing broken in the host oracle mirror +
+   kernel (row stride n vs d; dots over full x) and k_swa_bwd_dx's Qᵀ term
+   used a constant dQ̂ index.
+4. Zero-init SWA tensors ⇒ every swa gradient identically zero (the dead
+   block; repaired by seed_tensor_fresh at the seed_for_rung R0 sigma/
+   anchor, tensors still Rung::R0, draws from the shared SplitMix64).
+5. Wave-test vacuity: neutral init / η=1e-30 / single-chunk regime made
+   findings 1–3 invisible (deviation exactly 0.00e+00 everywhere).
+6. Delegate-found extras, each repaired: window-mask law off-by-context in
+   5 kernels; K̂-ring reads +W·hkvd into the V half; GQA ring reads missing
+   the kvh·d offset; ring_commit rolling the V half from beyond-chunk words;
+   bwd_dv masked-pair p-weight loss.
+
+## Repair outcome
+
+The real-weights GPU↔host mirror holds ≈10 ULP relative on committed rows at
+hidden 16 AND at the GQA geometry hidden 256 (d 64, h_kv 2, h_q 4); trained
+(η 1e-2, 2 chunks) vs frozen (η 1e-30) twins give CE 12.19 vs 10.21 with
+every SWA tensor's codes MOVING under training; a new backward formula pin
+(deep_host::swa_backward_grads_match_hand_derivation) pins dWo/dA/dQ̂/dK̂/dV
+plus the swa-6 chunk-truncated-BPTT law.
+
+## The re-pin (verified arithmetic, tests/laws.rs)
+
+`swa_neutral_init_draw_law` → `swa_seeded_init_draw_law`. Verified in source:
+SplitMix64::next adds GOLDEN to the PUBLIC state once per draw (next_f01/
+next_f32_unit each call it exactly once; quantize_row is pure; seed_tensor_
+fresh draws rows·cols values), so d draws ⇒ s = seed + d·GOLDEN (mod 2⁶⁴
+exact). Hand-derived draws at the (16, 2, 4, every 2, W 64, 0x3333) fixture:
+embed 16·256 = 4096; one ssd block w_ssd_x 256 + w_ssd_b 64 + w_ssd_c 64 =
+384; one SEEDED swa block q n·d 256 + k 256 + v 256 + o 256 = 1024 (swa_geom
+(16) = (16, 1, 1)); b_out 512. Totals 6016 (swa) vs 5376 (off) ⇒
+off − swa = 640 = (1408 − 768), pinned exactly as
+rng_off.s == rng_swa.s.wrapping_sub(640·GOLDEN). Seeded asserts (flipped
+from the dead zero-seed law): swa codes NON-zero, alpha stays zero (the R0
+codec writes codes only), rung STILL Rung::R0. Part (a) kept, reworded as
+the no-swa-stack draw identity (⌊2/4⌋ = 0 ⇒ embed/alpha/b_out bit-equal).
+
+## The normalization-contract CLI pin (tests/cli_swa.rs)
+
+`plain_ssd_train_default_swa_window_collapses`: a plain `--ssd` train (hidden
+16, 2 layers, chunk 8, budget 128, one full 8-token chunk on real radv) with
+NO --swa flags must exit 0 — the DeepOptions default window 256 collapses,
+never refuses — and the STORED savefile's section-28 swa pair is (0, 0);
+sibling arm: `--swa-every 2 --swa-window 8` (below 16..=1024) still exits 1
+naming --swa-window and the range.
+
+## Round-5 extra: the GQA head-group gap (gated in CLI, NOT repaired in-core)
+
+swa_geom(n = 320 = 64·5) yields (64, 2, 5): heads_per_kv = 5/2 = 2 so kvh =
+h/(h_q/h_kv) sends query head 4 past the key-head set — a host-mirror slice
+panic / wrong GPU keys; no lawful h_kv exists for h_q 5 under h_kv ≤ 2
+(swa_hkv_for). n = 320 passes every prior arm, so a REAL exit-1 refusal was
+added beside the even-n arm in src/cli.rs (geometry named), plus a
+head-integrity comment + debug_assert on h_q % h_kv — comment-only was NOT
+enough (reachable violation). Reported to supervisor, unedited: the stale
+model.rs `deep_param_count_ssd_sw` doc still says the SWA tensors are
+"zero-seeded … zero draws" post-repair (doc-only stale, no behavior impact).
+
+## Honest limitation & suite
+
+GPU backward gradients rest on the formula pin + forward parity; no GPU-vs-
+host gradient diff exists (the round-3 open item). gpu_scale_rung_r2_n1024
+is not present in this tree's suite — zero known-reds; full matrix 62/62
+green (3 cli-swa + 5 gen-cli + 7 gen-sampling + 14 deep-host + 8 gpu-deep on
+real radv hardware + 25 laws).
+
+---
+
 # teen6 code review — round 3 (2026-12-29, post SSD-spine landing)
 
 # teen6 code review — round 4 (2026-12-29, second ssd pass + S-14)

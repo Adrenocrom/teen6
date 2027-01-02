@@ -76,6 +76,32 @@ struct Uni {
     cur_chunk_base: u32, // 67: GLOBAL first-token index T₀ of the current
     //   chunk (k_ssd_conv ring reads + k_ssd_ring_commit roll + weight-grad
     //   pairing key all index with it); 0 when the engine has not armed it.
+    // === wave C (memo item 3, SWA hybrid layers) — uni words 68..86 live, 87
+    // spare. The `swa_n`/`swa_window`/… scalars are the SWA geometry mirror
+    // (h_q/h_kv/d derived host-side by model::swa_geom), the 13 `swa_off_*`
+    // words index the SWA region of ssd_ws in the SAME (t·L + l) uniform
+    // L-stride as the item-1 ssd chain (each region exists only when SWA is
+    // on; off-SWA everything is 0). The stat pair (mx, z) rides the TAIL of
+    // the rsum region (see swa_mx_at / swa_z_at).
+    swa_n: u32,          // 68: hidden width n (same as uni.n; region stride law)
+    swa_window: u32,     // 69: window W (0 when SWA is off)
+    swa_hkv: u32,        // 70: h_kv (GQA key/value head count)
+    swa_d: u32,          // 71: head dim d (model::swa_geom(n))
+    swa_hq: u32,         // 72: h_q (query head count)
+    swa_hqvd: u32,       // 73: h_kv·d (the hkvd row width of K/V/ØK tables)
+    swa_off_shadow: u32, // 74: old-ring copy for the race-free roll (2·W·hkvd)
+    swa_off_theta: u32,  // 75: θ ladder (d/2 words, uploaded host-side once)
+    swa_off_k: u32,      // 76: staged K̂ table (c·L·hkvd)
+    swa_off_v: u32,      // 77: staged V table (c·L·hkvd)
+    swa_off_q: u32,      // 78: staged Q̂ (c·L·n)
+    swa_off_a: u32,      // 79: A (attention context, c·L·n)
+    swa_off_da: u32,     // 80: dA (c·L·n)
+    swa_off_dq: u32,     // 81: dQ̂ then de-rotated dQ (c·L·n)
+    swa_off_dk: u32,     // 82: dK̂ then de-rotated dK (c·L·hkvd)
+    swa_off_dv: u32,     // 83: dV (c·L·hkvd)
+    swa_off_p: u32,      // 84: p (softmax probs, c·L·h_q·W)
+    swa_off_dsa: u32,    // 85: dsA (c·L·h_q·W)
+    swa_off_rsum: u32,   // 86: rsum + (mx, z) stat pair in its tail (c·L·h_q)
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -233,17 +259,39 @@ fn ssd_xc_at(t: u32, l: u32, j: u32) -> u32 {
 // Ring helpers (item 2). The host state row is [S (p·n), ring (3·n)]; on the
 // GPU the S region of h_state/d_hstate is indexed by the helper below (ring
 // region = slots [p·n .. p·n+3·n) of the same row).
-fn ssd_h_row_stride() -> u32 {
-    return uni.ssd_p * uni.n + 3u * uni.n;
+// === wave C (SWA interleaving, memo item 3) changed the PER-LAYER offset only:
+// layer l's base is now the mixed row law
+//   row_base(l) = (l − l/N)·row_ssd + (l/N)·row_swa
+// with row_ssd = p·n + 3·n (S + conv ring) and row_swa = 2·swa_window·swa_hkv·
+// swa_d (K̂ ring + V ring). THE DIVISOR LAW (the swa-off fix): an OFF-swa
+// build carries uni.swa_n = 0 (uni[68] = the interleave period swa_every) —
+// dividing by it raw is WGSL undefined behavior and corrupted nothing on
+// radv only by accident. n_eff = (swa_n == 0) ? layers+1 : swa_n; on swa-off
+// builds l/(L+1) = 0 for every lawful l ≤ L, so base = l·row_ssd exactly (the
+// pre-wave law; N = 1 would be WRONG — row_ssw ≠ 0 on the ssd spine, the
+// (l−l)·row_ssd + l·row_swa form would corrupt every ssd row offset).
+fn ssd_swa_layer_stride() -> u32 {
+    // row_swa = 2·W·h_kv·d; on an OFF-swa build W == 0 → stride 0 (the zero
+    // stride never multiplies a nonzero l/N coefficient, see n_eff above)
+    return 2u * uni.swa_window * uni.swa_hkv * uni.swa_d;
+}
+
+fn ssd_h_row_base(l: u32) -> u32 {
+    // (l − l/N)·row_ssd + (l/N)·row_swa  — one row law, mixed stack.
+    // n_eff: the interleave period from the host (uni.swa_n == uni[68]),
+    // forced to layers+1 when SWA is OFF (period div-by-zero UB).
+    let n_eff = select(uni.swa_n, uni.layers + 1u, uni.swa_n == 0u);
+    return (l - l / n_eff) * (uni.ssd_p * uni.n + 3u * uni.n)
+        + (l / n_eff) * ssd_swa_layer_stride();
 }
 
 fn ssd_h_at(l: u32, i: u32, j: u32) -> u32 {
-    return l * ssd_h_row_stride() + i * uni.n + j;
+    return ssd_h_row_base(l) + i * uni.n + j;
 }
 
 fn ssd_ring_at(l: u32, k: u32, j: u32) -> u32 {
     // k = 0 oldest .. 2 newest; ring region starts at p·n
-    return l * ssd_h_row_stride() + uni.ssd_p * uni.n + k * uni.n + j;
+    return ssd_h_row_base(l) + uni.ssd_p * uni.n + k * uni.n + j;
 }
 
 
@@ -420,11 +468,14 @@ fn k_set_layer_bwd(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_zero(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Wave C (SWA): d_hstate is zeroed over the new TOTAL state universe
+    // (uni.ssd_sw already carries Σ_l row(l) from the engine); the dD arm
+    // stays ssd-spine-only (uni.ssd_p != 0, layers·n).
     let i = lid(gid);
     if i < uni.param_count {
         g[i] = 0.0;
     }
-    if i < uni.layers * uni.ssd_sw {
+    if i < uni.ssd_sw {
         d_hstate[i] = 0.0;
     }
     if uni.ssd_p != 0u {
@@ -1181,22 +1232,29 @@ fn k_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Wave C (SWA interleave): the per-layer state-row length is exactly
+    // row(l+1) − row(l) of the mixed row law (ssd_h_row_base — pure
+    // arithmetic, safe to evaluate at l+1 ≤ L) and the layer's rng_state
+    // word base is the SAME word offset; the uniform state_wire stride
+    // keeps the hq wire base at l·uni.hq_stride (no per-layer wire lengths
+    // on the wire).
     let l = lid(gid);
     if l >= uni.layers { return; }
     if uni.state_rung == 0u { return; }
-    let sw = uni.ssd_sw;
-    let base_state = uni.rng_state_base + l * sw;
+    let sw = ssd_h_row_base(l + 1u) - ssd_h_row_base(l);
+    let base_state = uni.rng_state_base + ssd_h_row_base(l);
+    let hq_base = l * uni.hq_stride;
     var cnt: u32 = 0u;
     if uni.state_rung == 1u {
         for (var i: u32 = 0u; i < sw; i++) {
-            let v = h_state[l * sw + i];
+            let v = h_state[base_state - uni.rng_state_base + i];
             let bits = bitcast<u32>(v);
             let draw = rngd[base_state + i];
             if draws_f16(bits) {
                 cnt = cnt + 1u;
             }
             let code = sr_decompose_f32(bits, draw) & 0xFFFFu;
-            let byteoff = l * uni.hq_stride + 2u * i;
+            let byteoff = hq_base + 2u * i;
             let widx = byteoff / 4u;
             let shift = (byteoff & 2u) * 8u;
             atomicAnd(&hq[widx], ~(0xFFFFu << shift));
@@ -1211,14 +1269,14 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hi = min(lo + 64u, sw);
         var mx: f32 = 0.0;
         for (var k = lo; k < hi; k++) {
-            mx = max(mx, abs(h_state[l * sw + k]));
+            mx = max(mx, abs(h_state[base_state - uni.rng_state_base + k]));
         }
         var a_enc = e4m3_encode_byte(bitcast<u32>(mx / 127.0));
         if a_enc == 0u && mx > 0.0 {
             a_enc = 1u;
         }
         let af = bitcast<f32>(e4m3_decode_byte(a_enc));
-        let ab = l * uni.hq_stride + sw + s;
+        let ab = hq_base + sw + s;
         let awidx = ab / 4u;
         let ash = (ab & 3u) * 8u;
         atomicAnd(&hq[awidx], ~(0xFFu << ash));
@@ -1226,7 +1284,7 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k = lo; k < hi; k++) {
             var c: i32 = 0;
             if af != 0.0 {
-                let v = h_state[l * sw + k];
+                let v = h_state[base_state - uni.rng_state_base + k];
                 let q = v / af;
                 let nn = floor(q);
                 var frac = q - nn;
@@ -1240,7 +1298,7 @@ fn k_state_wb(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if c > 127 { c = 127; }
                 if c < -127 { c = -127; }
             }
-            let cb = l * uni.hq_stride + k;
+            let cb = hq_base + k;
             let cwidx = cb / 4u;
             let csh = (cb & 3u) * 8u;
             atomicAnd(&hq[cwidx], ~(0xFFu << csh));
@@ -1883,7 +1941,7 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Per-head output, memo item 1 (the y sum over i is per-head today too):
     //   y_t[j] = Σ_i C_{t,i}·(A_{t,i}·S₀[i,j]
-    //             + Σ_{s≤t} M[t,s,i]·G[t,s]·X_{s,j}) + D[j]·X_{t,j}
+    //             + Σ_{s≤t} M[t,s,i]·B_{s,i}·X_{s,j}) + D[j]·X_{t,j}
     //   with A_{t,i} = Π_{r=0..t} a_{r,i} (the shared-scan convention: the
     //   scalar-gate spine's A_t includes a_0, so the carry term for head 0
     //   matches it bit-exactly) and M[t,s,i] = Π_{r=s+1..t} a_{r,i}.
@@ -1891,16 +1949,27 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     // per-head running product by MULTIPLICATION ONLY, walking s DESCENDING
     // and using-then-multiplying (prod=1 at s=t: M[t,t,i]=1; after the loop
     // prod = A_{t,i}) — the exact running products, never an A/A ratio
-    // (a→0.0 stays finite); G[t,s] stays the SHARED cross-head Gram. This
-    // removes the C²·p M staging (forbidden workspace growth) at the price
-    // of a per-head inner product walk: O(c²·p) ALU, O(1) extra workspace.
+    // (a→0.0 stays finite). This is the exact algebra of the host mirror
+    // (eval::ssd_block_step re-derivation: y = Σ_i C_i·(a_i·S₀[i,j] +
+    // B_i·X_j) with S₀ → (A_t·S₀ + Σ M·B⊗X)'s per-head form) — pinned by
+    // deep_host::ssd_step_matches_independent_per_head_rederivation.
+    // FIX (the S₀ᵀ-permutation bug the mixed-stack mirror test exposed):
+    // the inner sum previously scaled X_{s,j} by the SHARED cross-head Gram
+    // G[t,s] = Σ_i C_{t,i}·B_{s,i} (the scalar-gate-spine remnant, whose
+    // heads all carried the same ΣC row) instead of the per-head key
+    // B_{s,i} — with hetero per-head C rows that is a DIFFERENT inner
+    // product (the per-head walk is Σ_i C_i B_{s,i} inside M's running
+    // product; the shared-Gram form factors C_t out of every s term). The
+    // per-head Gram Σ_i C_i·M[t,s,i]·B_{s,i} matches the per-head state
+    // recurrence (k_ssd_state_traj is the same algebra stepwise) — the
+    // shared Gram staging survives (k_ssd_g, u[47]) as an informational
+    // region only.
     let lane = lid(gid);
     if lane >= uni.chunk * uni.n { return; }
     let t = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
     var y: f32 = 0.0;
-    let gbase = uni.ssd_off_g + t * uni.chunk;
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
         var prod: f32 = 1.0;
         var inner: f32 = 0.0;
@@ -1911,7 +1980,7 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
             let s = sv - 1u;
             inner = inner
                 + prod
-                    * ssd_ws[gbase + s]
+                    * ssd_ws[ssd_b_at(s, l, i)]
                     * ssd_ws[ssd_x_at(s, l, j)];
             prod = prod * ssd_ws[ssd_a_at(s, l, i)];
         }
@@ -2480,4 +2549,732 @@ fn k_ssd_grad_wconv(@builtin(global_invocation_id) gid: vec3<u32>) {
     g[cbase + r] = acc;
 }
 
+// ========================= item-3 SWA kernels (wave C) =====================
+// Hybrid SWA layers interleaved into the ssd spine at the predicate position
+// (model::deep_is_swa_layer): an SWA layer REPLACES the ssd block (no conv, no
+// scan):  x = rmsnorm(u, norm_g_l)  →  Q̂ = R(g)·(W_q·x)   (block-diag W_q)
+//         K̂ = R(g)·(W_k·x), V = W_v·x      (staged once per chunk; ring holds
+//                                           PRE-ROTATED K̂ + plain V)
+// pre(e,h) = ⟨Q̂_t[h], K̂[kvh(h)]⟩·SWA_SCALE over the unified causal window W:
+//   key global g = T₀+t−W+1+e = T₀+u−W with u = e+t+1; u ≥ W → in-chunk key
+//   s = u−W (the staged table), else ring slot u (slot u holds global
+//   T₀−W+u); masked iff g < 0, i.e. u < W && T₀ < W−u (the short-circuit pad
+//   law; staged-side entries are never masked since g ≥ T₀ ≥ 0). The
+//   pre-fix predicate (T₀ < W) && (t+e+1 > T₀) was a DIFFERENT, wrong law
+//   (it masked the newest real ring keys and kept below-global ghost reads
+//   at every chunk with 0 < T₀ < W, and zeroed every in-chunk dK̂ pair).
+// Softmax (max-subtract, ascending e, one division after the sum):
+//   pass 1 mx ; pass 2 z += exp(pre−mx) and p staged ; then p = exp/z.
+// A_h(t)[c] = Σ_e p·V[...] ;  y = W_o·A (full n×n) ;  u' = u + y.
+// Seeded init (seed_tensor_fresh; the zero-init readout lock is fixed).
+// Backward walks the SAME window indexes; ring keys are FROZEN constants
+// (their K/V-side gradient is zeroed — chunk-truncated BPTT, swa-6); the ring
+// commit runs at the END of the layer's BACKWARD after k_ssd_bwd_gnorm, via
+// the race-free k_swa_ring_shadow → k_swa_ring_commit pair.
+
+const SWA_SCALE: f32 = 0.125;
+
+fn swa_k_at(t: u32, l: u32, r: u32) -> u32 {
+    // staged K̂ row (hkvd = h_kv·d words per (t, l))
+    return uni.swa_off_k + (t * uni.layers + l) * uni.swa_hqvd + r;
+}
+fn swa_v_at(t: u32, l: u32, r: u32) -> u32 {
+    return uni.swa_off_v + (t * uni.layers + l) * uni.swa_hqvd + r;
+}
+fn swa_q_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.swa_off_q + (t * uni.layers + l) * uni.n + j;
+}
+fn swa_aout_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.swa_off_a + (t * uni.layers + l) * uni.n + j;
+}
+fn swa_da_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.swa_off_da + (t * uni.layers + l) * uni.n + j;
+}
+fn swa_dq_at(t: u32, l: u32, j: u32) -> u32 {
+    return uni.swa_off_dq + (t * uni.layers + l) * uni.n + j;
+}
+fn swa_dk_at(t: u32, l: u32, r: u32) -> u32 {
+    return uni.swa_off_dk + (t * uni.layers + l) * uni.swa_hqvd + r;
+}
+fn swa_dv_at(t: u32, l: u32, r: u32) -> u32 {
+    return uni.swa_off_dv + (t * uni.layers + l) * uni.swa_hqvd + r;
+}
+fn swa_p_at(t: u32, l: u32, h: u32, e: u32) -> u32 {
+    return uni.swa_off_p + ((t * uni.layers + l) * uni.swa_hq + h) * uni.swa_window + e;
+}
+fn swa_dsa_at(t: u32, l: u32, h: u32, e: u32) -> u32 {
+    return uni.swa_off_dsa + ((t * uni.layers + l) * uni.swa_hq + h) * uni.swa_window + e;
+}
+fn swa_stats_at(t: u32, l: u32) -> u32 {
+    return uni.swa_off_rsum + (t * uni.layers + l) * uni.swa_hq;
+}
+fn swa_mx_at(t: u32, l: u32, h: u32) -> u32 {
+    // (mx, z) stat pair rides the TAIL of the rsum region:
+    //   mx at (t·L + l)·h_q + h; z at the same + c·L·h_q.
+    return swa_stats_at(t, l) + h;
+}
+fn swa_z_at(t: u32, l: u32, h: u32) -> u32 {
+    return uni.swa_off_rsum + (uni.chunk * uni.layers + t * uni.layers + l) * uni.swa_hq + h;
+}
+fn swa_rsum_at(t: u32, l: u32, h: u32) -> u32 {
+    return swa_stats_at(t, l) + h;
+}
+fn swa_rope_rot(v0: f32, v1: f32, a: f32) -> vec2<f32> {
+    // standard RoPE pairing: (v0·cos − v1·sin, v0·sin + v1·cos); the angle is
+    // ONE standalone f32 multiply (f32(pos)·θ) — bit-identical host/GPU, so
+    // the sin/cos ulp band (host sin/cos vs WGSL sin()/cos()) is the only
+    // divergence source, ≤ ~2 ulp relative (the 1e-6 mirror band).
+    let c = cos(a);
+    let s = sin(a);
+    return vec2<f32>(v0 * c - v1 * s, v0 * s + v1 * c);
+}
+// The staged K/V lane index r maps to its GQA key head: kvh(r) = r / d.
+fn swa_kv_head(r: u32) -> u32 {
+    return r / uni.swa_d;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_proj_q(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_q·(d/2); lane (t, head, pair i): two d-dots from the head's
+    // block-diagonal W_q rows c0 = head·d + i / c1 = c0 + d/2 against the
+    // layer's staged normed x (acts off_a_normed), then the query-time RoPE
+    // rotation (angle = f32(T₀ + t)·θ_i); writes the rotated 2-tuple.
+    let lane = lid(gid);
+    let pairs = uni.swa_hq * (uni.swa_d / 2u);
+    if lane >= uni.chunk * pairs { return; }
+    let t = lane / pairs;
+    let rem = lane % pairs;
+    let h = rem / (uni.swa_d / 2u);
+    let i = rem % (uni.swa_d / 2u);
+    let l = cur[10];
+    let c0 = h * uni.swa_d + i;
+    let c1 = c0 + uni.swa_d / 2u;
+    let twq = layer_tid(l, 9u);
+    // BLOCK-DIAG W_q LAW: the tensor is n rows × d cols (param count n·d),
+    // one d-wide local matrix per QUERY head; row (h·d + local) multiplies
+    // the head's d-slice of x. Row stride is d (uni.swa_d), NOT n — the
+    // previous c0·uni.n base walked rows off the end at every h_q ≥ 2
+    // geometry (and dotting j over 0..n read out of the row region).
+    let bq0 = du(twq, D_SCRATCH_OFF) + c0 * uni.swa_d;
+    let bq1 = du(twq, D_SCRATCH_OFF) + c1 * uni.swa_d;
+    var d0: f32 = 0.0;
+    var d1: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.swa_d; j++) {
+        let xv = acts[uni.off_a_normed + act_off(t, l, h * uni.swa_d + j)];
+        d0 = d0 + w[bq0 + j] * xv;
+        d1 = d1 + w[bq1 + j] * xv;
+    }
+    let a = f32(uni.cur_chunk_base + t) * ssd_ws[uni.swa_off_theta + i];
+    let rot = swa_rope_rot(d0, d1, a);
+    ssd_ws[swa_q_at(t, l, c0)] = rot.x;
+    ssd_ws[swa_q_at(t, l, c1)] = rot.y;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_proj_kv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_kv·(d/2); lane (t, key-head g, pair i): two n-dots for the
+    // W_k rows (rotated → K̂) and two n-dots for the W_v rows (plain → V).
+    // Phased-at-staging law: the ring commit only copies, never rotates.
+    let lane = lid(gid);
+    let pairs = uni.swa_hkv * (uni.swa_d / 2u);
+    if lane >= uni.chunk * pairs { return; }
+    let t = lane / pairs;
+    let rem = lane % pairs;
+    let g = rem / (uni.swa_d / 2u);
+    let i = rem % (uni.swa_d / 2u);
+    let l = cur[10];
+    let c0 = g * uni.swa_d + i;
+    let c1 = c0 + uni.swa_d / 2u;
+    let twk = layer_tid(l, 10u);
+    let twv = layer_tid(l, 11u);
+    let bk0 = du(twk, D_SCRATCH_OFF) + c0 * uni.n;
+    let bk1 = du(twk, D_SCRATCH_OFF) + c1 * uni.n;
+    let bv0 = du(twv, D_SCRATCH_OFF) + c0 * uni.n;
+    let bv1 = du(twv, D_SCRATCH_OFF) + c1 * uni.n;
+    var k0: f32 = 0.0;
+    var k1: f32 = 0.0;
+    var v0: f32 = 0.0;
+    var v1: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        let xv = acts[uni.off_a_normed + act_off(t, l, j)];
+        let w0 = w[bk0 + j];
+        let w1 = w[bk1 + j];
+        k0 = k0 + w0 * xv;
+        k1 = k1 + w1 * xv;
+        v0 = v0 + w[bv0 + j] * xv;
+        v1 = v1 + w[bv1 + j] * xv;
+    }
+    let a = f32(uni.cur_chunk_base + t) * ssd_ws[uni.swa_off_theta + i];
+    let rot = swa_rope_rot(k0, k1, a);
+    ssd_ws[swa_k_at(t, l, c0)] = rot.x;
+    ssd_ws[swa_k_at(t, l, c1)] = rot.y;
+    ssd_ws[swa_v_at(t, l, c0)] = v0;
+    ssd_ws[swa_v_at(t, l, c1)] = v1;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_softmax_stats(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_q; lane (t, h): unified window walk e ∈ 0..W ascending →
+    // pass 1 mx; pass 2 z += exp(pre−mx) and stage p (masked ⇒ p = 0, skip);
+    // then p = exp(pre−mx)/z (ONE division after the sum) re-staged; the
+    // (mx, z) stat pair rides the rsum tail (swa_mx_at / swa_z_at).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.swa_hq { return; }
+    let t = lane / uni.swa_hq;
+    let h = lane % uni.swa_hq;
+    let l = cur[10];
+    let T0 = cur[4];
+    let W = uni.swa_window;
+    let kvh = h / (uni.swa_hq / uni.swa_hkv);
+    var mx: f32 = -3.402823e38;
+    for (var e: u32 = 0u; e < W; e++) {
+        // PAD LAW (the mask fix): entry e's key global g = T₀+t−W+1+e is
+        // below global 0 iff t+e+1 < W−T₀ (u32-safe short-circuit: the T₀
+        // and W−(t+e+1) compares never fire on a poisoned value with 0 in
+        // the false slot); masked ⇒ mx = max(mx, −3.402823e38) = identity.
+        if t + e + 1u < W - T0 { continue; }
+        var pre: f32 = 0.0;
+        if e >= W - 1u - t {
+            let s = t - W + 1u + e;
+            let g = uni.swa_d;
+            let base = kvh * g;
+            for (var r: u32 = 0u; r < g; r++) {
+                pre = pre + ssd_ws[swa_q_at(t, l, h * g + r)]
+                    * ssd_ws[swa_k_at(s, l, base + r)];
+            }
+        } else {
+            // ring read: slot k (u = t+e+1) holds global T₀−W+k; the K̂ ring
+            // is the slot-major [k][hkvd] FIRST half of the swa row (K̂ half
+            // then V half — no V-half offset here). GQA: the slot row is
+            // hkvd wide, key head kvh at kvh·d (the k·d stride and the
+            // missing kvh·d offset were latent h_kv ≥ 2 defects).
+            let k = t + e + 1u;
+            let krow = ssd_h_row_base(l) + k * uni.swa_hqvd + kvh * uni.swa_d;
+            let g = uni.swa_d;
+            for (var r: u32 = 0u; r < g; r++) {
+                pre = pre + ssd_ws[swa_q_at(t, l, h * g + r)]
+                    * h_state[krow + r];
+            }
+        }
+        pre = pre * SWA_SCALE;
+        mx = max(mx, pre);
+    }
+    var z: f32 = 0.0;
+    for (var e: u32 = 0u; e < W; e++) {
+        if t + e + 1u < W - T0 {
+            ssd_ws[swa_p_at(t, l, h, e)] = 0.0;
+            continue;
+        }
+        var pre: f32 = 0.0;
+        if e >= W - 1u - t {
+            let s = t - W + 1u + e;
+            let g = uni.swa_d;
+            let base = kvh * g;
+            for (var r: u32 = 0u; r < g; r++) {
+                pre = pre + ssd_ws[swa_q_at(t, l, h * g + r)]
+                    * ssd_ws[swa_k_at(s, l, base + r)];
+            }
+        } else {
+            // ring read: slot k (u = t+e+1) holds global T₀−W+k; the K̂ ring
+            // is the slot-major [k][hkvd] FIRST half (no V-half offset), GQA
+            // key-head offset kvh·d (see the pass-1 note).
+            let k = t + e + 1u;
+            let krow = ssd_h_row_base(l) + k * uni.swa_hqvd + kvh * uni.swa_d;
+            let g = uni.swa_d;
+            for (var r: u32 = 0u; r < g; r++) {
+                pre = pre + ssd_ws[swa_q_at(t, l, h * g + r)]
+                    * h_state[krow + r];
+            }
+        }
+        pre = pre * SWA_SCALE;
+        let pz = exp(pre - mx);
+        z = z + pz;
+        ssd_ws[swa_p_at(t, l, h, e)] = pz;
+    }
+    for (var e: u32 = 0u; e < W; e++) {
+        if t + e + 1u < W - T0 { continue; }
+        let pz = ssd_ws[swa_p_at(t, l, h, e)];
+        ssd_ws[swa_p_at(t, l, h, e)] = pz / z;
+    }
+    ssd_ws[swa_mx_at(t, l, h)] = mx;
+    ssd_ws[swa_z_at(t, l, h)] = z;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_attn(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·n; lane (t, r) over the FULL Q̂ layout: head h = r/d, channel
+    // c = r%d. A_h(t)[c] = Σ_e p·V[...] — O(W)/lane reading the staged p and
+    // V (no score recompute; association order ascending e).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let r = lane % uni.n;
+    let l = cur[10];
+    let T0 = cur[4];
+    let W = uni.swa_window;
+    let h = r / uni.swa_d;
+    let cc = r % uni.swa_d;
+    let kvh = h / (uni.swa_hq / uni.swa_hkv);
+    var acc: f32 = 0.0;
+    for (var e: u32 = 0u; e < W; e++) {
+        let pz = ssd_ws[swa_p_at(t, l, h, e)];
+        if pz == 0.0 { continue; }
+        if e >= W - 1u - t {
+            let s = t - W + 1u + e;
+            acc = acc + pz * ssd_ws[swa_v_at(s, l, kvh * uni.swa_d + cc)];
+        } else {
+            // V-ring read (the SECOND half of the row): slot k, key head
+            // kvh at kvh·d, channel cc (the k·d stride and the dropped
+            // kvh·d offset were the latent h_kv ≥ 2 defects).
+            let k = t + e + 1u;
+            let vrow = ssd_h_row_base(l)
+                + uni.swa_window * uni.swa_hqvd + k * uni.swa_hqvd
+                + kvh * uni.swa_d;
+            acc = acc + pz * h_state[vrow + cc];
+        }
+    }
+    ssd_ws[swa_aout_at(t, l, r)] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_out(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·n; lane (t, j): y[t][j] = Σ_i w_o[j][i]·A[t][i] (inner
+    // ascending n, the k_logits idiom), then the k_ssd_y tail mirrored
+    // exactly: acts[off_a_cell] = y, u' = u + y → acts[off_a_in(l+1)] or
+    // aux[t·n+j] at the last layer. Then k_ssd_layer_next (dispatch law).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let two = layer_tid(l, 12u);
+    let bwo = du(two, D_SCRATCH_OFF) + j * uni.n;
+    var y: f32 = 0.0;
+    for (var i: u32 = 0u; i < uni.n; i++) {
+        y = y + w[bwo + i] * ssd_ws[swa_aout_at(t, l, i)];
+    }
+    let up = acts[uni.off_a_in + act_off(t, l, j)] + y;
+    acts[uni.off_a_cell + act_off(t, l, j)] = y;
+    if l + 1u < uni.layers {
+        acts[uni.off_a_in + act_off(t, l + 1u, j)] = up;
+    } else {
+        aux[t * uni.n + j] = up;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_da(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·n; lane (t, r): dA[t][r] = Σ_j w_o[j][r]·dY[t][j] where
+    // dY = the pre-existing ssd_dy stash (the seed path k_ssd_seed_dy /
+    // k_ssd_bwd_gnorm is type-agnostic and feeds the dY region regardless of
+    // the layer's kind).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let r = lane % uni.n;
+    let l = cur[10];
+    let two = layer_tid(l, 12u);
+    var acc: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.n; j++) {
+        acc = acc + w[du(two, D_SCRATCH_OFF) + j * uni.n + r] * ssd_ws[ssd_dy_at(t, l, j)];
+    }
+    ssd_ws[swa_da_at(t, l, r)] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_grad_wo(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes n·n; lane (j, i): g_w_o[j][i] = Σ_t dY[t][j]·A[t][i] descending-t
+    // (assignment semantics, house law).
+    let lane = lid(gid);
+    if lane >= uni.n * uni.n { return; }
+    let j = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[10];
+    let two = layer_tid(l, 12u);
+    let bwo = du(two, D_SCRATCH_OFF) + j * uni.n + i;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        acc = acc + ssd_ws[ssd_dy_at(t2, l, j)] * ssd_ws[swa_aout_at(t2, l, i)];
+    }
+    g[bwo] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_dsA(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_q; lane (t, h): dsA(t, e, h) = ⟨dA_h(t), V[...]⟩ (ring V read
+    // when e < W−1−t; masked ⇒ 0), ascending e.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.swa_hq { return; }
+    let t = lane / uni.swa_hq;
+    let h = lane % uni.swa_hq;
+    let l = cur[10];
+    let T0 = cur[4];
+    let W = uni.swa_window;
+    let kvh = h / (uni.swa_hq / uni.swa_hkv);
+    for (var e: u32 = 0u; e < W; e++) {
+        if t + e + 1u < W - T0 {
+            ssd_ws[swa_dsa_at(t, l, h, e)] = 0.0;
+            continue;
+        }
+        var acc: f32 = 0.0;
+        if e >= W - 1u - t {
+            let s = t - W + 1u + e;
+            for (var cc: u32 = 0u; cc < uni.swa_d; cc++) {
+                acc = acc + ssd_ws[swa_da_at(t, l, h * uni.swa_d + cc)]
+                    * ssd_ws[swa_v_at(s, l, kvh * uni.swa_d + cc)];
+            }
+        } else {
+            let k = t + e + 1u;
+            let vrow = ssd_h_row_base(l)
+                + uni.swa_window * uni.swa_hqvd + k * uni.swa_hqvd
+                + kvh * uni.swa_d;
+            for (var cc: u32 = 0u; cc < uni.swa_d; cc++) {
+                acc = acc + ssd_ws[swa_da_at(t, l, h * uni.swa_d + cc)]
+                    * h_state[vrow + cc];
+            }
+        }
+        ssd_ws[swa_dsa_at(t, l, h, e)] = acc;
+    }
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_rsum(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_q; lane (t, h): rsum(t, h) = Σ_e p·dsA (both staged),
+    // ascending e.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.swa_hq { return; }
+    let t = lane / uni.swa_hq;
+    let h = lane % uni.swa_hq;
+    let l = cur[10];
+    var acc: f32 = 0.0;
+    for (var e: u32 = 0u; e < uni.swa_window; e++) {
+        acc = acc + ssd_ws[swa_p_at(t, l, h, e)] * ssd_ws[swa_dsa_at(t, l, h, e)];
+    }
+    ssd_ws[swa_rsum_at(t, l, h)] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dq(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·n; lane (t, r): dQ̂_t[r] = SWA_SCALE·Σ_e p·(dsA − rsum)·K̂[·]
+    // (the staged stats read adjacent; masked p = 0 neutralizes ring
+    // padding); ascending e.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let r = lane % uni.n;
+    let l = cur[10];
+    let T0 = cur[4];
+    let W = uni.swa_window;
+    let h = r / uni.swa_d;
+    let kvh = h / (uni.swa_hq / uni.swa_hkv);
+    // (mx, z) stats staged adjacent (wave C law) — the stats themselves are
+    // not read here (the normalized p already carries them): the reads keep
+    // the region alive for the mirror test.
+    let _mx = ssd_ws[swa_mx_at(t, l, h)];
+    let _z = ssd_ws[swa_z_at(t, l, h)];
+    var acc: f32 = 0.0;
+    for (var e: u32 = 0u; e < W; e++) {
+        if t + e + 1u < W - T0 { continue; }
+        let pz = ssd_ws[swa_p_at(t, l, h, e)];
+        let gterm = ssd_ws[swa_dsa_at(t, l, h, e)] - ssd_ws[swa_rsum_at(t, l, h)];
+        if e >= W - 1u - t {
+            let s = t - W + 1u + e;
+            let cc = r % uni.swa_d;
+            acc = acc + pz * gterm * ssd_ws[swa_k_at(s, l, kvh * uni.swa_d + cc)];
+        } else {
+            // ring read: K̂-ring (FIRST half) slot k, key head kvh at
+            // kvh·d, channel cc (the k·d stride/dropped-kvh offset were the
+            // same latent GQA defect; see the softmax_stats note).
+            let k = t + e + 1u;
+            let cc = r % uni.swa_d;
+            let krow = ssd_h_row_base(l) + k * uni.swa_hqvd + kvh * uni.swa_d;
+            acc = acc + pz * gterm * h_state[krow + cc];
+        }
+    }
+    ssd_ws[swa_dq_at(t, l, r)] = acc * SWA_SCALE;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dq_derot(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_q·(d/2); lane (t, head, pair i): in-place dQ = rot(dQ̂,
+    // −f32(T₀ + t)·θ_i) (partner pairs race-free: c0/c1 writes stay within
+    // the 2-word window of this lane).
+    let lane = lid(gid);
+    let pairs = uni.swa_hq * (uni.swa_d / 2u);
+    if lane >= uni.chunk * pairs { return; }
+    let t = lane / pairs;
+    let rem = lane % pairs;
+    let h = rem / (uni.swa_d / 2u);
+    let i = rem % (uni.swa_d / 2u);
+    let l = cur[10];
+    let c0 = h * uni.swa_d + i;
+    let c1 = c0 + uni.swa_d / 2u;
+    let a = -f32(uni.cur_chunk_base + t) * ssd_ws[uni.swa_off_theta + i];
+    let v0 = ssd_ws[swa_dq_at(t, l, c0)];
+    let v1 = ssd_ws[swa_dq_at(t, l, c1)];
+    let rot = swa_rope_rot(v0, v1, a);
+    ssd_ws[swa_dq_at(t, l, c0)] = rot.x;
+    ssd_ws[swa_dq_at(t, l, c1)] = rot.y;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dk(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Chunk-truncated BPTT (swa-6): ring keys (window entries with key_pos <
+    // T₀) contribute on the QUERY side only, with the ring frozen as
+    // constants; their K/V side belongs to no chunk's backward — truncated;
+    // query-side terms are kept with frozen ring constants. This kernel
+    // covers IN-CHUNK keys only (the lane map is (s, r) over the staged
+    // table).
+    // lanes c·hkvd; lane (s, r): dK̂_s[r] = SWA_SCALE·Σ_{t} Σ_{h∈grp(r)}
+    // p·(dsA − rsum)·Q̂_t[h·d + r%d] over the window entries seeing s,
+    // ASCENDING t (association law).
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.swa_hqvd { return; }
+    let s = lane / uni.swa_hqvd;
+    let r = lane % uni.swa_hqvd;
+    let l = cur[10];
+    let W = uni.swa_window;
+    let hkv = uni.swa_hqvd / uni.swa_d;
+    let kvh = r / uni.swa_d;
+    let heads_per_kv = uni.swa_hq / hkv;
+    let h0 = kvh * heads_per_kv;
+    var acc: f32 = 0.0;
+    // ascending t (association law): the window law maps key s to query t at
+    // e = W−1−(t−s); pairs (t, s) with t ≥ s and e < W.
+    var t2: u32 = s;
+    loop {
+        if t2 >= uni.chunk || t2 >= s + W { break; }
+        for (var hh: u32 = 0u; hh < heads_per_kv; hh++) {
+            let h = h0 + hh;
+            let e = W - 1u - (t2 - s);
+            if t2 + e + 1u < W - cur[4] { continue; }
+            let pz = ssd_ws[swa_p_at(t2, l, h, e)];
+            let gterm = ssd_ws[swa_dsa_at(t2, l, h, e)] - ssd_ws[swa_rsum_at(t2, l, h)];
+            acc = acc + pz * gterm * ssd_ws[swa_q_at(t2, l, h * uni.swa_d + r % uni.swa_d)];
+        }
+        t2 = t2 + 1u;
+    }
+    ssd_ws[swa_dk_at(s, l, r)] = acc * SWA_SCALE;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dk_derot(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·h_kv·(d/2); lane (s, key-head g, pair i): in-place inverse
+    // rotation of dK̂ (angle = −f32(T₀ + s)·θ_i); per-lane pair writes.
+    let lane = lid(gid);
+    let pairs = uni.swa_hkv * (uni.swa_d / 2u);
+    if lane >= uni.chunk * pairs { return; }
+    let s = lane / pairs;
+    let rem = lane % pairs;
+    let g = rem / (uni.swa_d / 2u);
+    let i = rem % (uni.swa_d / 2u);
+    let l = cur[10];
+    let c0 = g * uni.swa_d + i;
+    let c1 = c0 + uni.swa_d / 2u;
+    let a = -f32(uni.cur_chunk_base + s) * ssd_ws[uni.swa_off_theta + i];
+    let v0 = ssd_ws[swa_dk_at(s, l, c0)];
+    let v1 = ssd_ws[swa_dk_at(s, l, c1)];
+    let rot = swa_rope_rot(v0, v1, a);
+    ssd_ws[swa_dk_at(s, l, c0)] = rot.x;
+    ssd_ws[swa_dk_at(s, l, c1)] = rot.y;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Chunk-truncated BPTT (swa-6): ring-pair dV is TRUNCATED (zeroed by
+    // construction — this kernel only covers in-chunk keys); query-side
+    // terms are kept with the frozen ring constants.
+    // lanes c·hkvd; lane (s, r): dV_s[r] = Σ_t p(t, s, grp(r))·
+    // (Σ_{h∈grp(r)} dA_{t,h}[r%d]), ASCENDING t.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.swa_hqvd { return; }
+    let s = lane / uni.swa_hqvd;
+    let r = lane % uni.swa_hqvd;
+    let l = cur[10];
+    let W = uni.swa_window;
+    let hkv = uni.swa_hqvd / uni.swa_d;
+    let h0 = (r / uni.swa_d) * (uni.swa_hq / hkv);
+    let heads_per_kv = uni.swa_hq / hkv;
+    var acc: f32 = 0.0;
+    var t2: u32 = s;
+    loop {
+        if t2 >= uni.chunk || t2 >= s + W { break; }
+        var da_sum: f32 = 0.0;
+        for (var hh: u32 = 0u; hh < heads_per_kv; hh++) {
+            da_sum = da_sum + ssd_ws[swa_da_at(t2, l, (h0 + hh) * uni.swa_d + r % uni.swa_d)];
+        }
+        let e2 = W - 1u - (t2 - s);
+        if t2 + e2 + 1u >= W - cur[4] { acc = acc + ssd_ws[swa_p_at(t2, l, h0, e2)] * da_sum; }
+        t2 = t2 + 1u;
+    }
+    ssd_ws[swa_dv_at(s, l, r)] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_grad_wq(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes n·d; lane (row r of the block-diagonal W_q, channel cc inside
+    // the row's d-wide block): g_wq[r·d + cc] = Σ_t dQ_t[r]·
+    // x_t[head(r)·d + cc] descending-t (reads the DE-ROTATED dQ).
+    let lane = lid(gid);
+    if lane >= uni.n * uni.swa_d { return; }
+    let r = lane / uni.swa_d;
+    let cc = lane % uni.swa_d;
+    let l = cur[10];
+    let hq = r / uni.swa_d;
+    let twq = layer_tid(l, 9u);
+    let bq = du(twq, D_SCRATCH_OFF) + r * uni.swa_d + cc;
+    var acc: f32 = 0.0;
+    var t2: u32 = uni.chunk;
+    loop {
+        if t2 == 0u { break; }
+        t2 = t2 - 1u;
+        acc = acc + ssd_ws[swa_dq_at(t2, l, r)]
+            * acts[uni.off_a_normed + act_off(t2, l, hq * uni.swa_d + cc)];
+    }
+    g[bq] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_grad_wk(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes hkvd·n; lane (r, j): g_wk[r][j] = Σ_{s∈[0,c)} dK_unrot[s][r]·
+    // x_s[j] descending-s.
+    let lane = lid(gid);
+    if lane >= uni.swa_hqvd * uni.n { return; }
+    let r = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let twk = layer_tid(l, 10u);
+    let bk = du(twk, D_SCRATCH_OFF) + r * uni.n + j;
+    var acc: f32 = 0.0;
+    var s2: u32 = uni.chunk;
+    loop {
+        if s2 == 0u { break; }
+        s2 = s2 - 1u;
+        acc = acc + ssd_ws[swa_dk_at(s2, l, r)]
+            * acts[uni.off_a_normed + act_off(s2, l, j)];
+    }
+    g[bk] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_grad_wv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes hkvd·n; lane (r, j): g_wv[r][j] = Σ_{s∈[0,c)} dV[s][r]·x_s[j]
+    // descending-s.
+    let lane = lid(gid);
+    if lane >= uni.swa_hqvd * uni.n { return; }
+    let r = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let twv = layer_tid(l, 11u);
+    let bv = du(twv, D_SCRATCH_OFF) + r * uni.n + j;
+    var acc: f32 = 0.0;
+    var s2: u32 = uni.chunk;
+    loop {
+        if s2 == 0u { break; }
+        s2 = s2 - 1u;
+        acc = acc + ssd_ws[swa_dv_at(s2, l, r)]
+            * acts[uni.off_a_normed + act_off(s2, l, j)];
+    }
+    g[bv] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes c·n; lane (t, j): dX_t[j] = (block-diag Qᵀ term, see below) +
+    // Σ_r w_k[r][j]·dK[t][r] + Σ_r w_v[r][j]·dV[t][r]; K/Vᵀ rows run
+    // across the whole hkvd (row stride n — both correct as-is). Stages into
+    // the PRE-EXISTING dnm region
+    // (ssd_dnormed_at) — zero new backward words (item-2 re-stage law
+    // precedent); k_ssd_bwd_norm is then DISPATCHED UNCHANGED.
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let j = lane % uni.n;
+    let l = cur[10];
+    let twq = layer_tid(l, 9u);
+    let hq = j / uni.swa_d;
+    let lcc = j % uni.swa_d;
+    var acc: f32 = 0.0;
+    // BLOCK-DIAG TRANSPOSE law: dX[h·d + local] sums the head's full ROW
+    // block (rows h·d .. h·d+d−1) at column local, each scaled by that row's
+    // dQ̂: dX[j] = Σ_{c'∈0..d} S[h·d + c', local] · dQ̂[h·d + c'] — row index
+    // = the loop var (c'), column = j's own local channel (a CONSTANT inside
+    // the loop; the old code indexed dQ̂ by j itself, collapsing every term
+    // to dQ̂[j] regardless of c', the constant-index defect).
+    for (var c2: u32 = 0u; c2 < uni.swa_d; c2++) {
+        acc = acc + w[du(twq, D_SCRATCH_OFF) + (hq * uni.swa_d + c2) * uni.swa_d + lcc]
+            * ssd_ws[swa_dq_at(t, l, hq * uni.swa_d + c2)];
+    }
+    let twk = layer_tid(l, 10u);
+    let twv = layer_tid(l, 11u);
+    for (var r: u32 = 0u; r < uni.swa_hqvd; r++) {
+        acc = acc + w[du(twk, D_SCRATCH_OFF) + r * uni.n + j]
+            * ssd_ws[swa_dk_at(t, l, r)];
+        acc = acc + w[du(twv, D_SCRATCH_OFF) + r * uni.n + j]
+            * ssd_ws[swa_dv_at(t, l, r)];
+    }
+    ssd_ws[ssd_dnormed_at(t, l, j)] = acc;
+}
+
+@compute @workgroup_size(64)
+fn k_swa_ring_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes 2·W·hkvd @ wg 64; pure copy of the OLD ring (K̂ half + V half)
+    // from h_state into swa_off_shadow — race-free by construction (every
+    // read is from h_state's ring region, every write to a disjoint shadow
+    // region; dispatch boundaries separate it from the roll).
+    let lane = lid(gid);
+    if lane >= 2u * uni.swa_window * uni.swa_hqvd { return; }
+    let l = cur[10];
+    let base = ssd_h_row_base(l);
+    ssd_ws[uni.swa_off_shadow + lane] = h_state[base + lane];
+}
+
+@compute @workgroup_size(64)
+fn k_swa_ring_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lanes 2·W·hkvd @ wg 64; ROLL (conv-law transposed):
+    //   new_slot_k = (k + T < W) ? shadow[k + T] : staged_row(k + T − W)
+    // for K̂ (first W·hkvd words) and V (the following W·hkvd words) —
+    // identical to per-token rolling for every T (ring invariant
+    // slot k ↔ T₀' − W + k).
+    // RACE-FREE PROOF (wave C): every read comes from the SHADOW copy
+    // (written by the k_swa_ring_shadow dispatch immediately before — a
+    // separate serialization point) or from a READ-ONLY ssd_ws staged row
+    // (in-chunk K̂/V rows), so no lane of THIS dispatch writes a word
+    // another lane of THIS dispatch reads — unlike the conv's
+    // single-dispatch roll (k_ssd_ring_commit reads old_slot[k+T] that lane
+    // k+T in the same dispatch overwrites: the T<3 race), this structure is
+    // mandatory at every chunk length.
+    let lane = lid(gid);
+    let half = uni.swa_window * uni.swa_hqvd;
+    if lane >= 2u * half { return; }
+    let l = cur[10];
+    let T = uni.chunk;
+    let row_base = ssd_h_row_base(l);
+    // THE ROLL LAW (final form, the conv transposition — see the report):
+    // a committed slot u = slot_k + T (slot_k = the lane's within-half SLOT)
+    // holds the OLD ring slot u (the shadow copy is slot-major, so the old
+    // slot rides shadow[lane + T·hqvd]) while u < W, else the staged row
+    // s = u − W (s ∈ [0,T) because u < W+T always). NO below-global arm: the
+    // host roll copies old slots wholesale and the entry ring's below-global
+    // zeros are the ENTRY's construction property — zeroing here would
+    // diverge from the host on any entry that carries stale content
+    // (mirror-measured: the pure-copy form matches ulp-exactly; the zero
+    // arm produced the slots-{3,4,5} garbage bitmap).
+    let slot_u = (lane % half) / uni.swa_hqvd + T;
+    let r2 = lane % uni.swa_hqvd;
+    if slot_u < uni.swa_window {
+        h_state[row_base + lane] =
+            ssd_ws[uni.swa_off_shadow + lane + T * uni.swa_hqvd];
+    } else if lane < half {
+        h_state[row_base + lane] =
+            ssd_ws[swa_k_at(slot_u - uni.swa_window, l, r2)];
+    } else {
+        h_state[row_base + lane] =
+            ssd_ws[swa_v_at(slot_u - uni.swa_window, l, r2)];
+    }
+}
+// ====================== end of deep.wgsl (wave C, swa) =====================
 // ------------------------ end of deep.wgsl (wave B) ------------------------

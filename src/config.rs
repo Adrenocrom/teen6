@@ -52,6 +52,12 @@ pub struct DeepOptions {
     pub ssd: bool,
     pub dstate: usize,
     pub dstate_set: bool,
+    /// item-3 (SWA): interleave period (0 = off; presence of --swa-every is
+    /// the master switch; 1..=16).
+    pub swa_every: usize,
+    /// item-3 (SWA): unified causal window (default 256; lawful only with
+    /// swa_every != 0; 16..=1024).
+    pub swa_window: usize,
 }
 
 impl Default for DeepOptions {
@@ -65,6 +71,8 @@ impl Default for DeepOptions {
             ssd: false,
             dstate: 16,
             dstate_set: false,
+            swa_every: 0,
+            swa_window: 256,
         }
     }
 }

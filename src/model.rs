@@ -9,6 +9,96 @@ pub const SSD_DSTATE_MIN: usize = 1;
 pub const SSD_DSTATE_MAX: usize = 256;
 pub const SSD_DSTATE_DEFAULT: usize = 16;
 
+pub const SWA_EVERY_MIN: usize = 1;
+pub const SWA_EVERY_MAX: usize = 16;
+pub const SWA_WINDOW_MIN: usize = 16;
+pub const SWA_WINDOW_MAX: usize = 1024;
+pub const SWA_WINDOW_DEFAULT: usize = 256;
+
+// LAW (SWA interleave predicate, memo item 3): an SWA layer sits at every
+// position l with (swa_every != 0) && (l % N == N − 1); N = 1 → every layer.
+pub fn deep_is_swa_layer(d: &DeepParams, l: usize) -> bool {
+    d.swa_every != 0 && l % d.swa_every == d.swa_every - 1
+}
+
+/// Pinned geometry function (swa-2): (d, h_kv, h_q). No CLI knobs beyond
+/// `--swa-every`/`--swa-window`; the odd-n case is refused by the pregate
+/// (exit 1) so d is always even here.
+pub fn swa_geom(n: usize) -> (usize, usize, usize) {
+    if n % 64 == 0 {
+        (64, crate::model::swa_hkv_for(n / 64), n / 64)
+    } else if n > 64 {
+        // n even, n > 64 (n = 66, 68, …): single full-width head.
+        (n, 1, 1)
+    } else {
+        // n < 64 (n = 8, 16, 32, 48, …): single full-width head.
+        // n == 64 is covered by the first arm (64 % 64 == 0 → d = 64,
+        // h_q = 1 — same tuple the branch order produces).
+        (n, 1, 1)
+    }
+}
+
+/// GQA key/value head count: 2 when the query-head count reaches 4, else 1
+/// (integer group ratio m = h_q/h_kv is guaranteed by the arms above).
+fn swa_hkv_for(h_q: usize) -> usize {
+    if h_q >= 4 { 2 } else { 1 }
+}
+
+/// Geometrically derived (W, h_kv, d, h_q) of an SWA build (W = 0 when swa is
+/// off — every SWA region size and the θ ladder collapse with it).
+pub fn swa_geom_full(d: &DeepParams) -> (usize, usize, usize, usize) {
+    let n = d.nh;
+    let (dd, h_kv, h_q) = swa_geom(n);
+    (d.swa_window, h_kv, dd, h_q)
+}
+
+/// The RoPE θ ladder (swa-3): θ_i = f32((10000f64).powf(−2i/d)) for
+/// i ∈ 0..d/2 — computed on the HOST (f64 powf, one f32 cast) and uploaded
+/// bit-exact; NO kernel ever calls pow.
+pub fn swa_theta_ladder(n: usize) -> Vec<f32> {
+    let d = swa_geom(n).0;
+    (0..d / 2)
+        .map(|i| (10000f64).powf(-(2.0 * i as f64) / (d as f64)) as f32)
+        .collect()
+}
+
+/// Per-layer state words (swa-9): ssd layers p·n + 3·n, SWA layers
+/// 2·W·h_kv·d (K̂ ring + V ring, no cursor), non-ssd spines n.
+pub fn deep_layer_state_words(d: &DeepParams, l: usize, swa_every: usize) -> usize {
+    if !d.ssd {
+        return d.nh;
+    }
+    if is_swa(swa_every, l) {
+        let (w, h_kv, dd, _h_q) = swa_geom_full(d);
+        2 * w * h_kv * dd
+    } else {
+        d.dstate * d.nh + 3 * d.nh
+    }
+}
+
+/// Per-layer state word BASE (Σ_{l' < l} row(l')) — the mixed-stack offset
+/// law every GPU/host state toucher uses.
+pub fn deep_layer_state_base(d: &DeepParams, l: usize, swa_every: usize) -> usize {
+    let mut base = 0usize;
+    for l2 in 0..l.min(d.layers) {
+        base += deep_layer_state_words(d, l2, swa_every);
+    }
+    base
+}
+
+/// The exact total (Σ_l row(l)) — the rng cap, the k_zero bound, the buffer
+/// sizing law.
+pub fn deep_total_state_words(d: &DeepParams, swa_every: usize) -> usize {
+    (0..d.layers)
+        .map(|l| deep_layer_state_words(d, l, swa_every))
+        .sum()
+}
+
+fn is_swa(swa_every: usize, l: usize) -> bool {
+    swa_every != 0 && l % swa_every == swa_every - 1
+}
+
+
 // LAW (ssd multi-scale decay init, memo item 1). The per-head decay gate's
 // deterministic init is a log-ladder over dt: dt_i = DT_MIN *
 // (DT_MAX/DT_MIN)^(i/max(p-1,1)) for i = 0..p-1, and the per-head bias is the
@@ -155,6 +245,21 @@ pub struct DeepLayer {
     /// (same always-R0 rule as w_out). ssd-only; empty 0×0 placeholders off
     /// the ssd spine. Identity-init taps, zero seed-stream draws.
     pub w_conv: WTensor,
+    /// item-3 (SWA): the block-diagonal query projection (n×d, one d-wide
+    /// row block per query head), ALWAYS Rung::R0 and SEEDED (rung sigma/
+    /// anchor — the zero-init variant was the readout-lock anti-pattern:
+    /// every swa gradient vanished identically). 0×0 placeholders off-swa
+    /// and on non-SWA layers of a mixed stack.
+    pub w_swa_q: WTensor,
+    /// item-3 (SWA): the key projection (h_kv·d × n), rotated at staging
+    /// (phased K̂); ALWAYS R0, seeded, 0×0 placeholder off-swa.
+    pub w_swa_k: WTensor,
+    /// item-3 (SWA): the value projection (h_kv·d × n, unrotated); ALWAYS
+    /// R0, seeded, 0×0 placeholder off-swa.
+    pub w_swa_v: WTensor,
+    /// item-3 (SWA): the output projection (n×n, full — heads mix into the
+    /// residual); ALWAYS R0, seeded, 0×0 placeholder off-swa.
+    pub w_swa_o: WTensor,
 }
 
 #[derive(Clone)]
@@ -166,6 +271,11 @@ pub struct DeepParams {
     pub scan: bool,
     pub ssd: bool,
     pub dstate: usize,
+    /// item-3 (SWA): interleave period (0 = off; 1..=16 when on, section 28
+    /// records it; presence turns SWA on — the master switch).
+    pub swa_every: usize,
+    /// item-3 (SWA): window W (16..=1024 when on; lawful only with every!=0).
+    pub swa_window: usize,
     pub embed: WTensor,
     pub blocks: Vec<DeepLayer>,
     pub out_norm_g: Vec<u16>,
@@ -188,39 +298,64 @@ pub fn deep_param_count_scan(nh: usize, layers: usize) -> u64 {
 }
 
 pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
+    // LAW (delegate): the swa-off signature stays working ≡ S = 0.
+    deep_param_count_ssd_sw(nh, layers, p, 0, 0)
+}
+
+/// The item-3 (SWA hybrid) two-term parameter law (the wave C format break):
+///   P = (L − S)·(n² + 3·n·p + 7·n + p) + S·(n² + n·d + 2·n·h_kv·d + 2n)
+///       + 513·n + 256,
+/// S = L/N (floor; 0 when swa off — collapses to the item-2 law exactly).
+/// SWA per layer: w_swa_q n·d (block-diagonal) + w_swa_k h_kv·d·n +
+/// w_swa_v h_kv·d·n + w_swa_o n² + the carried b n (honest lanes; the SWA
+/// rmsnorm's norm_g n is already in the shared 513·n term via the n that
+/// every layer carries) + 2n. All four SWA tensors are ALWAYS R0 and SEEDED
+/// (rung sigma/anchor draws from the shared SplitMix64 stream — the former
+/// zero-init made every swa gradient identically zero, the readout-lock
+/// anti-pattern; the seeded block also shifts the draw stream for swa-having
+/// builds, so the draw identities below are per-build, not cross-build). FORMAT BREAK: the section-28 header grew two u64 words
+/// (swa_every, swa_window); old 5-word header payloads misparse and fail
+/// cleanly with SaveError (exit 3) — retrain required, no new section id.
+pub fn deep_param_count_ssd_sw(nh: usize, layers: usize, p: usize, swa_every: usize, swa_window: usize) -> u64 {
     let n = nh as u128;
     let l = layers as u128;
     let p = p as u128;
-    // LAW (ssd parameter count). Per layer: w_ssd_x n² + w_ssd_b p·n +
-    // w_ssd_c p·n + w_ssd_a p·n (p rows, one per dstate head — the per-head
-    // gate) + b_ssd_a p + b n + norm_g n + d_skip n + w_conv 4·n (the item-2
-    // causal depthwise k=4 conv: n rows of 4 taps, always R0) =
-    // n² + 3·n·p + 7·n + p.
-    // Shared: embed 256·n + out_norm_g n + w_out 256·n + b_out 256.
-    // P_ssd = L·(n² + 3·n·p + 7·n + p) + 513·n + 256. (+L·4n for w_conv on
-    // top of the item-1 formula L·(n² + 3np + 3n + p); the item-1 step was
-    // +L·(n·(p−1) + p) vs the old scalar-gate spine 4·L·n.)
-    // The scalar-gate layout of the pre-2027-01-02 spine (w_ssd_a 1×n, no
-    // b_ssd_a) is a DIFFERENT formula: old section-28 payloads fail the new
-    // clen law by construction — that is the memo-item-1 format break.
-    // This w_conv term is the memo-item-2 format break ON TOP of it: an old
-    // (item-1-era) s28 payload now ALSO fails the state-payload length law
-    // (state words grew from p·n to p·n + 3·n; the S/h read fires
-    // SaveError::StatePayload before the parse ends) and its per-layer tensor
-    // stream is one tensor short (SaveError::Truncated/Range at the w_conv
-    // read). No new spine identifier: old s26/s27 files are untouched.
-    // GPU law (2027-01-01 slot-4 fix): the layout's Adam lane universe EQUALS
-    // this law — the per-head bias is a REAL packed R0 tensor (slot 4, 1·p
-    // codes like d_skip), so its +p lanes are counted; the resume sidecar
-    // (sized from P_ssd) and the pack layout now agree exactly (previously a
-    // 0-word placeholder dropped L·p lanes → "moments 9456·9456 != 9464").
-    let per_layer = (n.checked_mul(n))
+    if swa_every == 0 || swa_window == 0 {
+        // off: today's law verbatim.
+        let per_layer = (n.checked_mul(n))
+            .and_then(|v| v.checked_add(3usize as u128 * p.checked_mul(n)?))
+            .and_then(|v| v.checked_add(4usize as u128 * n))
+            .and_then(|v| v.checked_add(3 * n))
+            .and_then(|v| v.checked_add(p));
+        let pc = per_layer
+            .and_then(|pl| l.checked_mul(pl))
+            .and_then(|v| v.checked_add(256 * n))
+            .and_then(|v| v.checked_add(n))
+            .and_then(|v| v.checked_add(256 * n))
+            .and_then(|v| v.checked_add(256));
+        return match pc {
+            Some(v) => u64::try_from(v).unwrap_or(u64::MAX),
+            None => u64::MAX,
+        };
+    }
+    let s = l / (swa_every as u128);
+    let (dd, h_kv, _h_q) = swa_geom(nh);
+    let d = dd as u128;
+    let nssd = l - s;
+    let per_ssd = (n.checked_mul(n))
         .and_then(|v| v.checked_add(3usize as u128 * p.checked_mul(n)?))
         .and_then(|v| v.checked_add(4usize as u128 * n))
         .and_then(|v| v.checked_add(3 * n))
         .and_then(|v| v.checked_add(p));
-    let pc = per_layer
-        .and_then(|pl| l.checked_mul(pl))
+    // SWA per layer: n² (W_o) + n·d (W_q block-diag) + 2·n·h_kv·d (W_k + W_v)
+    // + 2n (carried b n + norm_g n).
+    let per_swa = (n.checked_mul(n))
+        .and_then(|v| v.checked_add(n * d))
+        .and_then(|v| v.checked_add((h_kv as u128) * d * n * 2))
+        .and_then(|v| v.checked_add(2 * n));
+    let pc = per_ssd
+        .and_then(|ss| nssd.checked_mul(ss))
+        .and_then(|v| s.checked_mul(per_swa?).map(|sw| v + sw))
         .and_then(|v| v.checked_add(256 * n))
         .and_then(|v| v.checked_add(n))
         .and_then(|v| v.checked_add(256 * n))
@@ -229,6 +364,13 @@ pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
         Some(v) => u64::try_from(v).unwrap_or(u64::MAX),
         None => u64::MAX,
     }
+}
+
+/// The single source of truth for the SWA K/V head count derivation used by
+/// the param law and the engine geometry (swa-2: h_kv = 2 if h_q ≥ 4 else 1).
+pub fn swa_hkv_of(n: usize) -> usize {
+    let h_q = swa_geom(n).2;
+    if h_q >= 4 { 2 } else { 1 }
 }
 
 fn seed_tensor_fresh(t: &mut WTensor, rng: &mut SplitMix64, sigma: f32, anchor: bool) {
@@ -292,6 +434,11 @@ impl DeepLayer {
             d_skip: Vec::new(),
             b_ssd_a: Vec::new(),
             w_conv: WTensor::new(0, 0, slab, rung),
+            // item-3 (SWA): off-swa placeholder 0×0 tensors (zero lanes).
+            w_swa_q: WTensor::new(0, 0, slab, rung),
+            w_swa_k: WTensor::new(0, 0, slab, rung),
+            w_swa_v: WTensor::new(0, 0, slab, rung),
+            w_swa_o: WTensor::new(0, 0, slab, rung),
         }
     }
 
@@ -336,6 +483,11 @@ impl DeepLayer {
         for j in 0..nh {
             w_conv.quantize_row(j, &[1.0, 0.0, 0.0, 0.0]);
         }
+        // item-3 (SWA placeholder rows, wave C): the ssd layers of a mixed
+        // stack carry 0×0 ssd-tensor placeholders INTO THE SWA SLOTS (and
+        // real b/norm_g); the SWA layers themselves build the SEEDED 4-tensor
+        // block (seed_tensor_fresh — see new_swa) with 0×0 placeholders
+        // in the ssd slots. new_swa_ex dispatches by the predicate.
         Self {
             w_in_c: WTensor::new(0, 0, slab, rung),
             w_in_g: WTensor::new(0, 0, slab, rung),
@@ -350,6 +502,57 @@ impl DeepLayer {
             d_skip: vec![crate::matter::f16_code(1.0); nh],
             b_ssd_a,
             w_conv,
+            // 0×0 SWA placeholders on ssd layers (slots 9..12 of the pack
+            // layout get the 0×0 tensors there).
+            w_swa_q: WTensor::new(0, 0, slab, rung),
+            w_swa_k: WTensor::new(0, 0, slab, rung),
+            w_swa_v: WTensor::new(0, 0, slab, rung),
+            w_swa_o: WTensor::new(0, 0, slab, rung),
+        }
+    }
+
+    /// item-3 (wave C, FIXED): the SWA layer constructor. The w_swa_* readout
+    /// tensors are SEEDED (seed_tensor_fresh, rung-appropriate sigma/anchor —
+    /// see seed_for_rung) instead of the zero-init readout-lock anti-pattern:
+    /// at zero weights A = K̂ = Q̂ = dA = 0 ⇒ EVERY swa gradient (dWo = Σ
+    /// dY·Aᵀ, dWv = Σ dV·x, dWq ∝ K̂, dWk ∝ Q̂) is identically zero and the
+    /// swa layers never learn. The tensors stay Rung::R0 (the always-R0 pack/
+    /// savefile law is about the CODEC, not the values) and keep drawing from
+    /// the shared SplitMix64 stream. Draw-order change (documented
+    /// init-trade-off, the w_ssd_a zero-rows precedent): the four per-swa-block
+    /// seed draws now happen BEFORE b_out draws — tests/laws.rs's
+    /// `swa_neutral_init_draw_law` pins the pre-fix counts and is ANOTHER
+    /// AGENT'S file; the follow-up owner updates it.
+    fn new_swa(nh: usize, slab: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+        let (dd, h_kv, _h_q) = swa_geom(nh);
+        let (sigma, anchor) = seed_for_rung(rung);
+        let mut w_swa_q = WTensor::new(nh, dd, slab, Rung::R0);
+        let mut w_swa_k = WTensor::new(h_kv * dd, nh, slab, Rung::R0);
+        let mut w_swa_v = WTensor::new(h_kv * dd, nh, slab, Rung::R0);
+        let mut w_swa_o = WTensor::new(nh, nh, slab, Rung::R0);
+        seed_tensor_fresh(&mut w_swa_q, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_swa_k, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_swa_v, rng, sigma, anchor);
+        seed_tensor_fresh(&mut w_swa_o, rng, sigma, anchor);
+        Self {
+            w_in_c: WTensor::new(0, 0, slab, rung),
+            w_in_g: WTensor::new(0, 0, slab, rung),
+            w_rec_c: WTensor::new(0, 0, slab, rung),
+            w_rec_g: WTensor::new(0, 0, slab, rung),
+            b: vec![0u16; nh],
+            norm_g: vec![crate::matter::f16_code(1.0); nh],
+            w_ssd_b: WTensor::new(0, 0, slab, rung),
+            w_ssd_c: WTensor::new(0, 0, slab, rung),
+            w_ssd_x: WTensor::new(0, 0, slab, rung),
+            w_ssd_a: WTensor::new(0, 0, slab, rung),
+            d_skip: Vec::new(),
+            b_ssd_a: Vec::new(),
+            // w_conv is 0×0 on swa layers (the conv is dropped there).
+            w_conv: WTensor::new(0, 0, slab, rung),
+            w_swa_q,
+            w_swa_k,
+            w_swa_v,
+            w_swa_o,
         }
     }
 }
@@ -390,11 +593,57 @@ impl DeepParams {
         dstate: usize,
         rng: &mut SplitMix64,
     ) -> Self {
+        Self::new_swa_ex(nh, slab, layers, rung, mixed_rungs, scan, ssd, dstate, 0, 0, rng)
+    }
+
+    /// item-3 (wave C): the full constructor with the SWA switches. The
+    /// constructor validation mirrors the dstate debug_assert (the CLI
+    /// pregate refuses unlawfully; the constructor debug-asserts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_swa_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        swa_every: usize,
+        swa_window: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
         debug_assert!(!(scan && ssd), "the scan and ssd spines are exclusive");
         debug_assert!(
             !ssd || (crate::model::SSD_DSTATE_MIN..=crate::model::SSD_DSTATE_MAX)
                 .contains(&dstate),
             "ssd dstate is outside the lawful 1..=256 range (S-9); a p=0 ssd model would save a file no loader may accept"
+        );
+        // item-3 (wave C): NORMALIZE BEFORE VALIDATION (the swa-off collapse —
+        // the window only rides an ON interleave, mirroring the
+        // dstate-off-spine store below). The pairing + range laws validate the
+        // NORMALIZED spine, so callers carrying the DEFAULT window alongside
+        // swa_every 0 (the plain `--ssd` path hands (0, 256)) produce the
+        // lawful (0, 0) spine without tripping the pairing assert. A genuinely
+        // unlawful ssd input — (every ≠ 0, window 0), e.g. a tampered resume —
+        // normalizes to itself and still fires.
+        let swa_every_eff = if ssd { swa_every } else { 0 };
+        let swa_window_eff = if ssd && swa_every != 0 { swa_window } else { 0 };
+        debug_assert!(
+            !((swa_every_eff != 0) != (swa_window_eff != 0)),
+            "the SWA pairing law (swa_every != 0) XOR (swa_window != 0) is violated: both or neither must be set"
+        );
+        debug_assert!(
+            swa_every_eff == 0
+                || (crate::model::SWA_EVERY_MIN..=crate::model::SWA_EVERY_MAX)
+                    .contains(&swa_every_eff),
+            "swa_every outside 1..=16"
+        );
+        debug_assert!(
+            swa_window_eff == 0
+                || (crate::model::SWA_WINDOW_MIN..=crate::model::SWA_WINDOW_MAX)
+                    .contains(&swa_window_eff),
+            "swa_window outside 16..=1024"
         );
         let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
         let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
@@ -402,9 +651,13 @@ impl DeepParams {
         let mut embed = WTensor::new(nh, VOCAB, slab, embed_rung);
         seed_tensor_fresh(&mut embed, rng, embed_sigma, embed_anchor);
         let mut blocks = Vec::with_capacity(layers);
-        for _ in 0..layers {
+        for l in 0..layers {
             if ssd {
-                blocks.push(DeepLayer::new_ssd(nh, slab, dstate, mid_rung, rng));
+                if is_swa(swa_every, l) {
+                    blocks.push(DeepLayer::new_swa(nh, slab, mid_rung, rng));
+                } else {
+                    blocks.push(DeepLayer::new_ssd(nh, slab, dstate, mid_rung, rng));
+                }
             } else {
                 blocks.push(DeepLayer::new(nh, slab, mid_rung, scan, rng));
             }
@@ -428,6 +681,11 @@ impl DeepParams {
             scan,
             ssd,
             dstate: if ssd { dstate } else { 0 },
+            // the store IS the normalized pair (the single source of truth:
+            // the same `swa_every_eff` / `swa_window_eff` the asserts
+            // validated above).
+            swa_every: swa_every_eff,
+            swa_window: swa_window_eff,
             embed,
             blocks,
             out_norm_g: vec![crate::matter::f16_code(1.0); nh],
@@ -438,7 +696,13 @@ impl DeepParams {
 
     pub fn param_count(&self) -> u64 {
         if self.ssd {
-            deep_param_count_ssd(self.nh, self.layers, self.dstate)
+            deep_param_count_ssd_sw(
+                self.nh,
+                self.layers,
+                self.dstate,
+                self.swa_every,
+                self.swa_window,
+            )
         } else if self.scan {
             deep_param_count_scan(self.nh, self.layers)
         } else {
@@ -482,12 +746,31 @@ impl Params {
         dstate: usize,
         rng: &mut SplitMix64,
     ) -> Self {
+        Self::new_deep_swa_ex(nh, slab, layers, rung, mixed_rungs, scan, ssd, dstate, 0, 0, rng)
+    }
+
+    /// item-3 (wave C): the full Params constructor threading the SWA
+    /// switches through to DeepParams::new_swa_ex.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_deep_swa_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        swa_every: usize,
+        swa_window: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
         Self {
             nh,
             slab,
             layers,
             mixed_rungs,
-            deep: DeepParams::new_ssd_ex(
+            deep: DeepParams::new_swa_ex(
                 nh,
                 slab,
                 layers,
@@ -496,6 +779,8 @@ impl Params {
                 scan,
                 ssd,
                 dstate,
+                swa_every,
+                swa_window,
                 rng,
             ),
         }

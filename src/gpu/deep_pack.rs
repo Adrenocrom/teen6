@@ -121,119 +121,243 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
         false,
     );
     let mut layer_tensors = Vec::with_capacity(p.layers);
-    for blk in &p.blocks {
+    for (tensor_layer, blk) in p.blocks.iter().enumerate() {
         if p.ssd {
+            // item-3 (wave C): the slot map grows to stride 13.
+            // LAW (ssd slot map, stride 9 → 13, item 2 + item 3):
+            // [0]=w_ssd_b [1]=w_ssd_c [2]=w_ssd_x [3]=w_ssd_a (p·n codes)
+            // [4]=b_ssd_a (1·p REAL R0 codes on non-swa layers) [5]=b
+            // [6]=norm_g [7]=d_skip [8]=w_conv (the item-2 n×4 conv taps,
+            // ALWAYS R0, appended AFTER d_skip — slots 0..=7 keep their
+            // order) — on NON-swa layers of a mixed stack verbatim. On SWA
+            // layers: [0..3] = 0×0 w_ssd_? placeholders, [4] = 0×0 b_ssd_a,
+            // [5] = b (REAL), [6] = norm_g (REAL), [7] = 0×0 d_skip,
+            // [8] = 0×0 w_conv, [9..12] = the REAL zero-init R0
+            //   w_swa_q/k/v/o tensors.
+            // 0×0 placeholders are LANE-NEUTRAL (push_tensor advances
+            // codes/alpha/scratch by rows·cols = 0), so the lane universe
+            // still EQUALS the deep_param_count_ssd_sw law (the resume-
+            // identity contract).
+            let (swa_on, qw, kw, vw, ow) = if crate::model::deep_is_swa_layer(p, tensor_layer) {
+                let (dd, h_kv, _h_q) = crate::model::swa_geom(p.nh);
+                let qw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    p.nh,
+                    dd,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let kw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    h_kv * dd,
+                    p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let vw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    h_kv * dd,
+                    p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let ow = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    p.nh,
+                    p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                (true, qw, kw, vw, ow)
+            } else {
+                let q0 = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    0,
+                    0,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let k0 = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    0,
+                    0,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let v0 = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    0,
+                    0,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let o0 = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    0,
+                    0,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                (false, q0, k0, v0, o0)
+            };
+            // item-3 (wave C, the lane-neutral slot law): on the SWA layers
+            // the ssd slots (wb/wc/wx/wa/ba + d_skip + w_conv) are 0×0
+            // placeholders (b/norm_g stay REAL 1·n — the two honest lanes the
+            // param law carries per swa layer), so the lane universe stays
+            // EQUAL to deep_param_count_ssd_sw (the resume-identity contract;
+            // the Adam moment buffers are sized from param_count).
+            let (dims_wb, dims_wc, dims_wx, dims_wa, dims_ba, dims_ds, dims_wcv) = if swa_on {
+                ((0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0))
+            } else {
+                (
+                    (p.dstate, nh),
+                    (p.dstate, nh),
+                    (nh, nh),
+                    (p.dstate, nh),
+                    (1, p.dstate),
+                    (1, nh),
+                    (nh, 4),
+                )
+            };
+            let (b_rows, ng_rows) = if swa_on { (1, 1) } else { (1, 1) };
             let wb = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                p.dstate,
-                nh,
-                slab,
-                blk.w_ssd_b.rung,
-                false,
-            );
-            let wc = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                p.dstate,
-                nh,
-                slab,
-                blk.w_ssd_c.rung,
-                false,
-            );
-            let wx = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                nh,
-                nh,
-                slab,
-                blk.w_ssd_x.rung,
-                false,
-            );
-            let wa = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                p.dstate,
-                nh,
-                slab,
-                blk.w_ssd_a.rung,
-                false,
-            );
-            let ba = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                1,
-                p.dstate,
-                slab,
-                Rung::R0,
-                false,
-            );
-            let b = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                1,
-                nh,
-                slab,
-                Rung::R0,
-                false,
-            );
-            let ng = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                1,
-                nh,
-                slab,
-                Rung::R0,
-                false,
-            );
-            let ds = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                1,
-                nh,
-                slab,
-                Rung::R0,
-                false,
-            );
-            let wcv = push_tensor(
-                &mut tensors,
-                &mut codes_words,
-                &mut alpha_bytes,
-                &mut scratch_off,
-                p.nh,
-                4,
-                p.slab,
-                Rung::R0,
-                false,
-            );
-            // LAW (ssd slot map, stride 9, item 2): [0]=w_ssd_b [1]=w_ssd_c
-            // [2]=w_ssd_x [3]=w_ssd_a (p·n codes) [4]=b_ssd_a (1·p REAL R0
-            // codes, one per head — a trained tensor whose Adam lanes are part
-            // of param_count, mirroring d_skip) [5]=b [6]=norm_g [7]=d_skip
-            // [8]=w_conv (the item-2 n×4 conv taps, ALWAYS R0, appended AFTER
-            // d_skip — slots 0..=7 keep their order). The scratch_off advance
-            // inside push_tensor (+rows·cols) covers the taps automatically,
-            // so the lane universe now EQUALS the deep_param_count_ssd law
-            // L·(n²+3np+7n+p)+513n+256 (the resume-identity contract).
-            layer_tensors.push(vec![wb, wc, wx, wa, ba, b, ng, ds, wcv]);
-            continue;
-        }
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_wb.0,
+            dims_wb.1,
+            slab,
+            blk.w_ssd_b.rung,
+            false,
+        );
+        let wc = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_wc.0,
+            dims_wc.1,
+            slab,
+            blk.w_ssd_c.rung,
+            false,
+        );
+        let wx = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_wx.0,
+            dims_wx.1,
+            slab,
+            blk.w_ssd_x.rung,
+            false,
+        );
+        let wa = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_wa.0,
+            dims_wa.1,
+            slab,
+            blk.w_ssd_a.rung,
+            false,
+        );
+        let ba = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_ba.0,
+            dims_ba.1,
+            slab,
+            Rung::R0,
+            false,
+        );
+        let b = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            b_rows,
+            nh,
+            slab,
+            Rung::R0,
+            false,
+        );
+        let ng = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            ng_rows,
+            nh,
+            slab,
+            Rung::R0,
+            false,
+        );
+        let ds = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_ds.0,
+            dims_ds.1,
+            slab,
+            Rung::R0,
+            false,
+        );
+        let wcv = push_tensor(
+            &mut tensors,
+            &mut codes_words,
+            &mut alpha_bytes,
+            &mut scratch_off,
+            dims_wcv.0,
+            dims_wcv.1,
+            p.slab,
+            Rung::R0,
+            false,
+        );
+        // The b/norm_g slots are REAL on every layer (wave C law: every layer
+        // carries the b n + norm_g n lanes + the rmsnorm g); the swa
+        // placeholders (0×0) ride the swa slots [9..12] and the dropped ssd
+        // slots above. Rungs: placeholders use the wave's R0 template.
+        layer_tensors.push(vec![wb, wc, wx, wa, ba, b, ng, ds, wcv, qw, kw, vw, ow]);
+        continue;
+    }
         let in_c = push_tensor(
             &mut tensors,
             &mut codes_words,
@@ -425,6 +549,19 @@ pub fn pack_params(
     for (l, blk) in p.blocks.iter().enumerate() {
         let ids = &layout.layer_tensors[l];
         if layout.ssd {
+            if crate::model::deep_is_swa_layer(p, l) {
+                // SWA layer: pack the four zero-init R0 tensors into slots
+                // 9..12; slots 0..5 (0×0 placeholders) contribute nothing.
+                pack_tensor_into(&blk.w_swa_q, &layout.tensors[ids[9]], &mut codes, &mut alpha);
+                pack_tensor_into(&blk.w_swa_k, &layout.tensors[ids[10]], &mut codes, &mut alpha);
+                pack_tensor_into(&blk.w_swa_v, &layout.tensors[ids[11]], &mut codes, &mut alpha);
+                pack_tensor_into(&blk.w_swa_o, &layout.tensors[ids[12]], &mut codes, &mut alpha);
+                let bt = u16_tensor(p.nh, p.slab, &blk.b);
+                pack_tensor_into(&bt, &layout.tensors[ids[5]], &mut codes, &mut alpha);
+                let nt = u16_tensor(p.nh, p.slab, &blk.norm_g);
+                pack_tensor_into(&nt, &layout.tensors[ids[6]], &mut codes, &mut alpha);
+                continue;
+            }
             pack_tensor_into(&blk.w_ssd_b, &layout.tensors[ids[0]], &mut codes, &mut alpha);
             pack_tensor_into(&blk.w_ssd_c, &layout.tensors[ids[1]], &mut codes, &mut alpha);
             pack_tensor_into(&blk.w_ssd_x, &layout.tensors[ids[2]], &mut codes, &mut alpha);
@@ -543,7 +680,23 @@ pub fn unpack_params(
     );
     for (l, blk) in p.blocks.iter_mut().enumerate() {
         let ids = &layout.layer_tensors[l];
-        if layout.ssd {
+        let is_swa = layout.ssd && crate::model::deep_is_swa_layer(&*template, l);
+        if template.ssd {
+            if is_swa {
+                // SWA layer: read slots 9..12 back into the template's R0
+                // tensors; the template clone carries the shapes.
+                unpack_tensor(&mut blk.w_swa_q, &layout.tensors[ids[9]], codes, &alpha);
+                unpack_tensor(&mut blk.w_swa_k, &layout.tensors[ids[10]], codes, &alpha);
+                unpack_tensor(&mut blk.w_swa_v, &layout.tensors[ids[11]], codes, &alpha);
+                unpack_tensor(&mut blk.w_swa_o, &layout.tensors[ids[12]], codes, &alpha);
+                let mut bt = WTensor::new(1, p.nh, p.slab, Rung::R0);
+                unpack_tensor(&mut bt, &layout.tensors[ids[5]], codes, &alpha);
+                blk.b = read_u16_tensor(&bt);
+                let mut nt = WTensor::new(1, p.nh, p.slab, Rung::R0);
+                unpack_tensor(&mut nt, &layout.tensors[ids[6]], codes, &alpha);
+                blk.norm_g = read_u16_tensor(&nt);
+                continue;
+            }
             unpack_tensor(&mut blk.w_ssd_b, &layout.tensors[ids[0]], codes, &alpha);
             unpack_tensor(&mut blk.w_ssd_c, &layout.tensors[ids[1]], codes, &alpha);
             unpack_tensor(&mut blk.w_ssd_x, &layout.tensors[ids[2]], codes, &alpha);
@@ -596,26 +749,43 @@ pub fn unpack_params(
     let mut bot = WTensor::new(1, VOCAB, p.slab, Rung::R0);
     unpack_tensor(&mut bot, &layout.tensors[layout.b_out_tid], codes, &alpha);
     p.b_out = read_u16_tensor(&bot);
-    let state_words_per_layer = if layout.ssd {
-        // LAW (ssd state row, item 2): the state row is [S (p·n), ring (3·n)]
-        // — the last three normed inputs ride the row, mirroring
-        // savefile::deep_state_words.
-        layout.dstate * layout.nh + 3 * layout.nh
+    // LAW (per-layer state wire, wave C): the wire is the CONCATENATION of
+    // the per-layer wire payloads — each layer's wire length is derived from
+    // ITS row (deep_layer_state_words) by the state rung's formula; the
+    // mixed stack therefore has per-layer lengths. The reader walks the
+    // cumulative base (the same offset law the engine mirrors).
+    let total_wire: usize = if layout.ssd {
+        (0..p.layers)
+            .map(|l| {
+                let row = crate::model::deep_layer_state_words(&p, l, p.swa_every);
+                match state {
+                    StateMatter::Fp32 => 0,
+                    StateMatter::Fp16Sr => 2 * row,
+                    StateMatter::Int8Sr => {
+                        row + row.div_ceil(crate::state_matter::STATE_SLAB)
+                    }
+                }
+            })
+            .sum()
     } else {
-        layout.nh
+        0
     };
-    let state_len = match state {
-        StateMatter::Fp32 => 0,
-        StateMatter::Fp16Sr => 2 * state_words_per_layer,
-        StateMatter::Int8Sr => {
-            state_words_per_layer
-                + state_words_per_layer.div_ceil(crate::state_matter::STATE_SLAB)
-        }
-    };
-    let state_bytes = super::pack::bytes_word::unpack_bytes_le(state_words, state_len * p.layers);
+    let state_bytes = super::pack::bytes_word::unpack_bytes_le(state_words, total_wire);
     let mut h_q_layers = Vec::with_capacity(p.layers);
+    let mut cursor = 0usize;
     for l in 0..p.layers {
-        h_q_layers.push(state_bytes[l * state_len..(l + 1) * state_len].to_vec());
+        if layout.ssd {
+            let row = crate::model::deep_layer_state_words(&p, l, p.swa_every);
+            let wire = match state {
+                StateMatter::Fp32 => 0,
+                StateMatter::Fp16Sr => 2 * row,
+                StateMatter::Int8Sr => row + row.div_ceil(crate::state_matter::STATE_SLAB),
+            };
+            h_q_layers.push(state_bytes[cursor..cursor + wire].to_vec());
+            cursor += wire;
+        } else {
+            h_q_layers.push(Vec::new());
+        }
     }
     (p, h_q_layers)
 }

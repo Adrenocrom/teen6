@@ -21,11 +21,27 @@ type DeepPayload = (crate::model::DeepParams, Vec<Vec<f32>>, Vec<Vec<u8>>);
 type DeepStates = (Vec<Vec<f32>>, Vec<Vec<u8>>);
 
 pub fn deep_state_words(d: &crate::model::DeepParams) -> usize {
+    // LAW (state words, wave C): the ssd spine's row is mixed — per-layer
+    // ssd [S (p·n), ring (3·n)] / swa [K̂ ring, V ring] (2·W·h_kv·d); the
+    // TOTAL is Σ_l row(l) via the model single-source-of-truth fns, the
+    // snapshot/s5 wire stride is the LAST layer's row (the s5 payload
+    // carries one row: the last layer's state). Non-ssd spines stay n.
     if d.ssd {
-        d.dstate * d.nh + 3 * d.nh
+        crate::model::deep_layer_state_words(
+            d,
+            d.layers.max(1) - 1,
+            d.swa_every,
+        )
     } else {
         d.nh
     }
+}
+
+/// item-3 (wave C): the wire's LARGEST per-layer state row (the s28 stream
+/// reader's per-layer expectation walks the model predicate; the s5 payload
+/// and the snapshot row remain LAST-LAYER law).
+pub fn deep_state_words_s5(d: &crate::model::DeepParams) -> usize {
+    deep_state_words(d)
 }
 
 #[derive(Debug, PartialEq)]
@@ -348,6 +364,10 @@ fn read_deep_payload(
             d_skip: Vec::new(),
             b_ssd_a: Vec::new(),
             w_conv: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_swa_q: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_swa_k: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_swa_v: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            w_swa_o: crate::matter::WTensor::new(0, 0, slab, mid_rung),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -375,6 +395,8 @@ fn read_deep_payload(
         scan: false,
         ssd: false,
         dstate: 0,
+        swa_every: 0,
+        swa_window: 0,
         embed,
         blocks,
         out_norm_g,
@@ -499,6 +521,10 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
             d_skip: Vec::new(),
             b_ssd_a: Vec::new(),
             w_conv: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_swa_q: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_swa_k: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_swa_v: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            w_swa_o: crate::matter::WTensor::new(0, 0, slab, rec_rung),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -526,6 +552,8 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
         scan: true,
         ssd: false,
         dstate: 0,
+        swa_every: 0,
+        swa_window: 0,
         embed,
         blocks,
         out_norm_g,
@@ -536,31 +564,64 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
 }
 
 
+pub(crate) fn swa_layer(d: &crate::model::DeepParams, l: usize) -> bool {
+    crate::model::deep_is_swa_layer(d, l)
+}
+
+/// The variable per-layer tensor-stream length at layer l (wave C order law):
+/// ssd layers 9 tensors (…w_conv) + h/hq; swa layers 4 swa tensors (q/k/v/o)
+/// + b + norm_g + h/hq. Both carry NO d_skip/b_ssd_a on swa (empty), and swa
+/// pushes NO w_conv.
+fn s28_layer_len(d: &crate::model::DeepParams, l: usize) -> u64 {
+    let blk = &d.blocks[l];
+    if swa_layer(d, l) {
+        tensor_blob_len(&blk.w_swa_q)
+            + tensor_blob_len(&blk.w_swa_k)
+            + tensor_blob_len(&blk.w_swa_v)
+            + tensor_blob_len(&blk.w_swa_o)
+            + 8 + 2 * blk.b.len() as u64
+            + 8 + 2 * blk.norm_g.len() as u64
+    } else {
+        tensor_blob_len(&blk.w_ssd_b)
+            + tensor_blob_len(&blk.w_ssd_c)
+            + tensor_blob_len(&blk.w_ssd_x)
+            + tensor_blob_len(&blk.w_ssd_a)
+            + 8 + 2 * blk.b_ssd_a.len() as u64
+            + 8 + 2 * blk.b.len() as u64
+            + 8 + 2 * blk.norm_g.len() as u64
+            + 8 + 2 * blk.d_skip.len() as u64
+            + tensor_blob_len(&blk.w_conv)
+    }
+}
+
+/// The per-layer h payload lengths ride the layer's own row (wave C): the
+/// wire row is the exact per-layer state words (model::deep_layer_state_words)
+pub(crate) fn s28_layer_state_words(d: &crate::model::DeepParams, l: usize) -> usize {
+    crate::model::deep_layer_state_words(d, l, d.swa_every)
+}
+
+/// item-3 (wave C): the whole-stack state words — the engine's
+/// deep_total_state_words is the single source of truth (this wrapper kept
+/// the savefile layer decoupled; used by no caller today, kept for the law
+/// text locality).
+#[allow(dead_code)]
+pub(crate) fn s28_total_state_words(d: &crate::model::DeepParams) -> usize {
+    crate::model::deep_total_state_words(d, d.swa_every)
+}
+
 fn ssd_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
-    let mut len = 5 * 8; // layers, mixed, nh, slab, dstate
-    let state_words = deep_state_words(d);
-    let state_wire_len = state_wire_len_words(state_words, exec.state);
+    // item-3 (wave C): s28 header is SEVEN u64 words
+    // [layers][mixed][nh][slab][dstate][swa_every][swa_window]; the per-layer
+    // stream is variable by the predicate (ssd tensor order verbatim; swa
+    // q/k/v/o + b + norm_g) and the h/hq lengths are PER-LAYER rows.
+    let mut len = 7 * 8;
     len += tensor_blob_len(&d.embed);
-    for (l, blk) in d.blocks.iter().enumerate() {
-        len += tensor_blob_len(&blk.w_ssd_b);
-        len += tensor_blob_len(&blk.w_ssd_c);
-        len += tensor_blob_len(&blk.w_ssd_x);
-        len += tensor_blob_len(&blk.w_ssd_a);
-        len += 8 + 2 * blk.b_ssd_a.len() as u64;
-        len += 8 + 2 * blk.b.len() as u64;
-        len += 8 + 2 * blk.norm_g.len() as u64;
-        len += 8 + 2 * blk.d_skip.len() as u64;
-        len += tensor_blob_len(&blk.w_conv);
-        let h = exec.h_layers.get(l).map(|v| v.len()).unwrap_or(state_words);
-        let h = if h == state_words { h } else { state_words };
-        let hq = exec.h_q_layers.get(l).map(|v| v.len()).unwrap_or(0);
-        let hq = if hq == state_wire_len {
-            hq
-        } else {
-            state_wire_len
-        };
-        len += 8 + 4 * h as u64;
-        len += 8 + hq as u64;
+    for l in 0..d.blocks.len() {
+        len += s28_layer_len(d, l);
+        let row = s28_layer_state_words(d, l);
+        let wire = state_wire_len_words(row, exec.state);
+        len += 8 + 4 * row as u64;
+        len += 8 + wire as u64;
     }
     len += 8 + 2 * d.out_norm_g.len() as u64;
     len += tensor_blob_len(&d.w_out);
@@ -574,31 +635,43 @@ fn put_ssd_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) {
     put_u64(o, d.nh as u64);
     put_u64(o, d.slab as u64);
     put_u64(o, d.dstate as u64);
+    // item-3 (wave C format break): the header records the SWA interleave.
+    put_u64(o, d.swa_every as u64);
+    put_u64(o, d.swa_window as u64);
     put_tensor(o, &d.embed);
-    let state_words = deep_state_words(d);
-    let state_wire_len = state_wire_len_words(state_words, exec.state);
     for (l, blk) in d.blocks.iter().enumerate() {
-        put_tensor(o, &blk.w_ssd_b);
-        put_tensor(o, &blk.w_ssd_c);
-        put_tensor(o, &blk.w_ssd_x);
-        put_tensor(o, &blk.w_ssd_a);
-        put_u16_vec(o, &blk.b_ssd_a);
-        put_u16_vec(o, &blk.b);
-        put_u16_vec(o, &blk.norm_g);
-        put_u16_vec(o, &blk.d_skip);
-        put_tensor(o, &blk.w_conv);
+        let row = s28_layer_state_words(d, l);
+        let wire = state_wire_len_words(row, exec.state);
+        if swa_layer(d, l) {
+            put_tensor(o, &blk.w_swa_q);
+            put_tensor(o, &blk.w_swa_k);
+            put_tensor(o, &blk.w_swa_v);
+            put_tensor(o, &blk.w_swa_o);
+            put_u16_vec(o, &blk.b);
+            put_u16_vec(o, &blk.norm_g);
+        } else {
+            put_tensor(o, &blk.w_ssd_b);
+            put_tensor(o, &blk.w_ssd_c);
+            put_tensor(o, &blk.w_ssd_x);
+            put_tensor(o, &blk.w_ssd_a);
+            put_u16_vec(o, &blk.b_ssd_a);
+            put_u16_vec(o, &blk.b);
+            put_u16_vec(o, &blk.norm_g);
+            put_u16_vec(o, &blk.d_skip);
+            put_tensor(o, &blk.w_conv);
+        }
         let mut h = exec
             .h_layers
             .get(l)
             .cloned()
-            .unwrap_or_else(|| vec![0.0; state_words]);
-        if h.len() != state_words {
-            h = vec![0.0; state_words];
+            .unwrap_or_else(|| vec![0.0; row]);
+        if h.len() != row {
+            h = vec![0.0; row];
         }
         put_f32_slice(o, &h);
         let mut hq = exec.h_q_layers.get(l).cloned().unwrap_or_default();
-        if hq.len() != state_wire_len {
-            hq = vec![0u8; state_wire_len];
+        if hq.len() != wire {
+            hq = vec![0u8; wire];
         }
         put_bytes(o, &hq);
     }
@@ -614,13 +687,41 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     let nh = usize::try_from(rd_u64c(b, o + 16)?).map_err(|_| SaveError::RangeViolation)?;
     let slab = usize::try_from(rd_u64c(b, o + 24)?).map_err(|_| SaveError::RangeViolation)?;
     let dstate = usize::try_from(rd_u64c(b, o + 32)?).map_err(|_| SaveError::RangeViolation)?;
-    o += 40;
+    // item-3 (wave C): the SEVEN-word header. Old 5-word payloads misparse
+    // either the swa_every/… range law below or the immediately-following
+    // tensor/state reads — either way a clean SaveError (the sanctioned
+    // format-break protocol; NO special-casing of old files).
+    let swa_every_u = rd_u64c(b, o + 40)?;
+    let swa_window_u = rd_u64c(b, o + 48)?;
+    o += 56;
     if layers == 0 || layers > 64 || nh == 0 || slab == 0 || nh as u64 > MAX_LAWFUL_NH {
         return Err(SaveError::RangeViolation);
     }
     if dstate < crate::model::SSD_DSTATE_MIN || dstate > crate::model::SSD_DSTATE_MAX {
         return Err(SaveError::RangeViolation);
     }
+    // HEADER PAIRING LAW (wave C): swa_every ∈ {0} ∪ {1..=16};
+    // swa_window ∈ {0} ∪ {16..=1024}; (0,0) XOR both-nonzero.
+    let ev_ok = swa_every_u == 0
+        || (crate::model::SWA_EVERY_MIN as u64..=crate::model::SWA_EVERY_MAX as u64)
+            .contains(&swa_every_u);
+    let wi_ok = swa_window_u == 0
+        || (crate::model::SWA_WINDOW_MIN as u64..=crate::model::SWA_WINDOW_MAX as u64)
+            .contains(&swa_window_u);
+    if !ev_ok || !wi_ok {
+        return Err(SaveError::RangeViolation);
+    }
+    if (swa_every_u == 0) != (swa_window_u == 0) {
+        return Err(SaveError::RangeViolation);
+    }
+    let swa_every = swa_every_u as usize;
+    let swa_window = swa_window_u as usize;
+    let nh_u = nh as u64;
+    // Odd-n with SWA on is unlawful (swa_geom needs an even d of at least 8).
+    if swa_every != 0 && (nh % 2 != 0 || nh < 8) {
+        return Err(SaveError::RangeViolation);
+    }
+    let _ = nh_u;
     let embed = read_tensor(b, &mut o, nh, VOCAB, slab)?;
     if embed.rows != nh || embed.cols != VOCAB {
         return Err(SaveError::RangeViolation);
@@ -628,55 +729,118 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     let mut blocks = Vec::with_capacity(layers);
     let mut h_layers = Vec::with_capacity(layers);
     let mut h_q_layers = Vec::with_capacity(layers);
-    let state_words = dstate * nh + 3 * nh;
-    let state_wire_len = state_wire_len_words(state_words, state);
-    for _ in 0..layers {
-        let w_ssd_b = read_tensor(b, &mut o, dstate, nh, slab)?;
-        let w_ssd_c = read_tensor(b, &mut o, dstate, nh, slab)?;
-        let w_ssd_x = read_tensor(b, &mut o, nh, nh, slab)?;
-        let w_ssd_a = read_tensor(b, &mut o, dstate, nh, slab)?;
-        for t in [&w_ssd_b, &w_ssd_c, &w_ssd_x, &w_ssd_a] {
-            if t.rows * t.cols == 0 {
+    // The PER-LAYER state law (wave C): the predicate decides the row length
+    // and the tensor stream order.
+    for l in 0..layers {
+        let is_swa = swa_every != 0 && l % swa_every == swa_every - 1;
+        let row = if is_swa {
+            let (dd, h_kv, _h_q) = crate::model::swa_geom(nh);
+            2 * swa_window * h_kv * dd
+        } else {
+            dstate * nh + 3 * nh
+        };
+        let wire = state_wire_len_words(row, state);
+        let rec_rung;
+        if is_swa {
+            // SWA layer stream: w_swa_q(n×d), w_swa_k(hkvd×n), w_swa_v(hkvd×n),
+            // w_swa_o(n×n), b(1×n), norm_g(1×n) — every swa tensor R0-enforced
+            // on read (the always-R0 law; a non-R0 swa tensor is a
+            // RangeViolation refusal).
+            let (dd, h_kv, _h_q) = crate::model::swa_geom(nh);
+            let w_swa_q = read_tensor(b, &mut o, nh, dd, slab)?;
+            let w_swa_k = read_tensor(b, &mut o, h_kv * dd, nh, slab)?;
+            let w_swa_v = read_tensor(b, &mut o, h_kv * dd, nh, slab)?;
+            let w_swa_o = read_tensor(b, &mut o, nh, nh, slab)?;
+            for t in [&w_swa_q, &w_swa_k, &w_swa_v, &w_swa_o] {
+                if t.rung != Rung::R0 {
+                    return Err(SaveError::RangeViolation);
+                }
+            }
+            let bias = read_u16_vec(b, &mut o)?;
+            let norm_g = read_u16_vec(b, &mut o)?;
+            if bias.len() != nh || norm_g.len() != nh {
                 return Err(SaveError::RangeViolation);
             }
+            let h = read_f32_slice(b, &mut o)?;
+            let hq = read_bytes(b, &mut o)?;
+            if h.len() != row || hq.len() != wire {
+                return Err(SaveError::StatePayload);
+            }
+            rec_rung = w_swa_o.rung;
+            blocks.push(crate::model::DeepLayer {
+                w_in_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_in_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_rec_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_rec_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                b: bias,
+                norm_g,
+                w_ssd_b: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_ssd_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_ssd_x: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_ssd_a: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                d_skip: Vec::new(),
+                b_ssd_a: Vec::new(),
+                w_conv: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_swa_q,
+                w_swa_k,
+                w_swa_v,
+                w_swa_o,
+            });
+            h_layers.push(h);
+            h_q_layers.push(hq);
+        } else {
+            // SSD layer stream: today's order verbatim.
+            let w_ssd_b = read_tensor(b, &mut o, dstate, nh, slab)?;
+            let w_ssd_c = read_tensor(b, &mut o, dstate, nh, slab)?;
+            let w_ssd_x = read_tensor(b, &mut o, nh, nh, slab)?;
+            let w_ssd_a = read_tensor(b, &mut o, dstate, nh, slab)?;
+            for t in [&w_ssd_b, &w_ssd_c, &w_ssd_x, &w_ssd_a] {
+                if t.rows * t.cols == 0 {
+                    return Err(SaveError::RangeViolation);
+                }
+            }
+            let b_ssd_a = read_u16_vec(b, &mut o)?;
+            let bias = read_u16_vec(b, &mut o)?;
+            let norm_g = read_u16_vec(b, &mut o)?;
+            let d_skip = read_u16_vec(b, &mut o)?;
+            let w_conv = read_tensor(b, &mut o, nh, 4, slab)?;
+            if w_conv.rung != Rung::R0 {
+                return Err(SaveError::RangeViolation);
+            }
+            if b_ssd_a.len() != dstate {
+                return Err(SaveError::RangeViolation);
+            }
+            if bias.len() != nh || norm_g.len() != nh || d_skip.len() != nh {
+                return Err(SaveError::RangeViolation);
+            }
+            let h = read_f32_slice(b, &mut o)?;
+            let hq = read_bytes(b, &mut o)?;
+            if h.len() != row || hq.len() != wire {
+                return Err(SaveError::StatePayload);
+            }
+            rec_rung = w_ssd_x.rung;
+            blocks.push(crate::model::DeepLayer {
+                w_in_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_in_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_rec_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_rec_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                b: bias,
+                norm_g,
+                w_ssd_b,
+                w_ssd_c,
+                w_ssd_x,
+                w_ssd_a,
+                d_skip,
+                b_ssd_a,
+                w_conv,
+                w_swa_q: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_swa_k: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_swa_v: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                w_swa_o: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            });
+            h_layers.push(h);
+            h_q_layers.push(hq);
         }
-        let b_ssd_a = read_u16_vec(b, &mut o)?;
-        let bias = read_u16_vec(b, &mut o)?;
-        let norm_g = read_u16_vec(b, &mut o)?;
-        let d_skip = read_u16_vec(b, &mut o)?;
-        let w_conv = read_tensor(b, &mut o, nh, 4, slab)?;
-        if w_conv.rung != Rung::R0 {
-            return Err(SaveError::RangeViolation);
-        }
-        if b_ssd_a.len() != dstate {
-            return Err(SaveError::RangeViolation);
-        }
-        if bias.len() != nh || norm_g.len() != nh || d_skip.len() != nh {
-            return Err(SaveError::RangeViolation);
-        }
-        let h = read_f32_slice(b, &mut o)?;
-        let hq = read_bytes(b, &mut o)?;
-        if h.len() != state_words || hq.len() != state_wire_len {
-            return Err(SaveError::StatePayload);
-        }
-        let rec_rung = w_ssd_x.rung;
-        blocks.push(crate::model::DeepLayer {
-            w_in_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
-            w_in_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
-            w_rec_c: crate::matter::WTensor::new(0, 0, slab, rec_rung),
-            w_rec_g: crate::matter::WTensor::new(0, 0, slab, rec_rung),
-            b: bias,
-            norm_g,
-            w_ssd_b,
-            w_ssd_c,
-            w_ssd_x,
-            w_ssd_a,
-            d_skip,
-            b_ssd_a,
-            w_conv,
-        });
-        h_layers.push(h);
-        h_q_layers.push(hq);
     }
     let out_norm_g = read_u16_vec(b, &mut o)?;
     if out_norm_g.len() != nh {
@@ -701,6 +865,8 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
         scan: false,
         ssd: true,
         dstate,
+        swa_every,
+        swa_window,
         embed,
         blocks,
         out_norm_g,

@@ -54,7 +54,7 @@ fn write_atomic_stream(
     }
 }
 
-fn deep_pregate(
+pub(crate) fn deep_pregate(
     nh: usize,
     layers: usize,
     slab: usize,
@@ -63,6 +63,8 @@ fn deep_pregate(
     scan: bool,
     ssd: bool,
     dstate: usize,
+    swa_every: usize,
+    swa_window: usize,
     max_buffer_size: u64,
 ) -> Result<(), TrainFail> {
     if nh == 0 || nh as u64 > crate::savefile::MAX_LAWFUL_NH {
@@ -83,23 +85,86 @@ fn deep_pregate(
             crate::model::SSD_DSTATE_MAX
         )));
     }
+    // item-3 (wave C): the SWA geometry gate. The pairing law (both or
+    // neither), the ranges, and the even-n rule live here so adapter-less
+    // machines still get their exit-1 refusal at flag-parse time.
+    if (swa_every != 0) != (swa_window != 0) {
+        return Err(TrainFail::Usage(
+            "train: --swa-every and --swa-window are a PAIR (both or neither — the section-28 header records both; section 28's swa records the interleave)".to_string(),
+        ));
+    }
+    if swa_every != 0 {
+        if !(crate::model::SWA_EVERY_MIN..=crate::model::SWA_EVERY_MAX).contains(&swa_every) {
+            return Err(TrainFail::Usage(format!(
+                "train: --swa-every {swa_every} is outside the lawful range {}..={} (the SWA interleave period N; sections 26/27 carry no SWA)",
+                crate::model::SWA_EVERY_MIN,
+                crate::model::SWA_EVERY_MAX
+            )));
+        }
+        if !ssd {
+            return Err(TrainFail::Usage(
+                "train: --swa-every: ignored off the ssd spine — add --ssd (the flag interleaves hybrid SWA layers into the ssd stack; sections 26/27 carry no SWA)"
+                    .to_string(),
+            ));
+        }
+        if nh % 2 != 0 || nh < 8 {
+            return Err(TrainFail::Usage(format!(
+                "train: --swa-every with --hidden {nh}: SWA layers need an even hidden width of at least 8 (model::swa_geom derives the head dim d from n; an odd n has no lawful head split)"
+            )));
+        }
+        if !(crate::model::SWA_WINDOW_MIN..=crate::model::SWA_WINDOW_MAX).contains(&swa_window) {
+            return Err(TrainFail::Usage(format!(
+                "train: --swa-window {swa_window} is outside the lawful range {}..={} (the unified causal window W)",
+                crate::model::SWA_WINDOW_MIN,
+                crate::model::SWA_WINDOW_MAX
+            )));
+        }
+    }
+    if swa_window != 0 && swa_every == 0 {
+        return Err(TrainFail::Usage(
+            "train: --swa-window: requires --swa-every (the window only rides an interleaved SWA layer; the master switch is --swa-every)"
+                .to_string(),
+        ));
+    }
     let pc = if ssd {
-        crate::model::deep_param_count_ssd(nh, layers, dstate)
+        crate::model::deep_param_count_ssd_sw(nh, layers, dstate, swa_every, swa_window)
     } else if scan {
         deep_param_count_scan(nh, layers)
     } else {
         deep_param_count(nh, layers)
     };
-    // LAW (ssd state row, item 2): the state row is [S (p·n), ring (3·n)];
-    // savefile::deep_state_words and deep_engine::state_words_per_layer
-    // mirror this.
-    let sw = if ssd { dstate * nh + 3 * nh } else { nh };
-    let state = (layers as u64).saturating_mul(sw as u64);
+    // LAW (per-layer state rows, item 2 + item 3): ssd layers ride
+    // [S (p·n), ring (3·n)]; SWA layers ride the [K̂ ring, V ring] row
+    // (2·W·h_kv·d); the DRAW-CEILING check needs the exact mixed-stack total
+    // (model::deep_total_state_words is the single source of truth — a
+    // swa-off stack keeps the uniform `layers` law).
+    let (swa_d, swa_h_kv) = {
+        let (dd, h_kv, _h_q) = crate::model::swa_geom(nh);
+        (dd, h_kv)
+    };
+    let per_layer = |l: usize| -> usize {
+        if ssd && swa_every != 0 && l % swa_every == swa_every - 1 {
+            2 * swa_window * swa_h_kv * swa_d
+        } else if ssd {
+            dstate * nh + 3 * nh
+        } else {
+            nh
+        }
+    };
+    let state: u64 = (0..layers)
+        .map(|l| per_layer(l) as u64)
+        .try_fold(0u64, |a, v| a.checked_add(v))
+        .unwrap_or(u64::MAX);
     if pc.checked_add(state).map_or(true, |v| v >= (1u64 << 32)) {
         return Err(TrainFail::Usage(format!(
-            "train: --hidden {nh} --layers {layers}{} exceeds the u32 draw-stream ceiling (param_count + layers·state_words must stay < 2^32)",
+            "train: --hidden {nh} --layers {layers}{}{} exceeds the u32 draw-stream ceiling (param_count + Σ_l state row words must stay < 2^32)",
             if ssd {
                 format!(" --dstate {dstate}")
+            } else {
+                String::new()
+            },
+            if swa_every != 0 {
+                format!(" --swa-every {swa_every} --swa-window {swa_window}")
             } else {
                 String::new()
             }
@@ -215,6 +280,36 @@ fn deep_pregate(
             return Err(TrainFail::Usage(format!(
                 "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} exceeds the device's lawful widths: ssd workspace {ws_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers, --hidden or --dstate)"
             )));
+        }
+        // item-3 (wave C): the SWA workspace law — SWA_WS(c,L,n,h_q,h_kv,d,W)
+        // = c·L·(4n + 4·h_kv·d + 2·h_q·W + 3·h_q) + 2·W·h_kv·d + 32 — is part
+        // of the ssd_ws budget (the engine allocates it inside the same
+        // buffer; the pregate refuses with the same message shape, naming the
+        // SWA term).
+        if swa_every != 0 {
+            let (dd, h_kv, h_q) = crate::model::swa_geom(nh);
+            let swa_ws = crate::gpu::deep_engine::swa_ws_words(
+                chunk,
+                layers,
+                nh,
+                swa_window,
+                h_kv,
+                dd,
+                h_q,
+            ) as u64;
+            let total_ws = ws_words.saturating_add(swa_ws);
+            if total_ws >= (1u64 << 32) {
+                return Err(TrainFail::Usage(format!(
+                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --swa-every {swa_every} --swa-window {swa_window} exceeds the u32 ssd-workspace ceiling: the SWA term (SWA_WS = c·L·(4n + 4·h_kv·d + 2·h_q·W + 3·h_q) + 2·W·h_kv·d + 32 = {swa_ws} words) blows the budget to {total_ws} words ≥ 2^32 (lower --chunk, --layers, --hidden, --swa-window)"
+                )));
+            }
+            let total_bytes = total_ws.saturating_mul(4);
+            if total_bytes > max_buffer_size {
+                return Err(TrainFail::Usage(format!(
+                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --swa-every {swa_every} --swa-window {swa_window} exceeds the device's lawful widths: ssd workspace {ws_bytes} B + SWA term {swa_ws_b} B = {total_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers, --hidden, --swa-window)",
+                    swa_ws_b = swa_ws.saturating_mul(4)
+                )));
+            }
         }
     }
     if slab == 0 {
@@ -363,6 +458,22 @@ pub fn train_stream_gpu_deep(
                 deep.dstate, r_params.deep.dstate
             )));
         }
+        // item-3 (wave C): the SWA interleave is recorded in section 28's
+        // header; resume must repeat the original flags (naming both values).
+        let want_every = if deep.swa_every > 0 { deep.swa_every } else { 0 };
+        if r_params.deep.swa_every != want_every {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --swa-every {want_every} vs savefile swa-every {} (section 28 records the interleave period)",
+                r_params.deep.swa_every
+            )));
+        }
+        let want_window = if deep.swa_every > 0 { deep.swa_window } else { 0 };
+        if r_params.deep.swa_window != want_window {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --swa-window {want_window} vs savefile swa-window {} (section 28 records the unified causal window)",
+                r_params.deep.swa_window
+            )));
+        }
         if ckpt.nh != r_params.nh || ckpt.slab != r_params.slab {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: sidecar (nh {}, slab {}) vs savefile (nh {}, slab {})",
@@ -472,6 +583,8 @@ pub fn train_stream_gpu_deep(
             } else {
                 deep.dstate
             },
+            r_params.deep.swa_every,
+            r_params.deep.swa_window,
             gpu.device.limits().max_buffer_size,
         )?;
         let updates0 = match ckpt.chunk {
@@ -523,10 +636,12 @@ pub fn train_stream_gpu_deep(
             deep.scan,
             deep.ssd,
             deep.dstate,
+            deep.swa_every,
+            deep.swa_window,
             gpu.device.limits().max_buffer_size,
         )?;
         let mut sm = SplitMix64::new(seed);
-        let params = Params::new_deep_ssd_ex(
+        let params = Params::new_deep_swa_ex(
             nh,
             slab,
             layers,
@@ -535,19 +650,40 @@ pub fn train_stream_gpu_deep(
             deep.scan,
             deep.ssd,
             deep.dstate,
+            deep.swa_every,
+            deep.swa_window,
             &mut sm,
         );
         let mut exec = Exec::new(nh, 14);
         exec.state = state_rung;
-        // item-2 state row: [S (p·n), ring (3·n)] — mirrors deep_state_words
-        let sw = if deep.ssd { deep.dstate * nh + 3 * nh } else { nh };
-        exec.h_layers = vec![vec![0.0; sw]; layers];
-        let state_len = match state_rung {
+        // item-3 (wave C): fresh-state init per-layer rows (the mixed-stack
+        // per-layer law: ssd [S, ring(3n)] rows, swa [K̂, V] ring rows).
+        let fresh_deep = &params.deep;
+        exec.h_layers = (0..layers)
+            .map(|l| {
+                vec![
+                    0.0;
+                    crate::model::deep_layer_state_words(fresh_deep, l, deep.swa_every)
+                ]
+            })
+            .collect();
+        let state_len = |row: usize| match state_rung {
             StateMatter::Fp32 => 0,
-            StateMatter::Fp16Sr => 2 * sw,
-            StateMatter::Int8Sr => sw + (sw + 63) / 64,
+            StateMatter::Fp16Sr => 2 * row,
+            StateMatter::Int8Sr => row + (row + 63) / 64,
         };
-        exec.h_q_layers = vec![vec![0u8; state_len]; layers];
+        exec.h_q_layers = (0..layers)
+            .map(|l| {
+                vec![
+                    0u8;
+                    state_len(crate::model::deep_layer_state_words(
+                        fresh_deep,
+                        l,
+                        deep.swa_every,
+                    ))
+                ]
+            })
+            .collect();
         let adam = if deep.adam_state == AdamFormat::Int8 {
             AdamMoments::new_q8(params.param_count())
         } else {

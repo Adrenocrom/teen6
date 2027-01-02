@@ -7,10 +7,12 @@ use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
 pub const DEEP_STORAGE_BUFFERS: u32 = 29;
-// LAW (uni budget). 68 words = 0..45 named shared/ssd scalars + 46..66 the
+// LAW (uni budget). 88 words = 0..45 named shared/ssd scalars + 46..66 the
 // ssd workspace chain (21 live ssd words: M/G/A/a_t/B/C/X/dD/scratch/S/dY/
 // rdb/rdc/rdp/dza + ds-traj + rdx + dzss + dnm + din + dxc) + 67 = the
-// item-2 T₀ mirror (cur_chunk_base). Wave B first landed a separate
+// item-2 T₀ mirror (cur_chunk_base) + 68..86 the item-3 SWA words (6
+// geometry scalars swa_n/window/hkv/d/hq/hqvd + 13 swa_off_* region
+// accessors; 87 spare). Wave B first landed a separate
 // conv-backward staging slot, then removed it: k_ssd_bwd_conv re-stages
 // dx_normed into the PRE-EXISTING dnm region (the norm consumers' input) —
 // zero new backward words, no re-association, the dispatch insert point per
@@ -20,7 +22,7 @@ pub const DEEP_STORAGE_BUFFERS: u32 = 29;
 // slot 4 (b_ssd_a) is a real packed tensor, so the uniform sits at binding 29
 // again. Growing further means bumping THIS
 // and the uniform min_binding_size (which derives from UNI_WORDS·4) together.
-const UNI_WORDS: usize = 68;
+const UNI_WORDS: usize = 88;
 const CUR_WORDS: usize = 16;
 const STEP_WORDS: usize = 8;
 
@@ -31,7 +33,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 80] = [
+    pub const ENTRY_POINTS: [&'static str; 100] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -112,6 +114,27 @@ impl DeepPipelines {
         "k_ssd_bwd_norm",
         "k_ssd_bwd_gnorm",
         "k_ssd_grad_dskip",
+        // wave C (item 3): 19 SWA kernels appended after the ssd tail.
+        "k_swa_proj_q",
+        "k_swa_proj_kv",
+        "k_swa_softmax_stats",
+        "k_swa_attn",
+        "k_swa_out",
+        "k_swa_bwd_da",
+        "k_swa_grad_wo",
+        "k_swa_dsA",
+        "k_swa_bwd_rsum",
+        "k_swa_bwd_dq",
+        "k_swa_bwd_dq_derot",
+        "k_swa_bwd_dk",
+        "k_swa_bwd_dk_derot",
+        "k_swa_bwd_dv",
+        "k_swa_grad_wq",
+        "k_swa_grad_wk",
+        "k_swa_grad_wv",
+        "k_swa_bwd_dx",
+        "k_swa_ring_shadow",
+        "k_swa_ring_commit",
     ];
 
     pub fn new(gpu: &Gpu) -> DeepPipelines {
@@ -290,6 +313,9 @@ pub struct DeepGpuEngine {
     pub stream_pos: u64,
     pub rng: ChaCha8,
     pub updates: u64,
+    /// item-3 (wave C): the SWA interleave period of this build (the engine
+    /// mirrors it for the template-derived fns; 0 = swa off).
+    pub swa_every: usize,
     pub e_state_ema: f32,
     pub wb_writes: u64,
     pub wb_changes: u64,
@@ -299,6 +325,9 @@ pub struct DeepGpuEngine {
     // (mirrored into uni[67] for the ssd conv/carry kernels; the engine
     // bumps it after every committed chunk).
     cur_chunk_base: u64,
+    // item-3 (SWA): the derived (W, h_kv, d) tuple of this build (swa_every
+    // rides the field above; h_q is derived on demand via swa_geom).
+    swa_g: (usize, usize, usize),
     bind_group: wgpu::BindGroup,
     bind_group_swap: wgpu::BindGroup,
     rng_pipe: RngPipeline,
@@ -310,15 +339,36 @@ pub struct DeepGpuEngine {
     deferred_c: usize,
 }
 
-pub fn state_words_per_layer(spd: bool, n: usize, p: usize) -> usize {
-    // LAW (ssd state row, item 2): the per-layer state row is
-    // [S (p·n), ring (3·n)] — the last three normed inputs ride the row
-    // (savefile::deep_state_words mirrors this). Non-ssd spines stay n.
-    if spd {
-        p * n + 3 * n
-    } else {
-        n
+pub fn state_words_max_row(spd: bool, n: usize, p: usize, swa_window: usize, swa_hkv: usize, swa_d: usize) -> usize {
+    // LAW (per-layer row, item 2 + item 3): an ssd layer's row is
+    // [S (p·n), ring (3·n)] (words = p·n + 3·n); an SWA layer's row is the
+    // [K̂ ring, V ring] pair (words = 2·W·h_kv·d; no cursor). A mixed stack
+    // carries BOTH row shapes; the ENGINE's stride/word counts ride the
+    // per-layer totals (total_state_words below) and this fn returns the
+    // LARGEST single-row word count (the snapshot/pack wire stride is
+    // per-layer, computed by the pack/savefile callers through
+    // model::deep_layer_state_words). Non-ssd spines stay n.
+    if !spd {
+        return n;
     }
+    let row_ssd = p * n + 3 * n;
+    let row_swa = if swa_window == 0 { 0 } else { 2 * swa_window * swa_hkv * swa_d };
+    row_ssd.max(row_swa)
+}
+
+/// SWA workspace law (wave C, §swa-7):
+/// `SWA_WS(c,L,n,h_q,h_kv,d,W) = c·L·(4n + 4·h_kv·d + 2·h_q·W + 3·h_q) +
+/// 2·W·h_kv·d + 32` — shadow (2·W·hkvd) + theta (32) + the uniform-L-stride
+/// regions k/v (2·c·L·hkvd), q/a/da/dq (4·c·L·n), dk/dv (2·c·L·hkvd),
+/// p/dsa (2·c·L·h_q·W), rsum (c·L·h_q) + the (mx,z) stat tail (c·L·h_q).
+/// W = 0 collapses to 0 (the off-swa builds allocate no SWA region).
+pub fn swa_ws_words(c: usize, l: usize, n: usize, w: usize, h_kv: usize, d: usize, h_q: usize) -> usize {
+    if w == 0 {
+        return 0;
+    }
+    let hkvd = h_kv * d;
+    let cl = c * l;
+    cl * (4 * n + 4 * hkvd + 2 * h_q * w + 3 * h_q) + 2 * w * hkvd + 32
 }
 
 fn state_words_of(words: usize, state: StateMatter) -> usize {
@@ -425,7 +475,6 @@ impl DeepGpuEngine {
         u[33] = 256;
         u[34] = 512;
         u[35] = 768;
-        u[36] = state_bytes_of(self.state_words(), self.state) as u32;
         u[37] = self.param_count as u32;
         u[38] = STEP_WORDS as u32;
         u[39] = DESC_WORDS as u32;
@@ -433,13 +482,26 @@ impl DeepGpuEngine {
         u[41] = (1.0f32 - ADAM_B2).to_bits();
         u[42] = self.q8_nblocks as u32;
         let p = self.dstate as u32;
-        let sw = self.state_words() as u32;
+        // item-3 (wave C): u[36] (state BYTES of the largest per-layer row)
+        // and u[44] (the TOTAL state words = Σ_l row(l) — the k_zero bound
+        // and the exact rngd ring universe) both move to the per-layer law.
+        // u[36] rides the corrected swa_g tuple ((W, h_kv, d) — the d slot
+        // carries the head dimension now, see the swa fill below).
+        u[36] = state_bytes_of(state_words_max_row(
+            self.template.ssd,
+            self.template.nh,
+            self.template.dstate,
+            self.swa_g.0,
+            self.swa_g.1,
+            self.swa_g.2,
+        ), self.state) as u32;
+        let sw = self.total_state_words() as u32;
         u[43] = if self.ssd { p } else { 0 };
         u[44] = sw;
-        // u[45]: layer_tensors stride (6 on 26/27, 9 on 28 — slot 4 is the
-        // b_ssd_a bias tensor and slot 8 the item-2 w_conv tap tensor on the
-        // stride-9 per-head map).
-        u[45] = if self.ssd { 9 } else { 6 };
+        // u[45]: layer_tensors stride (6 on 26/27, 9→13 on 28 — slot 4 is the
+        // b_ssd_a bias tensor, slot 8 the item-2 w_conv tap tensor, slots
+        // 9..12 the item-3 w_swa_q/k/v/o pack slots on the stride-13 map).
+        u[45] = if self.ssd { 13 } else { 6 };
         if self.ssd {
             let cc = c * c;
             let clp = c * l * p;
@@ -487,16 +549,87 @@ impl DeepGpuEngine {
             // from this value; k_ssd_conv's ring reads and
             // k_ssd_grad_wconv's pair-count bookkeeping index with it).
             u[67] = self.cur_chunk_base as u32;
+            // item-3 (wave C) FIX (the SWA/SSD region-collosion bug): the SWA
+            // region of ssd_ws is allocated AFTER the ssd staging chain
+            // (swa_ws_words appends its words to ws_words) — so the SWA
+            // chain's base is the ssd chain's END (u[66] + cln, the dxc
+            // region's end), NOT 0 (the wave's u[74] = 0 made the SWA shadow/
+            // k/v/q regions overwrite the SSD Gram G (c² at 0), the S
+            // trajectory and everything else in u[46..66], corrupting the
+            // committed S rows to non-finite).
+            let swa_base = u[66] + cln;
+            let cl = (self.chunk * self.layers) as u32;
+            // item-3 (wave C): the SWA words (68..86; 87 spare). Scalars
+            // mirror the geometry the host derived (model::swa_geom).
+            // swa_every rides the layer predicate HOST-side (the dispatch
+            // lists are indexed); the kernels need W/hkv/d/hq and the region
+            // chain in the SAME slot order as the wave C WGSL accessors.
+            let (swa_w, swa_hkv, swa_d) = self.swa_g;
+            let (swa_w, swa_hkv, swa_d, swa_hq) = (
+                swa_w as u32,
+                swa_hkv as u32,
+                swa_d as u32,
+                crate::model::swa_geom(self.n).2 as u32,
+            );
+            let hqvd = swa_hkv * swa_d;
+            let cln = cl * n;
+            let clhkvd = cl * hqvd;
+            let clhq = cl * swa_hq;
+            let clhq_w = clhq * swa_w;
+            u[68] = self.swa_every as u32;
+            u[69] = swa_w;
+            u[70] = swa_hkv;
+            u[71] = swa_d;
+            u[72] = swa_hq;
+            u[73] = hqvd;
+            // the SWA region chain, uniform L-stride ((t·L + l) indexing),
+            // shadow + theta first, then per-(t·L+l) regions:
+            //   k(hkvd), v(hkvd), q(n), a(n), da(n), dq(n), dk(hkvd), dv(hkvd),
+            //   p(h_q·W), dsa(h_q·W), rsum(h_q) + the (mx, z) stat pair in
+            //   the rsum tail (mx rides the live rsum slots; z is +c·L·h_q).
+            u[74] = swa_base;                           // shadow (2·W·hkvd)
+            u[75] = swa_base + 2 * swa_w * hqvd;        // theta (d/2 ≤ 32)
+            u[76] = u[75] + 32;                         // k (clhkvd)
+            u[77] = u[76] + clhkvd;                     // v (clhkvd)
+            u[78] = u[77] + clhkvd;                     // q (cln)
+            u[79] = u[78] + cln;                        // a (cln)
+            u[80] = u[79] + cln;                        // da (cln)
+            u[81] = u[80] + cln;                        // dq (cln)
+            u[82] = u[81] + cln;                        // dk (clhkvd)
+            u[83] = u[82] + clhkvd;                     // dv (clhkvd)
+            u[84] = u[83] + clhkvd;                     // p (clhq·W)
+            u[85] = u[84] + clhq_w;                     // dsa (clhq·W)
+            u[86] = u[85] + clhq_w;                     // rsum + stat pair
         }
         u
     }
 
     pub fn state_words(&self) -> usize {
-        state_words_per_layer(self.ssd, self.n, self.dstate)
+        // LAW (per-layer row, wave C): the engine's stride law is the
+        // per-layer row of the template — every layer in this build's
+        // template (an SWA build has SWA rows for SWA layers); mixed stacks
+        // use the max row (the single-row strides ride the pack/savefile
+        // callers through model::deep_layer_state_words). The template
+        // already answers everything; the max-row split exists for the
+        // h_state/d_hstate buffers which span the whole stack.
+        let d = &self.template;
+        let g = crate::model::swa_geom(self.template.nh);
+        state_words_max_row(
+            d.ssd,
+            d.nh,
+            d.dstate,
+            d.swa_window,
+            g.1,
+            // the head dimension is swa_geom's FIRST component (d, h_kv, h_q)
+            g.0,
+        )
     }
 
     pub fn total_state_words(&self) -> usize {
-        self.layers * self.state_words()
+        // LAW (Σ_l row(l), wave C): the exact mixed-stack total (the k_zero
+        // bound and the rng cap); model::deep_total_state_words is the single
+        // source of truth.
+        crate::model::deep_total_state_words(&self.template, self.swa_every)
     }
 
     pub fn rng_cap(&self) -> u64 {
@@ -522,7 +655,33 @@ impl DeepGpuEngine {
         let (packed, layout): (deep_pack::PackedDeep, DeepLayout) =
             deep_pack::pack_params(deep, exec.state, &exec.h_q_layers);
         let pc = layout.param_count;
-        let sw = state_words_per_layer(ssd, n, dstate);
+        // item-3 (wave C): the exact mixed-stack offsets. Every buffer that
+        // was `layers * sw` becomes the exact Σ_l row(l) (model::
+        // deep_total_state_words) and the per-layer h_state copies use
+        // model::deep_layer_state_words offsets; the wire word count uses
+        // state_words_of of the LARGEST per-layer row (its wire formula is
+        // per-layer on the wire, so the max row's wire length bounds every
+        // per-payload readback; the pack layout still slices by the exact
+        // per-layer lens — see deep_pack::unpack_params).
+        let g = crate::model::swa_geom(n);
+        let swa_every = deep.swa_every;
+        // item-3 (wave C) FIX (the h_q/d slot-swap bug the mirror test
+        // exposed): swa_geom(n) returns (d, h_kv, h_q) — the tuple's
+        // component ORDER here must be (W, h_kv, d), so the d slot carries
+        // g.0 and the h_kv slot g.1. The previous fill carried g.2 (h_q)
+        // in the d slot: with h_q == h_kv == 1 (n < 64 builds) d became 1
+        // (uni[71]), collapsing row_swa (2·W·h_kv·d = 128 ≠ 2·W·hkvd = 2048
+        // at n=16 → the WGSL ssd_h_row_base strided law pointed layer ≥ 4's
+        // row at word 464 where the host reads 2384), zeroing the swa
+        // projection lane counts (c·h_q·(d/2) → no dispatch at all) and
+        // mis-basing every swa_k_at/swa_v_at/swa_p_at/swa_dsa_at region.
+        let swa = if swa_every != 0 {
+            (deep.swa_window, g.1, g.0)
+        } else {
+            (0, g.1, g.0)
+        };
+        let sw = state_words_max_row(ssd, n, dstate, swa.0, swa.1, swa.2);
+        let total_sw = crate::model::deep_total_state_words(deep, swa_every);
         let state_words = state_words_of(sw, exec.state);
         let adam_format = adam.format();
         let q8_nblocks = Q8AdamMoments::nblocks(pc);
@@ -549,10 +708,13 @@ impl DeepGpuEngine {
                 (vec![0u32; 1], vec![0u32; 1], qm, qv)
             }
         };
-        let mut h_state = vec![0.0f32; layers * sw];
+        let mut h_state = vec![0.0f32; total_sw];
         for l in 0..layers {
+            let row = crate::model::deep_layer_state_words(deep, l, swa_every);
             if let Some(h) = exec.h_layers.get(l) {
-                h_state[l * sw..(l + 1) * sw].copy_from_slice(&h[..sw]);
+                let row = row.min(h.len());
+                let base = crate::model::deep_layer_state_base(deep, l, swa_every);
+                h_state[base..base + row].copy_from_slice(&h[..row]);
             }
         }
         let mut param_lr = vec![0u32; pc];
@@ -567,7 +729,8 @@ impl DeepGpuEngine {
                 }
             }
         }
-        let mut layer_tensors = Vec::with_capacity(layers * 9);
+        let stride = if ssd { 13 } else { 6 };
+        let mut layer_tensors = Vec::with_capacity(layers * stride);
         for ids in &layout.layer_tensors {
             for &id in ids {
                 layer_tensors.push(id as u32);
@@ -597,7 +760,7 @@ impl DeepGpuEngine {
             &h_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "d.h_state",
         );
-        let b_d_hstate = gpu.words_buffer(&vec![0u32; layers * sw], "d.d_hstate");
+        let b_d_hstate = gpu.words_buffer(&vec![0u32; total_sw], "d.d_hstate");
         let b_scratch = gpu.words_buffer(&vec![0u32; 4 * n], "d.scratch");
         let b_dacts = gpu.words_buffer(&vec![0u32; (layers + 5) * n], "d.dacts");
         let b_acts = gpu.words_buffer(&vec![0u32; 6 * chunk * layers * n], "d.acts");
@@ -606,7 +769,7 @@ impl DeepGpuEngine {
             "d.acts2",
         );
         let b_out = gpu.words_buffer(&vec![0u32; 3 * VOCAB + chunk], "d.out");
-        let b_rngd = gpu.words_buffer(&vec![0u32; pc + layers * sw], "d.rngd");
+        let b_rngd = gpu.words_buffer(&vec![0u32; pc + total_sw], "d.rngd");
         let b_draw_cursor = gpu.words_buffer(&vec![0u32; 1], "d.draw_cursor");
         let b_desc = gpu.words_buffer(&deep_pack::desc_words(&layout), "d.desc");
         let b_row_map = gpu.words_buffer(&layout.row_map, "d.row_map");
@@ -644,6 +807,13 @@ impl DeepGpuEngine {
             // staging (cln) — the recompute-per-head law (no M staging at all;
             // the conv backward re-stages into dnm, so dxc is the one new
             // cln region).
+            // item-3 (wave C): + SWA_WS(c,L,n,h_q,h_kv,d,W) =
+            //   c·L·(4n + 4hkvd + 2h_q·W + 3h_q) + 2·W·hkvd + 32
+            // (shadow 2·W·hkvd, theta 32, then the uniform-L-stride regions
+            // k/v/hkvd each clhkvd, q/a/da/dq each cln, dk/dv each clhkvd,
+            // p/dsa each clhq·W, rsum clhq + the (mx,z) tail clhq). Off-swa
+            // builds the SWA term is 0 (W = 0).
+            let swa_ws = swa_ws_words(chunk, layers, n, swa.0, swa.1, swa.2, g.2);
             cc + chunk
                 + clp * 7
                 + cln * 6
@@ -651,6 +821,7 @@ impl DeepGpuEngine {
                 + layers * n
                 + (p * n + n + 3 * p + 2)
                 + chunk * layers * p * n * 2
+                + swa_ws
         } else {
             1
         };
@@ -800,6 +971,10 @@ impl DeepGpuEngine {
             // total tokens the checkpoint has consumed (exec.n_tokens); a
             // resume continues the taps at the right global index.
             cur_chunk_base: exec.n_tokens,
+            // item-3 (wave C): the SWA build mirror (geometry the uni fill
+            // and the SWA region sizing reuse).
+            swa_every,
+            swa_g: swa,
             bind_group: bind_group_bg,
             bind_group_swap,
             rng_pipe,
@@ -812,8 +987,45 @@ impl DeepGpuEngine {
         ge.key = ge.rng.key_snapshot();
         ge.stream_pos = ge.rng.true_draws();
         ge.write_key_into_session();
+        // item-3 (wave C): upload the θ ladder bit-exact (host f64 powf →
+        // one f32 cast, model::swa_theta_ladder) into ssd_ws[swa_off_theta]
+        // once; a resume (re-construction) re-uploads identically.
+        ge.upload_swa_theta();
         ge.prep_rng_window();
         ge
+    }
+
+    /// Upload the RoPE θ ladder into ssd_ws[swa_off_theta .. +d/2] (f32
+    /// bit-exact; no kernel ever calls pow — the wave C law). The θ offset is
+    /// the wave C chain: swa_base (the ssd chain's end) + shadow (2·W·hkvd)
+    /// — exactly uni.u[75] (the swa/SSD region-collision fix).
+    fn upload_swa_theta(&mut self) {
+        let (w, hkv, d) = self.swa_g;
+        if w == 0 || !self.ssd {
+            return;
+        }
+        // the ssd chain's end — the SAME law `uni_words` bases the SWA chain
+        // on (u[66] + cln): G(c²) + A_t(c) + a_t/B/C(3clp) + X(cln) + dD(ln)
+        // + scr + S(clpn) + dY(cln) + rdb/rdc/rdp/dza(4clp) + ds(clpn)
+        // + rdx(cln) + dzss(2cl) + dnm(cln) + din(cln) + dxc(cln).
+        let (chunk, layers, n, p) = (self.chunk, self.layers, self.n, self.dstate);
+        let c = chunk;
+        let clp = chunk * layers * p;
+        let cln = chunk * layers * n;
+        let ln = layers * n;
+        let scr = p * n + n + 3 * p + 2;
+        let clpn = clp * n;
+        let cl = chunk * layers;
+        let swa_base = chunk * chunk + c + 7 * clp + 6 * cln + ln + scr
+            + 2 * clpn + 2 * cl;
+        let off = swa_base + 2 * w * hkv * d;
+        let theta = crate::model::swa_theta_ladder(self.template.nh);
+        let words: Vec<u32> = theta.iter().map(|&x| x.to_bits()).collect();
+        self.gpu.queue.write_buffer(
+            &self.b_ssd_ws,
+            (off * 4) as u64,
+            &bytewise(&words),
+        );
     }
 
     fn write_key_into_session(&self) {
@@ -1214,50 +1426,87 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_decode", total_rows, 64);
             self.pipes
                 .dispatch(&mut pass, bg0, "k_scan_embed", c_u * n, 64);
-            for _ in 0..self.layers {
+            // item-3 (wave C): the layer loop is INDEXED (the is_swa branch
+            // chooses the ssd block vs the SWA block); the swapped ping-pong
+            // bookkeeping stays strictly inside the ssd else-branch.
+            let (swa_w, _swa_hkv, _swa_d) = self.swa_g;
+            let swa_on = swa_w != 0;
+            for l in 0..self.layers {
+                let is_swa = swa_on && l % self.swa_every == self.swa_every - 1;
+                // k_scan_norm stages the layer's normed x AND (any ssd-spine
+                // layer — the spine switch, incl. SWA layers) syncs cur[4] =
+                // uni T₀; the swa kernels read the same mirror.
                 self.pipes.dispatch(&mut pass, bg0, "k_scan_norm", c_u, 64);
-                // item-2 conv (x̃ staging) must precede every projection/gate
-                // read of it; k_scan_norm also synced cur[4] (= uni T₀) for
-                // this layer's ring read.
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_conv", c_u * n, 64);
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_proj_bc", c_u * p, 64);
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_proj_x", c_u * n, 64);
-                // per-head gate: one lane per (t, head) (uni bias window
-                // uploaded before the pass — see uni_words)
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u * p, 64);
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_scan_init", c_u, 64);
-                let mut swapped = false;
-                for _ in 0..steps {
-                    self.pipes.dispatch(&mut pass, bg0, "k_scan_set_d", 1, 1);
+                if is_swa {
+                    // SWA layer chain (§swa-5 forward).
+                    let (swa_hkv, swa_d) = (self.swa_g.1, self.swa_g.2);
+                    let swa_hq = crate::model::swa_geom(self.n).2 as u32;
+                    let swa_d_u = swa_d as u32;
+                    let swa_hkv_u = swa_hkv as u32;
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_swa_proj_q",
+                        c_u * swa_hq * (swa_d_u / 2),
+                        64,
+                    );
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_swa_proj_kv",
+                        c_u * swa_hkv_u * (swa_d_u / 2),
+                        64,
+                    );
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_softmax_stats", c_u * swa_hq, 64);
+                    self.pipes.dispatch(&mut pass, bg0, "k_swa_attn", c_u * n, 64);
+                    self.pipes.dispatch(&mut pass, bg0, "k_swa_out", c_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
+                } else {
+                    // item-2 conv (x̃ staging) must precede every projection/gate
+                    // read of it; k_scan_norm also synced cur[4] (= uni T₀) for
+                    // this layer's ring read.
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_conv", c_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_bc", c_u * p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_x", c_u * n, 64);
+                    // per-head gate: one lane per (t, head) (uni bias window
+                    // uploaded before the pass — see uni_words)
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_a", c_u * p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_scan_init", c_u, 64);
+                    let mut swapped = false;
+                    for _ in 0..steps {
+                        self.pipes.dispatch(&mut pass, bg0, "k_scan_set_d", 1, 1);
+                        let bg_cur = if swapped { bg1 } else { bg0 };
+                        self.pipes
+                            .dispatch(&mut pass, bg_cur, "k_ssd_scan_step", c_u, 64);
+                        swapped = !swapped;
+                    }
                     let bg_cur = if swapped { bg1 } else { bg0 };
                     self.pipes
-                        .dispatch(&mut pass, bg_cur, "k_ssd_scan_step", c_u, 64);
-                    swapped = !swapped;
+                        .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
+                    // shared Gram G[t,s] = dot(C_t, B_s) — stays cross-head
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_g", c_u * c_u, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
+                    // k_ssd_y recomputes the per-head running products by
+                    // multiplication (no M staging — the recompute-per-head law)
+                    self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
+                    // LAW (commit timing, item 2): NO commit here — h_state's S
+                    // (S₀) is read by this chunk's BACKWARD (k_ssd_bwd_rowsums's
+                    // t=0 s_prev) and the chunk-end S + ring roll are committed
+                    // at the END of each layer's BACKWARD (k_ssd_commit_layer +
+                    // k_ssd_ring_commit below); the next chunk's k_ssd_conv then
+                    // reads the committed ring with its bumped T₀.
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
                 }
-                let bg_cur = if swapped { bg1 } else { bg0 };
-                self.pipes
-                    .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", c_u, 64);
-                // shared Gram G[t,s] = dot(C_t, B_s) — stays cross-head
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_g", c_u * c_u, 64);
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
-                // k_ssd_y recomputes the per-head running products by
-                // multiplication (no M staging — the recompute-per-head law)
-                self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
-                // LAW (commit timing, item 2): NO commit here — h_state's S
-                // (S₀) is read by this chunk's BACKWARD (k_ssd_bwd_rowsums's
-                // t=0 s_prev) and the chunk-end S + ring roll are committed
-                // at the END of each layer's BACKWARD (k_ssd_commit_layer +
-                // k_ssd_ring_commit below); the next chunk's k_ssd_conv then
-                // reads the committed ring with its bumped T₀.
-                self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
             }
             self.pipes
                 .dispatch(&mut pass, bg0, "k_scan_final_norm", c_u, 64);
@@ -1279,7 +1528,83 @@ impl DeepGpuEngine {
                 .dispatch(&mut pass, bg0, "k_ssd_seed_dy", c_u * n, 64);
             self.pipes
                 .dispatch(&mut pass, bg0, "k_ssd_bwd_layer_init", 1, 1);
-            for _li in 0..self.layers {
+            // item-3 (wave C): the BACKWARD layer loop is INDEXED too (the
+            // is_swa branch chooses the ssd backward chain vs the SWA chain;
+            // commit runs at the END of every layer's chain — conv kernels on
+            // ssd layers, k_swa_ring_shadow/commit on SWA layers).
+            // NOTE (forwarded, item-2 latent defect): the CONV's ring commit
+            // (k_ssd_ring_commit) is a single-dispatch roll that reads
+            // old_ring[k+T] while lane k+T of the same dispatch writes that
+            // slot — an intra-dispatch read/overwrite race whenever T < 3.
+            // Today's tests run chunk ≥ 4 so it never fired; the SWA commit
+            // below is the mandated race-free two-dispatch structure. NOT
+            // fixed here (out of scope) — flagged in the wave report.
+            for li in 0..self.layers {
+                let l = self.layers - 1 - li;
+                let is_swa = swa_on && l % self.swa_every == self.swa_every - 1;
+                if is_swa {
+                    let (swa_w, swa_hkv, swa_d) = self.swa_g;
+                    let hkvd = swa_hkv * swa_d;
+                    // SWA backward chain (§swa-5 order is the law): dA →
+                    // grad_wo → dsA → rsum → dq → dq_derot → dk → dk_derot →
+                    // dv → grad_wq/wk/wv → dx (dnm re-stage) → k_ssd_bwd_norm
+                    // (dispatched unchanged) → k_ssd_bwd_gnorm → the ring
+                    // commit pair (shadow first, race-free roll).
+                    // k_ssd_grad_dskip is SKIPPED on SWA layers (no D-skip —
+                    // the whole ssd branch runs only on ssd layers).
+                    let swa_hq = crate::model::swa_geom(self.n).2 as u32;
+                    let hkvd_u = hkvd as u32;
+                    let swa_d_u = swa_d as u32;
+                    let swa_hkv_u = swa_hkv as u32;
+                    let ring_lanes = (2 * swa_w * hkvd) as u32;
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_da", c_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_grad_wo", n * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_dsA", c_u * swa_hq, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_rsum", c_u * swa_hq, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_dq", c_u * n, 64);
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_swa_bwd_dq_derot",
+                        c_u * swa_hq * (swa_d_u / 2),
+                        64,
+                    );
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_dk", c_u * hkvd_u, 64);
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_swa_bwd_dk_derot",
+                        c_u * swa_hkv_u * (swa_d_u / 2),
+                        64,
+                    );
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_dv", c_u * hkvd_u, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_grad_wq", n * swa_d_u, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_grad_wk", hkvd_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_grad_wv", hkvd_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_bwd_dx", c_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", c_u * 64, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_bwd_gnorm", 2 * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_ring_shadow", ring_lanes, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_swa_ring_commit", ring_lanes, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_layer_bwd_next", 1, 1);
+                    continue;
+                }
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_ds_traj", pn, 64);
                 self.pipes
@@ -1417,8 +1742,12 @@ impl DeepGpuEngine {
         let mut alpha_w = Vec::new();
         let mut state_w = Vec::new();
         let mut h_w = Vec::new();
-        let sw = self.state_words();
-        let state_words = state_words_of(sw, self.state);
+        // item-3 (wave C): the per-layer readback spans the exact mixed-stack
+        // totals (Σ_l row(l) physical words; the hq wire words of the LARGEST
+        // row × layers upper-bounds the wire payload — the pack layout slices
+        // the per-layer lens off it).
+        let total_sw = crate::model::deep_total_state_words(&self.template, self.swa_every);
+        let state_words = state_words_of(self.state_words(), self.state);
         self.gpu.read_ranges(&mut [
             (&self.b_codes, 0, self.layout.codes_words, &mut codes_w),
             (
@@ -1428,7 +1757,7 @@ impl DeepGpuEngine {
                 &mut alpha_w,
             ),
             (&self.b_hq, 0, self.layers * state_words, &mut state_w),
-            (&self.b_h_state, 0, self.layers * sw, &mut h_w),
+            (&self.b_h_state, 0, total_sw, &mut h_w),
         ]);
         let (deep, h_q_layers) = deep_pack::unpack_params(
             &self.layout,
@@ -1440,8 +1769,13 @@ impl DeepGpuEngine {
         );
         let mut h_layers = Vec::with_capacity(self.layers);
         for l in 0..self.layers {
+            let row = crate::model::deep_layer_state_words(&self.template, l, self.swa_every);
+            let base = crate::model::deep_layer_state_base(&self.template, l, self.swa_every);
+            let end = base + row;
+            let end = end.min(h_w.len());
+            let base = base.min(end);
             h_layers.push(
-                h_w[l * sw..(l + 1) * sw]
+                h_w[base..end]
                     .iter()
                     .map(|&w| f32::from_bits(w))
                     .collect::<Vec<f32>>(),

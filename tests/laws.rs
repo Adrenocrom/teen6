@@ -32,7 +32,23 @@ fn fresh_ssd(n: usize, l: usize, p: usize, rung: Rung, seed: u64) -> (Params, Ex
     (params, exec)
 }
 
-// ---- param formulas -------------------------------------------------------
+/// swa-on ssd fixture (wave C): interleaves SWA layers at every N-th position
+/// (the window/geometry are model-derived; the constructor's pairing law
+/// requires both flags lawful).
+fn fresh_swa(
+    n: usize,
+    l: usize,
+    p: usize,
+    every: usize,
+    window: usize,
+    rung: Rung,
+    seed: u64,
+) -> Params {
+    let mut rng = SplitMix64::new(seed);
+    Params::new_deep_swa_ex(n, 64, l, rung, false, false, true, p, every, window, &mut rng)
+}
+
+// ---- param formulas ------------------------------------------------------
 
 /// P_ssd = L·(n² + 3·n·p + 7·n + p) + 513·n + 256, re-derived from the tensor
 /// composition by summing every per-layer tensor/vector by hand. The +4·n per
@@ -66,6 +82,10 @@ fn ssd_param_formula_matches_tensor_composition() {
                 w_in_g: _,
                 w_rec_c: _,
                 w_rec_g: _,
+                w_swa_q: _,
+                w_swa_k: _,
+                w_swa_v: _,
+                w_swa_o: _,
             } = blk;
             assert_eq!((w_ssd_b.rows, w_ssd_b.cols), (p, n));
             assert_eq!((w_ssd_c.rows, w_ssd_c.cols), (p, n));
@@ -168,11 +188,12 @@ fn old_scalar_gate_s28_payload_is_cleanly_refused() {
         .expect("28 section present");
     let body = &bytes[sof + 20..send];
     let p = 4usize;
-    // body: [layers][mixed][nh][slab][dstate] then embed tensor then per-layer:
+    // body: [layers][mixed][nh][slab][dstate][swa_every][swa_window] (the wave
+    // C SEVEN-word s28 header) then embed tensor then per-layer:
     //   w_b tensor w_c tensor w_x tensor w_a tensor b_ssd_a vec b vec norm_g vec
     //   d_skip vec h f32[·] hq bytes[·]
     // then out_norm_g vec w_out tensor b_out vec
-    let mut o = 40usize;
+    let mut o = 56usize;
     // skip embed tensor: 56 hdr + codes + alpha
     let rows = u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
     assert_eq!(rows, 16);
@@ -276,10 +297,10 @@ fn scan_savefile_still_roundtrips() {
     assert_eq!(bytes.len() as u64, teen6::savefile::model_len(&p2, &e2, &m2));
 }
 
-// ---- pack layout (stride 9) -------------------------------------------------
+// ---- pack layout (stride 13) -------------------------------------------------
 
 #[test]
-fn ssd_pack_layout_roundtrip_stride9() {
+fn ssd_pack_layout_roundtrip_stride13() {
     let (params, _exec) = fresh_ssd(16, 2, 4, Rung::R0, 0x70AD);
     let state = teen6::state_matter::StateMatter::Fp32;
     let hq: Vec<Vec<u8>> = vec![Vec::new(); 2];
@@ -296,9 +317,15 @@ fn ssd_pack_layout_roundtrip_stride9() {
         "layout lane universe must equal deep_param_count_ssd (bias lanes included)"
     );
     for ids in &layout.layer_tensors {
-        // SLOT MAP (item 2, wave B): item 2 makes the ssd stride 9 — slot map
-        // [0..=8] with [8]=w_conv (n×4, always R0), appended AFTER d_skip.
-        assert_eq!(ids.len(), 9, "ssd layer_tensors stride is 9: got {:?}", ids);
+        // SLOT MAP (item 2 + item 3): the ssd stride is now 13 — [0..=8] keep
+        // the item-2 order ([8]=w_conv), [9..=12] are the four SWA slots
+        // appended at the end: 0×0 placeholders on NON-swa layers (lane-
+        // neutral), REAL zero-init R0 w_swa_{q,k,v,o} tensors on SWA layers
+        // (RE-PIN reason: the wave legally grew the stride 9 → 13 — the
+        // swa slots append AFTER w_conv; observed empirically as tids
+        // [1, 2, 3, 4] in positions [9..12], pre-pended by the wave's
+        // branch in build_layout).
+        assert_eq!(ids.len(), 13, "ssd layer_tensors stride is 13: got {:?}", ids);
     }
     // unpack must reproduce every packed tensor bitwise
     let (p2, _hq2) = teen6::gpu::deep_pack::unpack_params(
@@ -458,16 +485,60 @@ fn ssd_sidecar_v3_sizes_follow_new_p() {
     assert_eq!(pc, 10768);
 }
 
+/// REWRITE (wave C re-pin): `ssd_rng_cap_formula_follows_new_p` pinned the old
+/// UNIFORM state cap (P_ssd + L·p·n). The wave converted the per-layer state
+/// rows to the MIXED stack (ssd [S, ring] / SWA [K̂ ring, V ring]), so the cap
+/// law is now `deep_total_state_words` (swa-9) — this test pins that both the
+/// swa-off and the swa-on state universes self-agree.
 #[test]
-fn ssd_rng_cap_formula_follows_new_p() {
+fn rng_cap_law_matches_state_universe() {
+    // swa-OFF fixture: the row is uniform [S (p·n), ring (3·n)], and the
+    // swa-every argument is a NO-OP on the total (the collapse law).
     let (params, _exec) = fresh_ssd(16, 2, 16, Rung::R0, 0x2CA7);
     let pc = params.param_count();
-    let cap = pc + (2 * 16 * 16) as u64; // P_ssd + L·p·n
-    assert_eq!(cap, deep_param_count_ssd(16, 2, 16) + 512);
-    assert!(cap < (1u64 << 32), "draw-stream ceiling");
+    assert_eq!(pc, deep_param_count_ssd(16, 2, 16));
+    assert_eq!(
+        teen6::model::deep_total_state_words(&params.deep, 0),
+        2 * (16 * 16 + 3 * 16),
+        "[S, ring] rows: L·(p·n + 3n) at (n=16, l=2, p=16)"
+    );
+    assert_eq!(
+        teen6::model::deep_total_state_words(&params.deep, 0),
+        teen6::model::deep_total_state_words(&params.deep, params.deep.swa_every),
+        "swa-off self-consistency: total(every) == total(0)"
+    );
+    let cap = pc + teen6::model::deep_total_state_words(&params.deep, 0) as u64;
+    assert!(cap < (1u64 << 32), "draw-stream ceiling (swa-off)");
     // u32 ceiling sanity at the extreme: the pregate refuses before 2^32
     let too_big = deep_param_count_ssd(SSD_DSTATE_MAX * 2, 64, SSD_DSTATE_MAX);
     let _ = too_big; // saturates to u64::MAX at absurd widths — no panic
+
+    // swa-ON fixture ((64, 4, 2, 4, 64) — the wave's small pinned geometry):
+    // 3 ssd rows of p·n + 3n = 320 and ONE swa row of 2·W·h_kv·d = 8192.
+    let swa_on = fresh_swa(64, 4, 2, 4, 64, Rung::R0, 0x2CA8);
+    assert_eq!(swa_on.deep.swa_every, 4);
+    assert_eq!(swa_on.deep.swa_window, 64);
+    let rows: Vec<usize> = (0..4)
+        .map(|l| teen6::model::deep_layer_state_words(&swa_on.deep, l, 4))
+        .collect();
+    assert_eq!(rows, vec![320, 320, 320, 8192], "mixed-stack row law");
+    assert_eq!(
+        teen6::model::deep_total_state_words(&swa_on.deep, 4),
+        3 * 320 + 8192,
+        "total = Σ rows (960 + 8192 = 9152)"
+    );
+    assert_eq!(
+        teen6::model::deep_total_state_words(&swa_on.deep, 4),
+        9152,
+        "hand-pinned mixed-stack total at (64, 4, 2, 4, 64)"
+    );
+    assert!(
+        (swa_on.param_count() as u64) + 9152 < (1u64 << 32),
+        "draw-stream ceiling (swa-on)"
+    );
+    // bases ride the same law (the per-layer offset every toucher uses)
+    assert_eq!(teen6::model::deep_layer_state_base(&swa_on.deep, 3, 4), 960);
+    assert_eq!(teen6::model::deep_layer_state_base(&swa_on.deep, 0, 4), 0);
 }
 
 // ---- init law ---------------------------------------------------------------
@@ -782,3 +853,432 @@ fn ssd_conv_equivalence_at_init_law() {
         assert_eq!(dx2[j], dxs_t[j] + dxt[3][j], "taps (1,0,0,1): rows t and t+3 co-flow");
     }
 }
+
+// WAVE-C-ANCHOR
+
+/// 5. THE SEEDED-INIT DRAW LAW (round-5 re-pin, wave C repair), three halves:
+///    (a) the no-swa-stack DRAW IDENTITY: `new_deep_swa_ex(16, 2, 4, swa(4, 64))`
+///        vs `new_deep_ssd_ex(16, 2, 4)` from the SAME seed — with S = ⌊2/4⌋ = 0
+///        swa layers the layer KINDS are identical and the swa placeholders
+///        draw nothing, so both builds consume exactly the ssd twin's stream:
+///        embed codes/alpha and `b_out` must be bitwise equal. (Reworded from
+///        the old "zero-draws proof" name: this half measures that a NO-SWA
+///        stack is draw-identical to its swa-off twin — the swa-block draw
+///        count itself is no longer zero, see (b).)
+///    (b) the EXACT-STATE draw law on a REAL swa layer (every = 2, S = 1):
+///        SplitMix64::next() (src/u.rs) does `s = s.wrapping_add(GOLDEN)`
+///        FIRST, and every public draw — `next`, `next_f01`, `next_f32_unit`
+///        (`next` is their only source) — advances the public state by
+///        exactly GOLDEN, so after d draws s ≡ seed + d·GOLDEN (mod 2^64);
+///        exact ring arithmetic, no division. Per-build draw totals, derived
+///        by hand from src/model.rs (each seeded tensor draws rows·cols f32
+///        values via seed_tensor_fresh — one `next_f32_unit` per cell;
+///        `quantize_row` is PURE, no draws; the w_conv identity init calls
+///        quantize_row directly, also no draws; the ladder/b_ssd_a are
+///        computed, not drawn; b/norm_g/d_skip are constants):
+///          embed seed:             16·256                             = 4096
+///          one ssd block: w_ssd_b 4·16 + w_ssd_c 4·16 + w_ssd_x 16·16
+///                                       =  64 +  64 +  256                =  384
+///          one SEEDED swa block (swa_geom(16) = (d 16, h_kv 1, h_q 1)):
+///                w_swa_q 16·16 + w_swa_k 1·16·16 + w_swa_v 1·16·16
+///              + w_swa_o 16·16      = 256 + 256 + 256 + 256             = 1024
+///          b_out seed:             256 · (next_f01 + next_f32_unit)   =  512
+///          ─────────────────────────────────────────────────────────────────────
+///          swa build   d_swa = 4096 + 384 + 1024 + 512 = 6016
+///          swa-off     d_off = 4096 + 384 +  384 + 512 = 5376
+///          the swa block costs 1024 − 384 = 640 draws MORE than the ssd
+///          block it replaces: rng_off.s == rng_swa.s.wrapping_sub(640·GOLDEN)
+///          == rng_swa.s.wrapping_sub((1408 − 768)·GOLDEN), where 1408 is the
+///          swa build's two-block total (384 + 1024) and 768 the twin's
+///          (2·384).
+///    (c) the seeded-init surface asserts, INVERTED from the old law: the swa
+///        layer's tensors are SEEDED — the fp16 CODES are non-zero for these
+///        sigma-0.05 draws (the old zero-seed assert is the thing that FAILED
+///        against the repair) — and their rung is STILL Rung::R0 (the
+///        always-R0 law pins the CODEC; see also the alpha note below).
+#[test]
+fn swa_seeded_init_draw_law() {
+    let n = 16usize;
+    let l = 2usize;
+    let p = 4usize;
+    // (a) the mandated pin: swa(4, 64) at (16, 2, 4) — S = 0, kinds identical
+    let swa = fresh_swa(n, l, p, 4, 64, Rung::R0, 0x3333);
+    let off = fresh_ssd(n, l, p, Rung::R0, 0x3333).0;
+    // the embed tensor code/alpha equality
+    assert_eq!(swa.deep.embed.codes, off.deep.embed.codes, "embed codes bitwise equal");
+    assert_eq!(swa.deep.embed.alpha, off.deep.embed.alpha, "embed alpha bitwise equal");
+    // the b_out vector equality
+    assert_eq!(swa.deep.b_out, off.deep.b_out, "b_out codes bitwise equal");
+    // (b) the EXACT-STATE draw law (a REAL swa layer replaced an ssd layer;
+    // see the test's doc table for the per-tensor derivation):
+    //   d_off = d_swa + 640 ⇔ rng_off.s == rng_swa.s − 640·GOLDEN (wrapping;
+    //   exact mod 2^64 because each draw is exactly ONE +GOLDEN state add).
+    let mut rng_swa = SplitMix64::new(0x3333);
+    let swa1 = Params::new_deep_swa_ex(n, 64, l, Rung::R0, false, false, true, p, 2, 64, &mut rng_swa);
+    let mut rng_off = SplitMix64::new(0x3333);
+    let _off1 = Params::new_deep_ssd_ex(n, 64, l, Rung::R0, false, false, true, p, &mut rng_off);
+    const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+    let per_ssd_block = (n * n + 2 * p * n) as u64; // 384: w_ssd_x n² + w_ssd_b/c 2pn
+    let per_swa_block = ((n * n) + (n * n) + (n * n) + (n * n)) as u64; // 1024: w_swa_q n·d + w_swa_k h_kv·d·n + w_swa_v h_kv·d·n + w_swa_o n² (d = n, h_kv = 1 at n = 16)
+    assert_eq!(per_ssd_block, 384);
+    assert_eq!(per_swa_block, 1024);
+    let shift = per_swa_block - per_ssd_block; // 640 = (384 + 1024) − (2·384)
+    // the EXACT-state law (no division: the raw states are exact mod 2^64):
+    // rng_off.s == rng_swa.s.wrapping_sub(640·GOLDEN) — the same relation the
+    // brief writes as subtracting (1408 − 768)·GOLDEN (the two-block totals).
+    assert_eq!(shift, (384 + 1024) - 2 * 384);
+    let expect_off = rng_swa.s.wrapping_sub(GOLDEN.wrapping_mul(shift));
+    assert_eq!(
+        rng_off.s, expect_off,
+        "the seeded swa block drew exactly 1024 − 384 = 640 draws more than the \
+         ssd block it replaced (off drew 5376, swa-on drew 6016)"
+    );
+    // (c) the seeded-init surface, INVERTED from the old (failing) law: the
+    // codes are NON-zero now (sigma-0.05 seed draws produce non-zero fp16
+    // codes at these tensors) — and the tensors' rung is STILL Rung::R0 (the
+    // always-R0 CODEC law; R0 quantize_row writes only codes, so the alpha
+    // buffer legitimately stays all-zero — the non-zero LAW lives on codes;
+    // the R0 zero-alpha invariant is asserted alongside, exactly like the
+    // embed's equality at part (a)).
+    let blk = &swa1.deep.blocks[1];
+    assert!(teen6::model::deep_is_swa_layer(&swa1.deep, 1), "l=1 IS the swa layer");
+    for (name, t) in [
+        ("w_swa_q", &blk.w_swa_q),
+        ("w_swa_k", &blk.w_swa_k),
+        ("w_swa_v", &blk.w_swa_v),
+        ("w_swa_o", &blk.w_swa_o),
+    ] {
+        assert_eq!(
+            t.rung,
+            Rung::R0,
+            "{name} is ALWAYS Rung::R0 (the codec law survives the seeding)"
+        );
+        assert!(
+            t.codes.iter().any(|&c| c != 0),
+            "{name} codes are SEEDED (the zero-init readout lock is fixed)"
+        );
+        assert!(
+            t.alpha.iter().all(|&a| a == 0),
+            "{name} alpha stays all-zero at R0 (quantize_row writes codes only)"
+        );
+    }
+}
+
+/// 6. The SWA section-28 wire: save→load→save byte-identity on a swa-on
+///    model, the (swa_every, swa_window) header restore, and the truncated
+///    s28 payload refusal (clean SaveError, exit-3 class).
+#[test]
+fn swa_section28_roundtrip_and_refusals() {
+    // (a) byte-identity roundtrip on the (64, 4, 2, 64) swa-on stack
+    let params = fresh_swa(64, 4, 2, 4, 64, Rung::R0, 0x57A7);
+    let n = teen6::model::deep_total_state_words(&params.deep, 4);
+    let mut exec = Exec::new(64, 14);
+    exec.h_layers = vec![vec![0.0; n]; 4];
+    let bytes = teen6::savefile::save(&params, &exec, &meta());
+    let (p2, e2, m2) = teen6::savefile::load(&bytes).expect("load roundtrip");
+    // the SWA header pair is restored from the s28 header
+    assert_eq!(p2.deep.swa_every, 4, "swa_every restored from section 28");
+    assert_eq!(p2.deep.swa_window, 64, "swa_window restored from section 28");
+    let bytes2 = teen6::savefile::save(&p2, &e2, &m2);
+    assert_eq!(bytes, bytes2, "save→load→save byte-identity (swa-on)");
+    // the swa tensors survive the wire bit-exact
+    for (b0, b1) in params.deep.blocks.iter().zip(p2.deep.blocks.iter()) {
+        if b0.w_swa_q.rows != 0 {
+            assert_eq!(b0.w_swa_q.codes, b1.w_swa_q.codes);
+            assert_eq!(b0.w_swa_k.codes, b1.w_swa_k.codes);
+            assert_eq!(b0.w_swa_v.codes, b1.w_swa_v.codes);
+            assert_eq!(b0.w_swa_o.codes, b1.w_swa_o.codes);
+        }
+    }
+
+    // (b) a truncated s28 payload → clean SaveError (never a panic):
+    // cut the body to header + first tensor blob (the embed)
+    let mut sections: Vec<(u32, usize, usize)> = Vec::new();
+    let mut cur = 8usize;
+    let end = bytes.len() - 4;
+    while cur < end {
+        let id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
+        let len64 = u64::from_le_bytes(bytes[cur + 4..cur + 12].try_into().unwrap());
+        sections.push((id, cur, cur + 20 + len64 as usize));
+        cur += 20 + len64 as usize;
+    }
+    let (sid, sof, send) = sections
+        .iter()
+        .copied()
+        .find(|(id, _, _)| *id == 28)
+        .expect("the s28 section is present (SSD spine)");
+    assert_eq!(sid, 28, "SSD_SECTION_ID");
+    let body = &bytes[sof + 20..send];
+    // the embed tensor blob: 56-byte header + codes + alpha (fp16: 2B/entry)
+    let clen = u64::from_le_bytes(body[40..48].try_into().unwrap());
+    let alen = u64::from_le_bytes(body[48..56].try_into().unwrap());
+    let keep = 56 + clen as usize + alen as usize;
+    let mut cut = Vec::with_capacity(sof + 20 + keep + 4);
+    cut.extend_from_slice(&bytes[..sof + 20]);
+    cut.extend_from_slice(&body[..keep]);
+    // re-frame the section + append the checksum trailer
+    let bl = keep as u64;
+    cut[sof + 4..sof + 12].copy_from_slice(&bl.to_le_bytes());
+    let mut cs = 0x811c9dc5u32;
+    for &b in &cut[..cut.len() - 4] {
+        cs ^= b as u32;
+        cs = cs.wrapping_mul(0x01000193);
+    }
+    assert_eq!(cs, teen6::u::fnv1a32(&cut[..cut.len() - 4]), "fnv1a32 trailer");
+    let n4 = cut.len();
+    cut[n4 - 4..].copy_from_slice(&cs.to_le_bytes());
+    match teen6::savefile::load(&cut) {
+        Ok(_) => panic!("the truncated s28 must be REFUSED"),
+        Err(e) => assert_eq!(e, SaveError::Truncated, "a clean exit-3 class refusal"),
+    }
+}
+
+/// 10. THE BUG-FIX PIN (item-3, wave C): a plain `--ssd` train hands the
+///     constructor the DEFAULT DeepOptions (swa_every 0, swa_window 256) — an
+///     unlawful pair *before* normalization. Two things had to be fixed:
+///     the constructor's pairing debug_assert fired in every debug/test build,
+///     and the driver pregate refused the run outright
+///     (`if swa_window != 0 && swa_every == 0 { refuse }`).
+///     The normalization: when the interleave is OFF the window collapses to 0
+///     (constructor store + cli::cmd_train's `if deep.swa_every == 0
+///     { deep.swa_window = 0 }`), so the pairing law stays in force only for
+///     genuinely unlawful (e.g. resume-tampered) pairs. This test building the
+///     model IN a debug build without tripping the debug_assert IS the pin.
+#[test]
+fn swa_sw_off_pairing_normalization() {
+    let mut rng = SplitMix64::new(0x0DD0);
+    // the exact argument list the plain `--ssd` path produces
+    // (default window 256 carried alongside swa_every 0):
+    let params = Params::new_deep_swa_ex(
+        16usize,
+        64usize,
+        2usize,
+        Rung::R0,
+        false,
+        false,
+        true,   // ssd
+        4usize, // dstate = 4 (the (16, 2, 4) pinned geometry: P_ssd = 9592)
+        0usize, // swa_every  (the DEFAULTS: master switch OFF)
+        256usize, // swa_window (the DEFAULT WINDOW — must collapse)
+        &mut rng,
+    );
+    // the collapse law: the stored pair must be (0, 0)
+    assert_eq!(params.deep.swa_every, 0, "master switch stays off");
+    assert_eq!(params.deep.swa_window, 0, "the default window collapses to 0");
+    assert_eq!(
+        params.param_count(),
+        deep_param_count_ssd(16, 2, 4),
+        "param law collapses to the swa-off delegate (P_ssd at (16, 2, 4))"
+    );
+    assert_eq!(params.param_count(), 9592, "the (16, 2, 4) pinned size");
+    // ...and the state universe collapses too (the rng-cap law's fixture):
+    assert_eq!(
+        teen6::model::deep_total_state_words(&params.deep, 0),
+        2 * (4 * 16 + 3 * 16),
+        "[S, ring] rows at p=4: L·(p·n + 3n)"
+    );
+    assert_eq!(
+        teen6::model::deep_total_state_words(&params.deep, 0),
+        teen6::model::deep_total_state_words(&params.deep, params.deep.swa_every),
+        "swa-off self-consistency (the total ignores a dead every)"
+    );
+}
+
+// WAVE-C-ANCHOR
+// ---- wave C new-law suite (swa) --------------------------------------------
+// All numbers pre-derived and verified against the model/eval/pack
+// single-source-of-truth functions; host-only (no GPU).
+
+// swa-on ssd fixture (wave C): interleaves SWA layers at every N-th position
+// (the window/geometry are model-derived; the constructor's pairing law
+// requires both flags lawful).
+
+/// 2. The interleave predicate: SWA at l with (swa_every != 0) && l % N == N−1.
+#[test]
+fn swa_interleave_pred_and_count() {
+    // L = 16, every = 4 → layers {3, 7, 11, 15}
+    let m = fresh_swa(64, 16, 2, 4, 64, Rung::R0, 0x1111);
+    let on: Vec<usize> = (0..16)
+        .filter(|&l| teen6::model::deep_is_swa_layer(&m.deep, l))
+        .collect();
+    assert_eq!(on, vec![3, 7, 11, 15], "L=16, every=4");
+    // count law: S = ⌊L/N⌋ (here 4)
+    assert_eq!(on.len(), 16 / 4);
+    // L = 15 → {3, 7, 11} (the floor law)
+    let m15 = fresh_swa(64, 15, 2, 4, 64, Rung::R0, 0x1112);
+    let on15: Vec<usize> = (0..15)
+        .filter(|&l| teen6::model::deep_is_swa_layer(&m15.deep, l))
+        .collect();
+    assert_eq!(on15, vec![3, 7, 11], "L=15, every=4");
+    // L ≤ 3 → none (a period 4 stack needs the 4th slot)
+    for l in [1usize, 2, 3] {
+        let m0 = fresh_swa(64, l, 2, 4, 64, Rung::R0, 0x1113);
+        assert!(
+            !(0..l).any(|li| teen6::model::deep_is_swa_layer(&m0.deep, li)),
+            "L={l}, every=4 must carry NO swa layer"
+        );
+    }
+    // every 1 → EVERY layer; every 0 → NONE
+    let m1 = fresh_swa(64, 3, 2, 1, 64, Rung::R0, 0x1114);
+    assert!(
+        (0..3).all(|l| teen6::model::deep_is_swa_layer(&m1.deep, l)),
+        "every=1 carries every layer"
+    );
+    let m0 = fresh_ssd(64, 3, 2, Rung::R0, 0x1115);
+    assert!(
+        !(0..3).any(|l| teen6::model::deep_is_swa_layer(&m0.0.deep, l)),
+        "every=0 (swa-off) carries no swa layer"
+    );
+}
+
+/// 3. The pinned geometry table (d, h_kv, h_q) and the θ ladder laws.
+#[test]
+fn swa_geom_and_theta_ladder_pins() {
+    // (n) → (d, h_kv, h_q)
+    for (n, want) in [
+        (512usize, (64usize, 2usize, 8usize)),
+        (1024, (64, 2, 16)),
+        (256, (64, 2, 4)), // RE-PIN: h_q = 256/64 = 4 ≥ 4 ⇒ h_kv = 2 (the h_kv law)
+        (4096, (64, 2, 64)),
+        (128, (64, 1, 2)),
+        (64, (64, 1, 1)),
+        (16, (16, 1, 1)),
+        (8, (8, 1, 1)),
+    ] {
+        assert_eq!(teen6::model::swa_geom(n), want, "swa_geom({n})");
+    }
+    // θ ladder: θ_i = f32(10000^(-2i/d)), length d/2, θ_0 == 1.0
+    let theta = teen6::model::swa_theta_ladder(512);
+    assert_eq!(theta.len(), 32, "d=64 → 32 entries (d/2)");
+    assert_eq!(theta[0], 1.0, "θ_0 == 1.0 exactly (10000^0)");
+    let mut prev = theta[0];
+    for (i, &t) in theta.iter().enumerate() {
+        assert!(t.is_finite(), "θ[{i}] finite");
+        assert!(t <= prev, "θ ladder strictly (non-increasing) at {i}: {t} vs {prev}");
+        prev = t;
+    }
+    // spot values (f64-derived, f32 cast)
+    let t1_want = (10000f64).powf(-2.0 / 64.0) as f32;
+    assert_eq!(theta[1], t1_want, "θ_1 = 10000^(-2/64)");
+    assert_eq!(theta[31], (10000f64).powf(-62.0 / 64.0) as f32, "θ_31");
+    // n = 16 → d = 16 → 8 entries
+    let theta16 = teen6::model::swa_theta_ladder(16);
+    assert_eq!(theta16.len(), 8, "d=16 → d/2 = 8 entries");
+    assert_eq!(theta16[0], 1.0);
+}
+
+/// 4. The mixed-stack state-row law (swa-9) incl. the pre-derived totals and
+///    the non-ssd (scan) spine.
+#[test]
+fn swa_state_row_words_law() {
+    // (512, 16, 4, every 4, W 256): 12 ssd rows of 4·512+3·512 = 3584 and
+    // 4 swa rows of 2·256·2·64 = 65536 → 12·3584 + 4·65536 = 305_152.
+    let p512 = fresh_swa(512, 16, 4, 4, 256, Rung::R0, 0x2222);
+    let rows512: Vec<usize> = (0..16)
+        .map(|l| teen6::model::deep_layer_state_words(&p512.deep, l, 4))
+        .collect();
+    assert_eq!(
+        rows512,
+        vec![3584, 3584, 3584, 65536, 3584, 3584, 3584, 65536, 3584, 3584, 3584, 65536, 3584, 3584, 3584, 65536],
+        "the mixed-stack row sequence at (512, 16, 4)"
+    );
+    assert_eq!(
+        teen6::model::deep_total_state_words(&p512.deep, 4),
+        305_152,
+        "the pre-derived total"
+    );
+    // (64, 4, 2, every 4, W 64): 3 rows of 320 + one row of 8192 → 9_152.
+    let p64 = fresh_swa(64, 4, 2, 4, 64, Rung::R0, 0x2223);
+    assert_eq!(
+        teen6::model::deep_total_state_words(&p64.deep, 4),
+        9_152,
+        "960 + 8192"
+    );
+    // swa-off analog: uniform [S, ring] rows → L·(p·n + 3n)
+    let (off, _exec_off) = fresh_ssd(16, 2, 4, Rung::R0, 0x2224);
+    assert_eq!(
+        teen6::model::deep_total_state_words(&off.deep, 0),
+        2 * (4 * 16 + 3 * 16),
+    );
+    // non-ssd spine (scan, ssd=false): one uniform row of n. The
+    // `new_deep_swa_ex` wrapper with (ssd=false, scan=true, dstate 0, swa 0, 0)
+    // exercises the off-spine store (swa_every → 0) — the constructor's
+    // debug_asserts are silent there.
+    let mut rng = SplitMix64::new(0x5CA7);
+    let scan = Params::new_deep_swa_ex(16, 64, 2, Rung::R0, false, true, false, 0, 0, 0, &mut rng);
+    assert_eq!(scan.param_count(), deep_param_count_scan(16, 2));
+    for l in 0..2 {
+        assert_eq!(
+            teen6::model::deep_layer_state_words(&scan.deep, l, scan.deep.swa_every),
+            16,
+            "scan spine row is n, swa argument inert"
+        );
+    }
+    assert_eq!(teen6::model::deep_total_state_words(&scan.deep, 0), 32);
+}
+
+// WAVE-C-END (the wave C suite ends here; tests 7-9 live below)
+
+/// 7. The pack lane universe on a REAL swa layer (stride 13 everywhere; the
+///    swa slots 9..12 are REAL tensors on the swa layer, 0×0 on non-swa
+///    layers — the lane-neutral law keeps the resume-identity equality).
+#[test]
+fn swa_pack_layout_lane_universe() {
+    // (a) the swa-on (64, 4, 2, 64) stack (one swa layer at l = 3):
+    // P = 3·5378 + 9344... (the per-layer laws of test 1) = 64_390.
+    let p_on = fresh_swa(64, 4, 2, 4, 64, Rung::R0, 0x70AD);
+    let state = teen6::state_matter::StateMatter::Fp32;
+    let hq: Vec<Vec<u8>> = vec![Vec::new(); 4];
+    let (_packed, layout) = teen6::gpu::deep_pack::pack_params(&p_on.deep, state, &hq);
+    for ids in &layout.layer_tensors {
+        assert_eq!(ids.len(), 13, "stride 13 on every layer (swa-on or off)");
+    }
+    assert_eq!(layout.param_count, 64_390, "the (64, 4, 2, 4, 64) param law");
+    // swa layer = l 3 in this stack (l % 4 == 3)
+    assert!(teen6::model::deep_is_swa_layer(&p_on.deep, 3));
+    assert!(!teen6::model::deep_is_swa_layer(&p_on.deep, 0));
+    // at n=64: d=64, h_kv=1 → the swa tensors are (64,64),(64,64),(64,64),(64,64)
+    let swa_ids = &layout.layer_tensors[3];
+    let want_swa = [(64usize, 64usize); 4];
+    for (k, want) in want_swa.iter().enumerate() {
+        let t = &layout.tensors[swa_ids[9 + k]];
+        assert_eq!(
+            (t.rows, t.cols),
+            *want,
+            "swa slot {k}: the w_swa_? tensor is {want:?} on the swa layer"
+        );
+        assert_eq!(t.rung, teen6::matter::Rung::R0, "ALWAYS R0");
+    }
+    // non-swa layers: ids[9..12] are 0×0 placeholders (lane-neutral)
+    let ssd_ids = &layout.layer_tensors[0];
+    for k in 9..13 {
+        let t = &layout.tensors[ssd_ids[k]];
+        assert_eq!(t.rows * t.cols, 0, "non-swa swa-slot {k} is a 0×0 placeholder");
+    }
+    // (b) the swa-off (16, 2, 4) build_layout: P_ssd = 9592 (the collapse)
+    let p_off = fresh_ssd(16, 2, 4, Rung::R0, 0x70AD).0;
+    assert_eq!(p_off.param_count(), 9592);
+    let layout_off = teen6::gpu::deep_pack::build_layout(&p_off.deep);
+    assert_eq!(
+        layout_off.param_count, 9592,
+        "the swa-off build_layout lane universe collapses to P_ssd"
+    );
+}
+
+/// 9. The PRE-DERIVED swa rng-cap: P(512,16,4,4,256) + Σ_l row(l) =
+///    5_233_456 + 305_152 = 5_538_608 < 2^32 (the mixed-stack draw ceiling).
+#[test]
+fn swa_rng_cap_formula() {
+    let p = fresh_swa(512, 16, 4, 4, 256, Rung::R0, 0x51C4);
+    let pc = p.param_count();
+    assert_eq!(pc, 5_233_456, "the pinned two-term param law");
+    let total_state = teen6::model::deep_total_state_words(&p.deep, 4);
+    assert_eq!(total_state, 305_152, "the pinned mixed-stack total");
+    assert_eq!(
+        pc + total_state as u64,
+        5_538_608,
+        "the draw-cap pre-derivation"
+    );
+    assert!(pc + (total_state as u64) < (1u64 << 32), "< 2^32 ceiling");
+}
+

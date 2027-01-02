@@ -22,7 +22,7 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--repetition-penalty F] [--rep-window N] [--top-p F] [--min-p F] [--raw] [--cold-start] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--swa-every N] [--swa-window N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--repetition-penalty F] [--rep-window N] [--top-p F] [--min-p F] [--raw] [--cold-start] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source",
@@ -37,6 +37,8 @@ const TRAIN_FLAGS: &[&str] = &[
     "--scan",
     "--ssd",
     "--dstate",
+    "--swa-every",
+    "--swa-window",
     "--adam-state",
     "--seed",
     "--save-every",
@@ -354,6 +356,63 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
             );
             return Err(1);
         }
+        // swa_enabled is evaluated NOW, at the FIRST --hidden value slot: the
+        // whole swa geometry block below is order-sensitive by design (a
+        // later --hidden slot's swa refusal only fires if this slot set
+        // cfg.hidden first — see the round-5 block comment at GQA head
+        // integrity for the full audit).
+        let swa_enabled = deep.swa_every != 0;
+        if deep.swa_every != 0 && (n % 2 != 0 || n < 8) {
+            eprintln!(
+                "--swa-every with --hidden {n}: SWA layers need an even hidden width of at least 8 (model::swa_geom derives the head dim d from n; an odd n has no lawful head split)"
+            );
+            return Err(1);
+        }
+        // ROUND-5 PIN (the GQA head-group law) — a REAL gate, not a comment:
+        // swa_geom(n) with n = 64·k yields h_q = k and h_kv = 2 the moment
+        // h_q ≥ 4 (swa_hkv_for is `if h_q >= 4 { 2 } else { 1 }`), while the
+        // query→key-head mapping in BOTH the host mirror (eval::swa_block_step)
+        // and the WGSL kernels is the head-group integer division
+        //   kvh = h / (h_q / h_kv),  key reads at [kvh·d .. (kvh+1)·d].
+        // That law only covers every query head when
+        //   h_q % h_kv == 0.
+        // The first broken width is n = 320 = 64·5: h_q = 5 ≥ 4 → h_kv = 2,
+        // heads_per_kv = 5/2 = 2 (rounds DOWN), so query head h=4 maps to
+        // kvh = 2 ≥ h_kv — on the GPU the dot lands on the W_o block (wrong
+        // keys, silently), on the host mirror the kh/v slice indices RUN PAST
+        // the hkvd = h_kv·d = 128-word staging vec (a panic). n = 320 passes
+        // every other arm (even, ≥ 8, ≤ MAX_LAWFUL_NH) and every today-tested
+        // width (n ≤ 256 ⇒ h_q ≤ 4 = 2·h_kv) is sound, which is exactly why
+        // no existing pin caught it. We do NOT try to make the kernels GQA-
+        // complete here: an unsupportable geometry is refused with exit 1,
+        // and --hidden order is irrelevant (this arm reads deep.swa_every
+        // directly, not cfg.hidden; the --hidden before/--swa-every after
+        // order is re-checked by the device's deep_pregate — the refusal
+        // class stays exit 1 in both orders).
+        if deep.swa_every != 0 && n % 64 == 0 && n / 64 >= 4 {
+            let (dd, h_kv, h_q) = crate::model::swa_geom(n);
+            if h_q % h_kv != 0 {
+                eprintln!(
+                    "--swa-every with --hidden {n}: the derived GQA geometry (d {dd}, h_kv {h_kv}, h_q {h_q}) has h_q % h_kv != 0 (head-group integrity: the query->key-head map kvh = h/(h_q/h_kv) of eval::swa_block_step and the WGSL kernels does not cover every query head); refuse — no lawful h_kv exists for h_q {h_q} under the h_kv ≤ 2 law (swa_hkv_for)"
+                );
+                return Err(1);
+            }
+        }
+        // GQA head integrity (round-5 pin, still true at the old widths):
+        // swa_geom(n) with n = 64·k gives h_q = k and h_kv = 2 as soon as
+        // h_q ≥ 4 (swa_hkv_for), while BOTH the host mirror (eval.rs) and the
+        // WGSL kernels map a query head to its key head by kvh = h / (h_q /
+        // h_kv) — the GQA invariant h_q % h_kv == 0 must hold, or the
+        // heads-per-group integer division rounds DOWN and the last query
+        // heads read past the key-head set (n = 320 ⇒ h_q = 5, h_kv = 2:
+        // 5 % 2 != 0, so that is the first broken width).
+        debug_assert!(
+            !swa_enabled || {
+                let (d, h_kv, h_q) = crate::model::swa_geom(n);
+                d != 0 && (h_kv == 1 || h_q % h_kv == 0)
+            },
+            "--swa-every at --hidden {n}: swa_geom derived h_kv with h_q % h_kv != 0 (the GQA head-group law); the host mirror and the kernels map query -> key head by integer division and would read past the key-head set"
+        );
         cfg.hidden = n;
     }
     if let Some(v) = argv.value("--slab") {
@@ -405,6 +464,62 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         }
         deep.dstate = n;
         deep.dstate_set = true;
+    }
+    if let Some(v) = argv.value("--swa-every") {
+        let n = pnum::<usize>("--swa-every", &v, "an unsigned integer")?;
+        // item-3 (wave C): `--swa-every N` is value-required and its PRESENCE
+        // turns SWA on; N = 0 is refused (omit the flag to turn SWA off).
+        if !(crate::model::SWA_EVERY_MIN..=crate::model::SWA_EVERY_MAX).contains(&n) {
+            eprintln!(
+                "--swa-every: must be in {}..={} (the SWA interleave period N; presence of the flag turns SWA on — omit it for a swa-off stack); got {n}",
+                crate::model::SWA_EVERY_MIN,
+                crate::model::SWA_EVERY_MAX
+            );
+            return Err(1);
+        }
+        deep.swa_every = n;
+    }
+    if let Some(v) = argv.value("--swa-window") {
+        let n = pnum::<usize>("--swa-window", &v, "an unsigned integer")?;
+        if !(crate::model::SWA_WINDOW_MIN..=crate::model::SWA_WINDOW_MAX).contains(&n) {
+            eprintln!(
+                "--swa-window: must be in {}..={} (the unified causal window W of an interleaved SWA layer); got {n}",
+                crate::model::SWA_WINDOW_MIN,
+                crate::model::SWA_WINDOW_MAX
+            );
+            return Err(1);
+        }
+        if deep.swa_every == 0 {
+            eprintln!(
+                "--swa-window: requires --swa-every N (the window only rides an interleaved SWA layer; the master switch is --swa-every)"
+            );
+            return Err(1);
+        }
+        deep.swa_window = n;
+    }
+    if deep.swa_every != 0 && !deep.ssd {
+        eprintln!(
+            "--swa-every: ignored off the ssd spine — add --ssd (the flag interleaves hybrid SWA layers into the ssd stack; sections 26/27 carry no SWA)"
+        );
+        return Err(1);
+    }
+    if deep.swa_every != 0 && deep.scan {
+        eprintln!(
+            "--swa-every: refused with --scan (the SWA interleave rides the ssd spine, sections 28; the scan spine, section 27, is exclusive)"
+        );
+        return Err(1);
+    }
+    // item-3 (wave C): the default-window normalization. DeepOptions::default()
+    // carries swa_window 256, so a plain `--ssd` train (no --swa-every) would
+    // hand the driver a (swa_every 0, swa_window 256) pair that violates the
+    // pairing law — the pregate would refuse the run outright. When the
+    // interleave is OFF the window collapses to 0 (mirrors the constructor's
+    // swa-off collapse). An explicit --swa-window is never erased here: the
+    // flag parse above already refuses --swa-window without --swa-every, so
+    // reaching this line with swa_window != 0 implies the caller passed
+    // --swa-every.
+    if deep.swa_every == 0 {
+        deep.swa_window = 0;
     }
     if deep.ssd && deep.scan {
         eprintln!(
@@ -711,6 +826,7 @@ fn cmd_gen(argv: &Argv) -> Result<i32, i32> {
             false,
             samp,
             seed,
+            exec.n_tokens,
         )
     } else {
         crate::gen::deep_generate(&params.deep, &prompt, len, false, samp, seed)
