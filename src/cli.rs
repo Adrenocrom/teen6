@@ -22,7 +22,7 @@ impl Argv {
     }
 }
 
-const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--swa-every N] [--swa-window N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--repetition-penalty F] [--rep-window N] [--top-p F] [--min-p F] [--raw] [--cold-start] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
+const USAGE: &str = "usage: teen6 train --source PATH [--max-tokens N] [--heldout-frac F] [--hidden/-d N] [--slab N] [--layers N] [--chunk N] [--mixed-rungs] [--scan] [--ssd] [--dstate N] [--swa-every N] [--swa-window N] [--patch-every N] [--adam-state fp32|int8] [--eta-core F] [--eta-out-factor F] [--matter-rung R0|R1|R2] [--state-rung fp32|fp16|int8] [--seed S] [--save-every N] [--save PATH] [--keep-snapshots K] [--resume PATH] [--budget N] | teen6 eval --load PATH --source PATH [--heldout-frac F] | teen6 gen --load PATH [--prompt-b HEXBYTES | --prompt-text S] [--len N] [--gen-temp F] [--gen-seed U64 | --seed U64] [--repetition-penalty F] [--rep-window N] [--top-p F] [--min-p F] [--raw] [--cold-start] (exit codes: 0 ok; 1 usage, unknown or malformed flag, or a configuration the device refuses; 2 no adapter or runtime I/O; 3 savefile/sidecar integrity)";
 
 const TRAIN_FLAGS: &[&str] = &[
     "--source",
@@ -39,6 +39,7 @@ const TRAIN_FLAGS: &[&str] = &[
     "--dstate",
     "--swa-every",
     "--swa-window",
+    "--patch-every",
     "--adam-state",
     "--seed",
     "--save-every",
@@ -497,6 +498,35 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
         }
         deep.swa_window = n;
     }
+    // item-4 (patch): `--patch-every N` is value-required and its PRESENCE
+    // turns patching on; N = 0 is refused (omit the flag for a patch-off
+    // stack — the SWA precedent). The range is 1..=64 (the patch token
+    // length in bytes).
+    if let Some(v) = argv.value("--patch-every") {
+        let n = pnum::<usize>("--patch-every", &v, "an unsigned integer")?;
+        if !(crate::model::PATCH_EVERY_MIN..=crate::model::PATCH_EVERY_MAX).contains(&n) {
+            eprintln!(
+                "--patch-every: must be in {}..={} (the patch token length P in bytes; presence of the flag turns patching on — omit it for a patch-off stack); got {n}",
+                crate::model::PATCH_EVERY_MIN,
+                crate::model::PATCH_EVERY_MAX
+            );
+            return Err(1);
+        }
+        deep.patch_every = n;
+        deep.patch_every_set = true;
+    }
+    if deep.patch_every != 0 && !deep.ssd {
+        eprintln!(
+            "--patch-every: ignored off the ssd spine — add --ssd (the flag pools patched layers on the ssd stack; sections 26/27 carry no patch law)"
+        );
+        return Err(1);
+    }
+    if deep.patch_every != 0 && deep.scan {
+        eprintln!(
+            "--patch-every: refused with --scan (the patch pooling rides the ssd spine, sections 28; the scan spine, section 27, is exclusive)"
+        );
+        return Err(1);
+    }
     if deep.swa_every != 0 && !deep.ssd {
         eprintln!(
             "--swa-every: ignored off the ssd spine — add --ssd (the flag interleaves hybrid SWA layers into the ssd stack; sections 26/27 carry no SWA)"
@@ -520,6 +550,41 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     // --swa-every.
     if deep.swa_every == 0 {
         deep.swa_window = 0;
+    }
+    // item-4 (patch): the final consistency checks — placed AFTER all parses
+    // (the law's "simplest is a final exclusivity/consistency check": both
+    // orders of --layers/--patch-every, --hidden/--patch-every and
+    // --chunk/--patch-every must refuse identically). (c) the mutual
+    // exclusion, (d) the L ≥ 3 rule, (e) the even-n ≥ 4 rule (q = n/4 has no
+    // lawful odd n), (f) chunk < P.
+    if deep.patch_every != 0 && deep.swa_every != 0 {
+        eprintln!(
+            "--patch-every: refused with --swa-every (the SWA interleave and the patch pooling both re-rate layers; this build supports at most one rate modifier)"
+        );
+        return Err(1);
+    }
+    if deep.patch_every != 0 && deep.layers < 3 {
+        eprintln!(
+            "--patch-every: needs --layers ≥ 3 (byte stem 0, patched 1..=L−2, byte decoder L−1); got --layers {}",
+            deep.layers
+        );
+        return Err(1);
+    }
+    if deep.patch_every != 0 && (cfg.hidden % 2 != 0 || cfg.hidden < 4) {
+        // --hidden maps -d already; the message mirrors the swa even-n message
+        // with patch wording.
+        eprintln!(
+            "--patch-every with --hidden {}: patched layers need an even hidden width of at least 4 (patch q = n/4 has no lawful odd n)",
+            cfg.hidden
+        );
+        return Err(1);
+    }
+    if deep.patch_every != 0 && (deep.chunk == 0 || deep.chunk < deep.patch_every) {
+        eprintln!(
+            "--patch-every: --chunk must be ≥ P (a chunk shorter than the patch length has no patch tokens); --chunk {} vs --patch-every {}",
+            deep.chunk, deep.patch_every
+        );
+        return Err(1);
     }
     if deep.ssd && deep.scan {
         eprintln!(

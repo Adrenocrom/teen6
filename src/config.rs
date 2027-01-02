@@ -58,6 +58,13 @@ pub struct DeepOptions {
     /// item-3 (SWA): unified causal window (default 256; lawful only with
     /// swa_every != 0; 16..=1024).
     pub swa_window: usize,
+    /// item-4 (patch): pooled patch-token period P (0 = off; value-required
+    /// flag --patch-every, presence turns patch on; 1..=64; ssd-only).
+    pub patch_every: usize,
+    /// item-4 (patch): whether --patch-every was explicitly given (the
+    /// dstate_set pattern; the 0-value refusal needs value-required, not the
+    /// default).
+    pub patch_every_set: bool,
 }
 
 impl Default for DeepOptions {
@@ -73,6 +80,8 @@ impl Default for DeepOptions {
             dstate_set: false,
             swa_every: 0,
             swa_window: 256,
+            patch_every: 0,
+            patch_every_set: false,
         }
     }
 }

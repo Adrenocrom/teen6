@@ -138,7 +138,69 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
             // codes/alpha/scratch by rows·cols = 0), so the lane universe
             // still EQUALS the deep_param_count_ssd_sw law (the resume-
             // identity contract).
-            let (swa_on, qw, kw, vw, ow) = if crate::model::deep_is_swa_layer(p, tensor_layer) {
+            let (swa_on, qw, kw, vw, ow) = if crate::model::deep_is_patched_layer(p, tensor_layer)
+            {
+                // item-4 (patch, L5 SLOT MAP LAW): on a PATCHED layer the slots
+                // 9..12 carry the REAL patch tensors in the exact slot order
+                // [9]=w_patch (n×q, q = n/4) [10]=D (n×2n) [11]=W_d (n×n)
+                // [12]=d_0 (1×n). The four patch tensors' lanes are the L5
+                // param-law addition — the lane universe still equals
+                // param_count. patch and swa are exclusive builds (L0), so
+                // this arm and the swa arm below never co-fire. NOTE the
+                // tuple's flag is "the ssd slots [0..8] are 0×0 placeholders"
+                // (its only consumer is the dims_* branch below) — on a
+                // patched layer the ssd slots stay REAL (only the byte
+                // stem/decoder/swa rules neutralize them), so PATCHED → false.
+                let q = crate::model::deep_patch_q(p.nh);
+                let qw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    p.nh,
+                    q,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let kw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    p.nh,
+                    2 * p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let vw = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    p.nh,
+                    p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                let ow = push_tensor(
+                    &mut tensors,
+                    &mut codes_words,
+                    &mut alpha_bytes,
+                    &mut scratch_off,
+                    1,
+                    p.nh,
+                    slab,
+                    Rung::R0,
+                    false,
+                );
+                // the flag is "ssd slots neutral": on a PATCHED layer they
+                // stay REAL (byte machinery verbatim), so this is false —
+                // only the swa arm below neutralizes the ssd slots.
+                (false, qw, kw, vw, ow)
+            } else if crate::model::deep_is_swa_layer(p, tensor_layer) {
                 let (dd, h_kv, _h_q) = crate::model::swa_geom(p.nh);
                 let qw = push_tensor(
                     &mut tensors,
@@ -237,7 +299,11 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
             // placeholders (b/norm_g stay REAL 1·n — the two honest lanes the
             // param law carries per swa layer), so the lane universe stays
             // EQUAL to deep_param_count_ssd_sw (the resume-identity contract;
-            // the Adam moment buffers are sized from param_count).
+            // the Adam moment buffers are sized from param_count). item-4
+            // (patch): on a PATCHED layer the ssd slots stay REAL — the byte
+            // stem/decoder law verbatim (the L3/L5 slot rule; only slots
+            // 9..12 carry the patch block, the swa/patch slot family is
+            // exclusive per L0).
             let (dims_wb, dims_wc, dims_wx, dims_wa, dims_ba, dims_ds, dims_wcv) = if swa_on {
                 ((0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0))
             } else {
@@ -549,6 +615,23 @@ pub fn pack_params(
     for (l, blk) in p.blocks.iter().enumerate() {
         let ids = &layout.layer_tensors[l];
         if layout.ssd {
+            if crate::model::deep_is_patched_layer(p, l) {
+                // item-4 (patch, L5 slot law): a PATCHED layer packs the ssd
+                // slots 0..8 verbatim (the byte machinery) and the slot-9..12
+                // patch block (w_patch n×q, D n×2n, W_d n×n REAL tensors +
+                // the d_0 1×n fp16 codes via the u16 wire — the same codes the
+                // savefile's put_u16_vec carries).
+                let dt0 = u16_tensor(p.nh, p.slab, &blk.patch_d0);
+                pack_tensor_into(&dt0, &layout.tensors[ids[12]], &mut codes, &mut alpha);
+                pack_tensor_into(&blk.w_patch, &layout.tensors[ids[9]], &mut codes, &mut alpha);
+                pack_tensor_into(&blk.patch_d, &layout.tensors[ids[10]], &mut codes, &mut alpha);
+                pack_tensor_into(
+                    &blk.patch_w_d,
+                    &layout.tensors[ids[11]],
+                    &mut codes,
+                    &mut alpha,
+                );
+            }
             if crate::model::deep_is_swa_layer(p, l) {
                 // SWA layer: pack the four zero-init R0 tensors into slots
                 // 9..12; slots 0..5 (0×0 placeholders) contribute nothing.
@@ -681,6 +764,7 @@ pub fn unpack_params(
     for (l, blk) in p.blocks.iter_mut().enumerate() {
         let ids = &layout.layer_tensors[l];
         let is_swa = layout.ssd && crate::model::deep_is_swa_layer(&*template, l);
+        let is_patch = layout.ssd && crate::model::deep_is_patched_layer(&*template, l);
         if template.ssd {
             if is_swa {
                 // SWA layer: read slots 9..12 back into the template's R0
@@ -722,6 +806,17 @@ pub fn unpack_params(
             // w_conv slot 8: n×4 always-R0 — read the tap codes back into the
             // template's n×4 R0 tensor.
             unpack_tensor(&mut blk.w_conv, &layout.tensors[ids[8]], codes, &alpha);
+            // item-4 (patch): read slots 9..12 back on a patched layer (the
+            // template clone carries the shapes: n×q, n×2n, n×n R0 tensors +
+            // the 1·n d_0 u16 wire via the same read_u16_tensor path).
+            if is_patch {
+                unpack_tensor(&mut blk.w_patch, &layout.tensors[ids[9]], codes, &alpha);
+                unpack_tensor(&mut blk.patch_d, &layout.tensors[ids[10]], codes, &alpha);
+                unpack_tensor(&mut blk.patch_w_d, &layout.tensors[ids[11]], codes, &alpha);
+                let mut d0 = WTensor::new(1, p.nh, p.slab, Rung::R0);
+                unpack_tensor(&mut d0, &layout.tensors[ids[12]], codes, &alpha);
+                blk.patch_d0 = read_u16_tensor(&d0);
+            }
             continue;
         }
         unpack_tensor(&mut blk.w_in_c, &layout.tensors[ids[0]], codes, &alpha);

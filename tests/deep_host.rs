@@ -400,6 +400,12 @@ fn swa_step_matches_independent_rederivation() {
         w_swa_k: teen6::matter::WTensor::new(h_kv * dd, n, 64, Rung::R0),
         w_swa_v: teen6::matter::WTensor::new(h_kv * dd, n, 64, Rung::R0),
         w_swa_o: teen6::matter::WTensor::new(n, n, 64, Rung::R0),
+        // item-4 (patch): mechanical field addition (patch off — the SWA
+        // step pins touch no patch machinery).
+        w_patch: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_w_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d0: Vec::new(),
     };
     // CHOSEN values (dequant(q) == v exactly): W_q row j has +1 at column j
     // (identity); W_k row r has 0.25 at column (r % n); W_v row r has 0.5 at
@@ -543,6 +549,11 @@ fn swa_window_mask_law() {
         w_swa_k: teen6::matter::WTensor::new(hkvd, n, 64, Rung::R0),
         w_swa_v: teen6::matter::WTensor::new(hkvd, n, 64, Rung::R0),
         w_swa_o: teen6::matter::WTensor::new(n, n, 64, Rung::R0),
+        // item-4 (patch): mechanical field addition (patch off).
+        w_patch: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_w_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d0: Vec::new(),
     };
     // hand values: W_v row r = 0.5 at column r; W_q/W_k identity; W_o = I
     for r in 0..hkvd {
@@ -674,6 +685,11 @@ fn swa_chunk_roll_equals_stepped_roll() {
         w_swa_k: teen6::matter::WTensor::new(hkvd, n, 64, Rung::R0),
         w_swa_v: teen6::matter::WTensor::new(hkvd, n, 64, Rung::R0),
         w_swa_o: teen6::matter::WTensor::new(n, n, 64, Rung::R0),
+        // item-4 (patch): mechanical field addition (patch off).
+        w_patch: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_w_d: teen6::matter::WTensor::new(0, 0, 64, Rung::R0),
+        patch_d0: Vec::new(),
     };
     // W_k row r: +0.25 only at column r; W_v row r: +0.5 at column r; W_q =
     // identity (block-diag at d = n = 8: rows are the identity); W_o ≡ 0
@@ -1069,3 +1085,454 @@ fn swa_neutral_init_bit_equality() {
 }
 
 // SWA-TEST-ANCHOR (tail sentinel — the wave C deep_host suite ends here)
+
+// -----------------------------------------------------------------------
+// item-4 (patch) WAVE-2 ANCHOR — the HOST-MIRROR laws (memo4 law v4, L12
+// test 2 + the no-future-leak pin; the walk-is-universe form of L10; the
+// L13 patch-off bit identity). The GPU counterpart pins live in
+// tests/gpu_deep.rs (waves 3/4); tests/laws.rs (wave 1) pins the param /
+// draw / savefile laws; tests/cli_patch.rs pins the CLI table.
+// APPEND-ONLY per the wave-2 editing protocol (no existing test touched).
+use teen6::eval::{
+    deep_eval_slice_tick, deep_forward_patch_pos, deep_heldout_protocol, patch_walk_new,
+};
+
+/// item-4 (patch): a patch-on ssd fixture — interior layers 1..=L−2 are
+/// PATCHED (the constructor dispatches by is_patched_pos); the byte stem
+/// (l = 0) and the byte decoder (l = L−1) stay byte-rate ssd. Same builder
+/// shape/order as the wave-1 fresh_patch (tests/laws.rs).
+///
+/// THE HEAD IS HAND-SEEDED (w_out := 0.5·I, quantize_row — the
+/// multihead_fixture precedent): a fresh constructor model has a ZERO w_out
+/// (see the note on ssd_host_forward_is_deterministic — logits == b_out for
+/// every input byte), which would make every LOGIT-causality arm vacuous.
+/// The mirror-under-test is the LAYER machinery, not the head init; a live
+/// head (logit r = b_out[r] + 0.5·normed[r mod n] here) is what lets the
+/// L12 test-2 logits pins be non-degenerate. quantize_row consumes NO RNG
+/// draws — the seeded tensor stream is untouched.
+fn fresh_patch_fixture(
+    n: usize,
+    l: usize,
+    p: usize,
+    patch_every: usize,
+    rung: Rung,
+    seed: u64,
+) -> Params {
+    let mut rng = SplitMix64::new(seed);
+    let mut params =
+        Params::new_deep_patch_ex(n, 64, l, rung, false, false, true, p, 0, 0, patch_every, &mut rng);
+    for r in 0..256usize {
+        let mut row = vec![0.0f32; n];
+        row[r % n] = 0.5;
+        params.deep.w_out.quantize_row(r, &row);
+    }
+    params
+}
+
+/// The mirror over `bytes` from zero states with ONE persistent walk
+/// (walk-local pooling; byte k at pos k). Returns (logits per byte, states).
+fn patch_walk_bytes(p: &Params, bytes: &[u8]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let dp = &p.deep;
+    let mut states = teen6::eval::deep_zero_states(dp);
+    let mut walk = patch_walk_new(dp);
+    let mut logits_all = Vec::with_capacity(bytes.len());
+    for (k, &b) in bytes.iter().enumerate() {
+        let (s2, logits) = deep_forward_patch_pos(dp, &states, b, k as u64, &mut walk);
+        logits_all.push(logits);
+        states = s2;
+    }
+    (logits_all, states)
+}
+
+/// L12 test 2 (HOST), part 1 — the EXACT op-order pin: a full independent
+/// re-derivation of the mirror over the first group (and the first byte
+/// AFTER it: the u_out seam arm) at (n 16, L 5, p 4, P 2). Every f32 op of
+/// deep_forward_patch_pos is re-derived by hand here: layer-0 byte stem →
+/// seam-in sum × reciprocal-MULTIPLY → W_patch core + residual (h = x + t)
+/// → one ssd_block_step per patched layer → h + y stream → seam-out block1
+/// (zero arm / u_out(1)) + u_curr (prefix mean, reciprocal multiply) →
+/// D·in + d_0 → W_d → skip add stream0 + z → byte-rate decoder step → head.
+#[test]
+fn patch_step_matches_independent_rederivation() {
+    let params = fresh_patch_fixture(16, 5, 4, 2, Rung::R0, 0x64F0);
+    let dp = &params.deep;
+    assert_eq!(dp.patch_every, 2);
+    for l in 1..=3usize {
+        assert!(teen6::model::deep_is_patched_layer(dp, l), "layer {l} patched");
+    }
+    assert!(!teen6::model::deep_is_patched_layer(dp, 0), "the stem stays byte-rate");
+    assert!(!teen6::model::deep_is_patched_layer(dp, 4), "the decoder stays byte-rate");
+    assert_eq!(teen6::model::deep_patch_q(16), 4, "q = n/4");
+    // the SEEDED surface (non-degenerate, the vacuity lesson: W_patch has
+    // ≥ 1 nonzero lane; a zero patch core would make every pinned deviation
+    // vanish and the draw law would be the thing broken)
+    assert!(
+        dp.blocks[1].w_patch.codes.iter().any(|&c| c != 0),
+        "w_patch lanes are SEEDED"
+    );
+
+    let n = dp.nh;
+    let bytes: Vec<u8> = [0x41u8, 0x7A, 0x11, 0x63, 0x2E, 0x99, 0x5C, 0x04].to_vec();
+    let (mirror_logits, mirror_states) = patch_walk_bytes(&params, &bytes[..3]);
+    let states0 = teen6::eval::deep_zero_states(dp);
+    let inv_p = 1.0f32 / 2.0f32;
+
+    // ---- layer 0 (byte rate), chained over bytes 0..=2 (verbatim op order)
+    let mut s0 = states0[0].clone();
+    let mut stream0: Vec<Vec<f32>> = Vec::with_capacity(3);
+    for j in 0..3 {
+        let embed: Vec<f32> = (0..n).map(|i| dp.embed.dequant(i, bytes[j] as usize)).collect();
+        let (s2, y) = ssd_block_step(&dp.blocks[0], &embed, &s0);
+        s0 = s2;
+        let mut row = embed.clone();
+        for i in 0..n {
+            row[i] += y[i];
+        }
+        stream0.push(row);
+    }
+    // ---- the COMPLETION at byte 1 (group 1 = the first two bytes):
+    // u_in(m) = (Σ stream0) × (1/P) — the pinned reciprocal-MULTIPLY form.
+    let u_in_1: Vec<f32> = stream0[0]
+        .iter()
+        .zip(stream0[1].iter())
+        .map(|(&a, &b)| (a + b) * inv_p)
+        .collect();
+    let mut patch_rows: Vec<Vec<f32>> = Vec::with_capacity(3);
+    let mut patch_states: Vec<Vec<f32>> = Vec::with_capacity(3);
+    for pi in 0..3usize {
+        let l = pi + 1;
+        let blk = &dp.blocks[l];
+        // the patch-rate residual stream: NO re-pooling at deeper layers
+        let x_l: Vec<f32> = if pi == 0 {
+            u_in_1.clone()
+        } else {
+            patch_rows[pi - 1].clone()
+        };
+        // W_patch·x (n×q, q = n/4), then the core residual FIRST (h is the
+        // ssd machinery's INPUT row)
+        let q = blk.w_patch.cols;
+        let mut t = vec![0.0f32; n];
+        for i in 0..n {
+            let mut acc = 0.0f32;
+            for r in 0..q {
+                acc += blk.w_patch.dequant(i, r) * x_l[r];
+            }
+            t[i] = acc;
+        }
+        let h: Vec<f32> = x_l.iter().zip(t.iter()).map(|(&a, &b)| a + b).collect();
+        // ONE ssd call per group completion — from the ZERO fresh row
+        let (s2, y) = ssd_block_step(blk, &h, &states0[l]);
+        patch_states.push(s2);
+        // the layer's patch-rate output row is h + y
+        patch_rows.push(h.iter().zip(y.iter()).map(|(&a, &b)| a + b).collect());
+    }
+    // ---- the byte-rate decoder + head chain (bytes 0..=2): byte 0 and 1
+    // carry the ZERO arm in block 1 (no previous complete group), byte 2
+    // carries u_out(1) = the last patched layer's group-1 output row.
+    let seam = &dp.blocks[3]; // the LAST PATCHED layer holds D/W_d/d_0
+    let dec = &dp.blocks[4];
+    let mut dec_state = states0[4].clone();
+    let mut my_logits: Vec<Vec<f32>> = Vec::with_capacity(3);
+    let mut max_abs_z = 0.0f32;
+    for j in 0..3usize {
+        // block 1: u_out(m−1); the zero arm before the first completion
+        let block1: Vec<f32> = if j == 2 {
+            patch_rows[2].clone()
+        } else {
+            vec![0.0f32; n]
+        };
+        // block 2: u_curr(j) = (Σ_{bytes ≤ j of its group}) × (1/cnt)
+        let u_curr: Vec<f32> = if j == 1 {
+            u_in_1.clone() // the sealed group mean (cnt = P)
+        } else if j == 2 {
+            stream0[2].clone() // cnt = 1: the reciprocal multiply is ×1.0
+        } else {
+            stream0[0].clone()
+        };
+        let mut in_j = vec![0.0f32; 2 * n];
+        in_j[..n].copy_from_slice(&block1);
+        in_j[n..].copy_from_slice(&u_curr);
+        // x̂ = D·in + d_0 (d_0 zero-init fp16 codes — no draw)
+        let mut xh = vec![0.0f32; n];
+        for i in 0..n {
+            let mut acc = f16_to_f32(seam.patch_d0[i]);
+            for r in 0..2 * n {
+                acc += seam.patch_d.dequant(i, r) * in_j[r];
+            }
+            xh[i] = acc;
+        }
+        // z = W_d·x̂
+        let mut z = vec![0.0f32; n];
+        for i in 0..n {
+            let mut acc = 0.0f32;
+            for r in 0..n {
+                acc += seam.patch_w_d.dequant(i, r) * xh[r];
+            }
+            z[i] = acc;
+        }
+        for &v in &z {
+            max_abs_z = max_abs_z.max(v.abs());
+        }
+        // the U-Net byte-side skip: decoder input = stream0 + z
+        let mut din = vec![0.0f32; n];
+        for i in 0..n {
+            din[i] = stream0[j][i] + z[i];
+        }
+        let (s2dec, ydec) = ssd_block_step(dec, &din, &dec_state);
+        dec_state = s2dec;
+        let mut stream_after = din.clone();
+        for i in 0..n {
+            stream_after[i] += ydec[i];
+        }
+        // the head (byte rate, per byte)
+        let normed = teen6::eval::rmsnorm(&stream_after, &dp.out_norm_g, teen6::eval::DEEP_RMS_EPS);
+        let mut lg = vec![0.0f32; 256];
+        for r in 0..256 {
+            let mut s = f16_to_f32(dp.b_out[r]);
+            for jj in 0..n {
+                s += dp.w_out.dequant(r, jj) * normed[jj];
+            }
+            lg[r] = s;
+        }
+        my_logits.push(lg);
+    }
+    // measured non-degenerate arm: the SEEDED D/W_d must move the decoder
+    // input away from the pure stream0 path by a PRINTED nonzero amount
+    eprintln!("patch mirror: max |decoder z| over bytes 0..=2 = {max_abs_z:.6e}");
+    assert!(max_abs_z > 0.0, "a zero z means the seeded D/W_d draw law broke");
+
+    // ---- THE PINS: bitwise equality of every logit row and every state row
+    for j in 0..3 {
+        assert_eq!(mirror_logits[j], my_logits[j], "logits at byte {j}");
+    }
+    assert_eq!(mirror_states[0], s0, "layer-0 row is byte-rate (per byte)");
+    for l in 1..4usize {
+        assert_eq!(
+            mirror_states[l], patch_states[l - 1],
+            "patched layer {l}'s row advanced ONCE (the completion)"
+        );
+    }
+    assert_eq!(mirror_states[4], dec_state, "the decoder row is byte-rate");
+
+    // ---- the WALK-STATE exposure: fresh walk over the same 3 bytes, the
+    // transient fields pinned against the re-derivation.
+    let mut wlk = patch_walk_new(dp);
+    let mut st = states0.clone();
+    for (k, &b) in bytes.iter().enumerate().take(3) {
+        let (s2, _) = deep_forward_patch_pos(dp, &st, b, k as u64, &mut wlk);
+        st = s2;
+    }
+    assert_eq!(wlk.bytes_walked, 3);
+    assert_eq!(wlk.u_in_cnt, 1, "byte 2 opened a fresh group (P = 2)");
+    assert_eq!(wlk.u_in_sum, stream0[2], "the fresh group's accumulator == its stream0 row");
+    assert_eq!(wlk.u_in_last, u_in_1, "the sealed group mean rides the walk");
+    for pi in 0..3 {
+        assert_eq!(wlk.patched_rows[pi], patch_rows[pi], "patch-rate row (layer {})", pi + 1);
+    }
+    assert_eq!(
+        wlk.u_out_prev.as_deref(),
+        Some(patch_rows[2].as_slice()),
+        "u_out_prev == u_out(1) — the seam-out block 1 for the next group"
+    );
+}
+
+/// L12 test 2 (HOST), part 2 — THE NO-FUTURE-LEAK PIN in its BINDING form
+/// (the mirror-input-truncation reform the law pins): the mirror fed ONLY
+/// bytes 0..=j produces BITWISE-IDENTICAL logits at j as the walk that
+/// consumed through j. The mirror's per-byte API only ever reads the
+/// caller's prefix bytes; a hypothetical batched-patch leak (a group mean
+/// over future members) would change byte j's seam inputs and is caught by
+/// the truncation equality. The tamper arms are the sanity side: a PAST
+/// byte change MUST move the logits (a non-moving arm = the pin itself
+/// would be vacuous). Fresh states + fresh walks per arm (walk-local
+/// universes; the final-flush law: a dropped walk needs no flush).
+#[test]
+fn patch_group_law_no_future_leak() {
+    // (P, j): P = 2 → j = 3 is a COMPLETION byte (group 2 = walk bytes
+    // {2, 3}; block 2 = the sealed mean, block 1 = u_out(1)); P = 4 →
+    // j = 4 is a PREFIX member of group 2 (block 2 = its own stream0 row,
+    // block 1 = u_out(1) — group 1 sealed at byte 3). Both seam arms are
+    // pinned across the two P cases.
+    for (pe, j) in [(2usize, 3usize), (4usize, 4usize)] {
+        let params = fresh_patch_fixture(16, 5, 4, pe, Rung::R0, 0xC0FFEE + pe as u64);
+        let dp = &params.deep;
+        assert_eq!(dp.patch_every, pe);
+        assert!(
+            dp.blocks[1].w_patch.codes.iter().any(|&c| c != 0),
+            "w_patch is SEEDED (≥1 nonzero lane)"
+        );
+        let bytes: Vec<u8> = (0..8usize).map(|i| (i * 31 + 7) as u8).collect();
+        // (a) THE CAUSALITY PIN (binding form): truncation == consumption.
+        let (full_logits, _s_full) = patch_walk_bytes(&params, &bytes);
+        let (trunc_logits, _s_trunc) = patch_walk_bytes(&params, &bytes[..=j]);
+        assert_eq!(
+            trunc_logits[j], full_logits[j],
+            "P={pe}: logits at byte {j} must depend ONLY on bytes 0..={j} (input truncation)"
+        );
+        // (c) the same pin at a NON-completion boundary (byte 2 is a prefix
+        // member under BOTH P choices here: the frozen-patched-layers arm)
+        let (t2_logits, _s2) = patch_walk_bytes(&params, &bytes[..=2]);
+        assert_eq!(
+            t2_logits[2], full_logits[2],
+            "P={pe}: byte 2's logits are prefix-causal too (frozen patched layers)"
+        );
+        // (b3) THE FUTURE-TAMPER ARM (the law's second form): with the walk
+        // RUN THROUGH the future bytes, changing byte j+1 (which byte j's
+        // seam never reads) must leave byte j's logits BITWISE intact.
+        let mut fut = bytes.clone();
+        fut[j + 1] = bytes[j + 1].wrapping_add(29);
+        let (fut_logits, _s_fut) = patch_walk_bytes(&params, &fut);
+        assert_eq!(
+            fut_logits[j], full_logits[j],
+            "P={pe}: a changed FUTURE byte (j+1) must leave byte {j}'s logits bitwise identical"
+        );
+        // (b1) SANITY: a PAST byte whose pooled material feeds byte j's seam
+        // (its own group's earlier member — u_curr; or a previous group's
+        // member — u_out) MUST move the logits:
+        let past_mate = j - pe + 1; // byte j's group's first member (1-indexed group work)
+        let mut alt = bytes.clone();
+        alt[past_mate] = bytes[past_mate].wrapping_add(17);
+        let (alt_logits, _s_alt) = patch_walk_bytes(&params, &alt);
+        assert_ne!(
+            alt_logits[j], full_logits[j],
+            "P={pe}: changing past byte {past_mate} (byte {j}'s pooled material) MUST move the logits"
+        );
+        // (b2) SANITY: the very first byte (byte-rate + pooled + patched
+        // material at every arm) MUST move the logits:
+        let mut alt2 = bytes.clone();
+        alt2[0] = bytes[0].wrapping_add(23);
+        let (alt2_logits, _s_alt2) = patch_walk_bytes(&params, &alt2);
+        assert_ne!(
+            alt2_logits[j], full_logits[j],
+            "P={pe}: changing byte 0 MUST move byte {j}'s logits (else the pin is vacuous)"
+        );
+    }
+}
+
+/// L10 walk-is-universe: (a) the SAME slice walked twice produces bitwise-
+/// identical ticks (CE bits + delta bits) and states — fresh-walk walks are
+/// deterministic and self-contained (held-out protocol too); (b) a walk
+/// over an OFFSET window whose values equal a base window (period-3
+/// payload, offsets 3 and 9 — NON-aligned w.r.t. P = 2) produces bitwise-
+/// identical logits and states: the pooling universe is the WALK's own
+/// counter, alignment-independent. The final-flush law rides along: no
+/// arm flushes anything (walks are simply dropped).
+#[test]
+fn patch_walk_is_universe_ce_pins() {
+    let params = fresh_patch_fixture(16, 5, 4, 2, Rung::R0, 0x64F1);
+    let dp = &params.deep;
+    // a period-3 payload (window values repeat at offsets 3, 9, …; 3 % P = 1)
+    let held_out: Vec<u8> = (0..64usize).map(|i| (i % 3) as u8).collect();
+    let states0 = teen6::eval::deep_zero_states(dp);
+    // (a) the same slice twice — bitwise CE/state equality
+    let (t1, s1) = deep_eval_slice_tick(dp, &held_out, 0, 16, &states0, 0.0);
+    let (t2, s2) = deep_eval_slice_tick(dp, &held_out, 0, 16, &states0, 0.0);
+    assert_eq!(t1.ce.to_bits(), t2.ce.to_bits(), "CE bits identical across identical walks");
+    assert_eq!(t1.delta1.to_bits(), t2.delta1.to_bits());
+    assert_eq!(t1.tick, t2.tick);
+    assert_eq!(s1, s2, "states bitwise identical across identical walks");
+    // the protocol wrapper, twice (a fresh walk at EVERY slice — the law's
+    // walk-local semantics; the ticks' CE is NaN here — compare BITS, since
+    // NaN != NaN by value)
+    let proto = deep_heldout_protocol(dp, &held_out, 5, 0.0);
+    let proto2 = deep_heldout_protocol(dp, &held_out, 5, 0.0);
+    assert_eq!(proto.len(), proto2.len());
+    for (a, b) in proto.iter().zip(proto2.iter()) {
+        assert_eq!(a.ce.to_bits(), b.ce.to_bits());
+        assert_eq!(a.delta1.to_bits(), b.delta1.to_bits());
+    }
+    // a LONG payload (8192 + 8 bytes → two slices): the FIRST slice carries
+    // a real CE (4096 post-burn ticks — NOTE: the burn gate rides the
+    // ABSOLUTE slice-offset k (the item-1/k1 semantics deep_eval_slice_tick
+    // implements), so slice 2 (k 4096..) is ALSO fully post-burn: both CEs
+    // are real and finite. The pins are the two protocols' bitwise tick
+    // equality (plus the finiteness/lens sanity asserts).
+    let big: Vec<u8> = (0..8200usize).map(|i| ((i * 5 + 1) & 0xFF) as u8).collect();
+    let p1 = deep_heldout_protocol(dp, &big, 13, 0.0);
+    let p2 = deep_heldout_protocol(dp, &big, 13, 0.0);
+    assert_eq!(p1.len(), 2, "8200 bytes at shift 13 = slices of 8192 + 8");
+    assert!(
+        p1.iter().all(|t| t.ce.is_finite()),
+        "both slices are post-burn (the burn gate rides the absolute k): finite CEs"
+    );
+    for (a, b) in p1.iter().zip(p2.iter()) {
+        assert_eq!(a.ce.to_bits(), b.ce.to_bits(), "the long-slice CE ticks are bitwise equal");
+        assert_eq!(a.delta1.to_bits(), b.delta1.to_bits());
+    }
+    // (b) WALK-LOCAL alignment: offsets 3 and 9 (non-aligned w.r.t. P = 2,
+    // EQUAL window values by the period-3 construction): walks are bitwise.
+    for off in [3usize, 9usize] {
+        assert_eq!(off % 2, 1, "offset {off} is NON-aligned w.r.t. P = 2");
+        let a = &held_out[0..16];
+        let b = &held_out[off..off + 16];
+        assert_eq!(a, b, "the period-3 payload makes the two windows EQUAL values");
+        let (la, sa) = patch_walk_bytes(&params, a);
+        let (lb, sb) = patch_walk_bytes(&params, b);
+        assert_eq!(sa, sb, "off {off}: final states bitwise (walk-local pooling)");
+        for k in 0..16 {
+            assert_eq!(la[k], lb[k], "off {off}: logits at walk byte {k}");
+        }
+        // and a 32-byte window crossing several group boundaries:
+        let (la32, sa32) = patch_walk_bytes(&params, &held_out[0..32]);
+        let (lb32, sb32) = patch_walk_bytes(&params, &held_out[off..off + 32]);
+        assert_eq!(sa32, sb32, "off {off}: 32-window states bitwise");
+        for k in 0..32 {
+            assert_eq!(la32[k], lb32[k], "off {off}: 32-window logits at walk byte {k}");
+        }
+    }
+}
+
+/// L13 non-regression (the CRITICAL pin): patch-every-0 models are bitwise
+/// the pre-item-4 path THROUGH BOTH entry points. The pre-item-4
+/// composition is hand-rolled here (today's deep_forward_pos loop,
+/// verbatim: embed → per-layer ssd steps → head) and both deep_forward_pos
+/// AND deep_forward_patch_pos (delegating walk) must match it bitwise,
+/// every byte. The full existing suite (gen_sampling, the gpu mirror pins,
+/// cli tests — all of which run this path) staying green is the second arm.
+#[test]
+fn patch_off_bit_identity() {
+    let params = fresh_ssd(16, 5, 4, Rung::R0, 0x0FF0);
+    let dp = &params.deep;
+    assert_eq!(dp.patch_every, 0, "the fixture is patch-off");
+    assert!(
+        dp.blocks.iter().all(|b| b.w_patch.rows == 0),
+        "patch-off blocks carry the 0×0 placeholders (no patch slots)"
+    );
+    let bytes: Vec<u8> = (0..12usize).map(|i| (i * 17 + 3) as u8).collect();
+    let mut states = teen6::eval::deep_zero_states(dp);
+    let mut walk = patch_walk_new(dp);
+    assert!(!walk.has_patch, "the walk must be a byte-rate delegate");
+    assert_eq!(walk.patch_every, 0);
+    for (k, &b) in bytes.iter().enumerate() {
+        // the pre-item-4 composition, hand-rolled (today's loop, verbatim)
+        let n = dp.nh;
+        let mut stream: Vec<f32> = (0..n).map(|i| dp.embed.dequant(i, b as usize)).collect();
+        let mut want_states = Vec::with_capacity(dp.layers);
+        for l in 0..dp.layers {
+            let (s2, y) = ssd_block_step(&dp.blocks[l], &stream, &states[l]);
+            for i in 0..n {
+                stream[i] += y[i];
+            }
+            want_states.push(s2);
+        }
+        let normed = teen6::eval::rmsnorm(&stream, &dp.out_norm_g, teen6::eval::DEEP_RMS_EPS);
+        let mut want_logits = vec![0.0f32; 256];
+        for r in 0..256 {
+            let mut s = f16_to_f32(dp.b_out[r]);
+            for j in 0..n {
+                s += dp.w_out.dequant(r, j) * normed[j];
+            }
+            want_logits[r] = s;
+        }
+        // BOTH entry points must reproduce it BITWISE:
+        let (gs, gl) = teen6::eval::deep_forward_pos(dp, &states, b, k as u64);
+        let (gs2, gl2) = deep_forward_patch_pos(dp, &states, b, k as u64, &mut walk);
+        assert_eq!(gs, want_states, "byte {k}: states via the unchanged fn");
+        assert_eq!(gl, want_logits, "byte {k}: logits via the unchanged fn");
+        assert_eq!(gs2, want_states, "byte {k}: states via the delegating walk");
+        assert_eq!(gl2, want_logits, "byte {k}: logits via the delegating walk");
+        states = gs;
+    }
+}
+
+// PATCH-TEST-ANCHOR (tail sentinel — the wave 2 deep_host suite ends here)

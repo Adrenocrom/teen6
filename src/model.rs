@@ -15,6 +15,32 @@ pub const SWA_WINDOW_MIN: usize = 16;
 pub const SWA_WINDOW_MAX: usize = 1024;
 pub const SWA_WINDOW_DEFAULT: usize = 256;
 
+// LAW (patch predicate + q, memo item 4): a PATCHED layer sits at every
+// position l with (patch_every != 0) && (1 <= l) && (l <= layers − 2) — the
+// byte stem (l = 0) and the byte decoder (l = L−1) stay byte-rate. patch q is
+// n/4 FLOOR (odd n is refused by the pregate so the floor never bites a
+// lawful build; the floor keeps the math total anyway).
+pub const PATCH_EVERY_MIN: usize = 1;
+pub const PATCH_EVERY_MAX: usize = 64;
+
+/// The POSITIONAL core of the patched-layer law: patched ⟺ patch is on
+/// (patch_every ≠ 0) && 1 ≤ l ≤ L−2 (the byte stem l = 0 and the byte
+/// decoder l = L−1 stay byte-rate). The layered constructor walks positions
+/// and the built-model predicate wraps it (adding the ssd-spine guard).
+pub fn is_patched_pos(patch_every: usize, l: usize, layers: usize) -> bool {
+    patch_every != 0 && l >= 1 && l + 2 <= layers
+}
+
+pub fn deep_is_patched_layer(d: &DeepParams, l: usize) -> bool {
+    d.ssd && is_patched_pos(d.patch_every, l, d.layers)
+}
+
+/// The patch-token width: q = n/4 (floor). Pregate refuses odd n with patch
+/// on, so a lawful build hits the exact quarter.
+pub fn deep_patch_q(n: usize) -> usize {
+    n / 4
+}
+
 // LAW (SWA interleave predicate, memo item 3): an SWA layer sits at every
 // position l with (swa_every != 0) && (l % N == N − 1); N = 1 → every layer.
 pub fn deep_is_swa_layer(d: &DeepParams, l: usize) -> bool {
@@ -260,6 +286,21 @@ pub struct DeepLayer {
     /// item-3 (SWA): the output projection (n×n, full — heads mix into the
     /// residual); ALWAYS R0, seeded, 0×0 placeholder off-swa.
     pub w_swa_o: WTensor,
+    /// item-4 (patch): the W_patch core (n×q, q = n/4); ALWAYS R0 and SEEDED
+    /// (the zero-init variant is the readout-lock anti-pattern documented at
+    /// the swa wave). Rides the ssd slot map's slot 9 (the swa/patch slots
+    /// 9..12 are exclusive by the --patch-every/--swa-every mutual exclusion).
+    /// 0×0 placeholders off-patch and on non-patched layers of a patch build.
+    pub w_patch: WTensor,
+    /// item-4 (patch): the seam-out gather matrix D (n×2n real); ALWAYS R0,
+    /// SEEDED, slot 10. 0×0 placeholder off-patch.
+    pub patch_d: WTensor,
+    /// item-4 (patch): the seam-out mixer W_d (n×n); ALWAYS R0, SEEDED,
+    /// slot 11. 0×0 placeholder off-patch.
+    pub patch_w_d: WTensor,
+    /// item-4 (patch): the seam-out bias d_0 (1×n fp16 codes, ZERO-init, NO
+    /// seed-stream draws); slot 12. Empty (0×0) placeholder off-patch.
+    pub patch_d0: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -276,6 +317,9 @@ pub struct DeepParams {
     pub swa_every: usize,
     /// item-3 (SWA): window W (16..=1024 when on; lawful only with every!=0).
     pub swa_window: usize,
+    /// item-4 (patch): pooled patch-token period P (0 = off; 1..=64 when on;
+    /// section 28 records it; presence of --patch-every turns it on; ssd-only).
+    pub patch_every: usize,
     pub embed: WTensor,
     pub blocks: Vec<DeepLayer>,
     pub out_norm_g: Vec<u16>,
@@ -316,10 +360,54 @@ pub fn deep_param_count_ssd(nh: usize, layers: usize, p: usize) -> u64 {
 /// builds, so the draw identities below are per-build, not cross-build). FORMAT BREAK: the section-28 header grew two u64 words
 /// (swa_every, swa_window); old 5-word header payloads misparse and fail
 /// cleanly with SaveError (exit 3) — retrain required, no new section id.
+///
+/// item-4 (patch): the swa-arg signature keeps working as the FULL law with
+/// patch_every = 0 (the delegate law, identical to the old ssd_sw law verbatim
+/// when patch off). P_patch = P_ssd + (L−2)·((13·n²)/4 + n) when patch on:
+/// per patched layer W_patch n·(n/4) + D n·2n + W_d n·n + d_0 n lanes
+/// = n²/4 + 2n² + n² + n (n even ⇒ n² = 4·(n²/4), so the total is
+/// (13·n²)/4 + n exactly). patch and swa are MUTUALLY EXCLUSIVE (L0/L9) — a
+/// both-nonzero argument is unreachable through the CLI (the pregate refuses
+/// before this math); the formula here stays TOTAL by returning the swa law.
 pub fn deep_param_count_ssd_sw(nh: usize, layers: usize, p: usize, swa_every: usize, swa_window: usize) -> u64 {
+    deep_patch_param_count_ssd(nh, layers, p, swa_every, swa_window, 0)
+}
+
+/// The item-4 (patch) FULL ssd parameter law (the single source of truth the
+/// savefile, the pregate and the pack layout all derive from). patch_every 0
+/// collapses to the swa law VERBATIM (the opt-in no-draw/no-lane law); patch
+/// on adds the L5 term over the swa-off law (patch and swa never co-fire).
+/// u128 checked math throughout (saturates to u64::MAX).
+pub fn deep_patch_param_count_ssd(
+    nh: usize,
+    layers: usize,
+    p: usize,
+    swa_every: usize,
+    swa_window: usize,
+    patch_every: usize,
+) -> u64 {
     let n = nh as u128;
     let l = layers as u128;
     let p = p as u128;
+    if patch_every != 0 {
+        // item-4: the patch-on term. PATCHED layers are the interior slots
+        // 1..=L−2 (the byte stem l=0 and byte decoder l=L−1 are UNCHANGED ssd
+        // layers); the pregate/constructor refuse L < 3 with patch on, so
+        // the saturation guard covers hostile arithmetic only: the add is
+        // (L−2)·((13n²)/4 + n) with n even (q = n/4 exact).
+        let n2 = n.checked_mul(n);
+        let per_patched = n2
+            .and_then(|n2| n2.checked_mul(13))
+            .and_then(|c| c.checked_div(4))
+            .and_then(|c| c.checked_add(n));
+        let pc = per_patched
+            .and_then(|pp| (l.checked_sub(2)?).checked_mul(pp))
+            .and_then(|add| add.checked_add(base_patch_law(n as u128, layers as u128, p)));
+        return match pc {
+            Some(v) => u64::try_from(v).unwrap_or(u64::MAX),
+            None => u64::MAX,
+        };
+    }
     if swa_every == 0 || swa_window == 0 {
         // off: today's law verbatim.
         let per_layer = (n.checked_mul(n))
@@ -364,6 +452,19 @@ pub fn deep_param_count_ssd_sw(nh: usize, layers: usize, p: usize, swa_every: us
         Some(v) => u64::try_from(v).unwrap_or(u64::MAX),
         None => u64::MAX,
     }
+}
+
+/// The base (swa-off, patch-off) ssd law as a u128 — the additive tail the
+/// patch term rides (shared arithmetic, never re-derived twice: the off-branch
+/// above and the swa branch below both go through the original chain verbatim;
+/// this helper exists only for the patch add).
+fn base_patch_law(n: u128, l: u128, p: u128) -> u128 {
+    let per_layer = n * n
+        + 3 * p * n
+        + 4 * n
+        + 3 * n
+        + p;
+    l * per_layer + 256 * n + n + 256 * n + 256
 }
 
 /// The single source of truth for the SWA K/V head count derivation used by
@@ -439,6 +540,12 @@ impl DeepLayer {
             w_swa_k: WTensor::new(0, 0, slab, rung),
             w_swa_v: WTensor::new(0, 0, slab, rung),
             w_swa_o: WTensor::new(0, 0, slab, rung),
+            // item-4 (patch): off-patch placeholder 0×0 tensors (zero lanes,
+            // zero draws — the opt-in law).
+            w_patch: WTensor::new(0, 0, slab, rung),
+            patch_d: WTensor::new(0, 0, slab, rung),
+            patch_w_d: WTensor::new(0, 0, slab, rung),
+            patch_d0: Vec::new(),
         }
     }
 
@@ -508,6 +615,12 @@ impl DeepLayer {
             w_swa_k: WTensor::new(0, 0, slab, rung),
             w_swa_v: WTensor::new(0, 0, slab, rung),
             w_swa_o: WTensor::new(0, 0, slab, rung),
+            // item-4 (patch): 0×0 patch placeholders on the byte stem /
+            // byte decoder / swa-off ssd layers (zero lanes, zero draws).
+            w_patch: WTensor::new(0, 0, slab, rung),
+            patch_d: WTensor::new(0, 0, slab, rung),
+            patch_w_d: WTensor::new(0, 0, slab, rung),
+            patch_d0: Vec::new(),
         }
     }
 
@@ -553,7 +666,49 @@ impl DeepLayer {
             w_swa_k,
             w_swa_v,
             w_swa_o,
+            // item-4 (patch): swa and patch are exclusive builds (L0) — swa
+            // layers carry 0×0 patch placeholders (zero lanes, zero draws).
+            w_patch: WTensor::new(0, 0, slab, rung),
+            patch_d: WTensor::new(0, 0, slab, rung),
+            patch_w_d: WTensor::new(0, 0, slab, rung),
+            patch_d0: Vec::new(),
         }
+    }
+
+    /// item-4 (patch): the PATCHED ssd layer constructor (interior layers
+    /// 1..=L−2 of a patch-on build; dispatched by the predicate — patch and
+    /// swa never co-fire, so the slots 9..12 decision is per-build singular).
+    /// The FULL byte-rate ssd tensor set builds VERBATIM via new_ssd, then the
+    /// L5/L6 patch block replaces the 0×0 patch placeholders in the EXACT
+    /// draw order W_patch → D → W_d (all SEEDED via seed_tensor_fresh with the
+    /// rung's sigma/anchor — the readout-lock lesson) and d_0 ZERO fp16 codes
+    /// (NO draws):
+    ///   W_patch n×q (q = n/4) — the residual patch core (L3: h = x + W_patch·x),
+    ///   D      n×2n — the seam-out gather (L2: x̂ = D·in + d_0),
+    ///   W_d    n×n — the seam-out mixer (L2: z = W_d·x̂),
+    ///   d_0    1×n — ZERO-init (no draws; the L5 slot law).
+    /// The seeded triple rides slots 9..12 of the stride-13 ssd pack map (L5
+    /// slot map law) and its lanes ARE the L5 param-law addition — the lane
+    /// universe equals the param law. These draws come AFTER new_ssd's
+    /// (w_ssd_b/c/x seeding) and BEFORE b_out's (the constructor chain seeds
+    /// b_out last); a patch-OFF build never enters this fn, so a patch-off
+    /// build draws EXACTLY the pre-item-4 stream (the L6 opt-in law).
+    fn new_patched_ssd(nh: usize, slab: usize, p: usize, rung: Rung, rng: &mut SplitMix64) -> Self {
+        let mut blk = Self::new_ssd(nh, slab, p, rung, rng);
+        let (sigma, anchor) = seed_for_rung(rung);
+        let q = deep_patch_q(nh);
+        let mut w_patch = WTensor::new(nh, q, slab, Rung::R0);
+        seed_tensor_fresh(&mut w_patch, rng, sigma, anchor);
+        let mut patch_d = WTensor::new(nh, 2 * nh, slab, Rung::R0);
+        seed_tensor_fresh(&mut patch_d, rng, sigma, anchor);
+        let mut patch_w_d = WTensor::new(nh, nh, slab, Rung::R0);
+        seed_tensor_fresh(&mut patch_w_d, rng, sigma, anchor);
+        let patch_d0 = vec![0u16; nh];
+        blk.w_patch = w_patch;
+        blk.patch_d = patch_d;
+        blk.patch_w_d = patch_w_d;
+        blk.patch_d0 = patch_d0;
+        blk
     }
 }
 
@@ -613,6 +768,42 @@ impl DeepParams {
         swa_window: usize,
         rng: &mut SplitMix64,
     ) -> Self {
+        // item-4 (patch): the old swa signature delegates with patch OFF —
+        // the swa-era callers keep their exact behavior.
+        Self::new_patch_ex(
+            nh,
+            slab,
+            layers,
+            rung,
+            mixed_rungs,
+            scan,
+            ssd,
+            dstate,
+            swa_every,
+            swa_window,
+            0,
+            rng,
+        )
+    }
+
+    /// item-4 (patch): the FULL constructor with all three switches. The
+    /// constructor validation mirrors the dstate/swa debug_asserts (the CLI
+    /// pregate refuses unlawfully; the constructor debug-asserts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_patch_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        swa_every: usize,
+        swa_window: usize,
+        patch_every: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
         debug_assert!(!(scan && ssd), "the scan and ssd spines are exclusive");
         debug_assert!(
             !ssd || (crate::model::SSD_DSTATE_MIN..=crate::model::SSD_DSTATE_MAX)
@@ -645,6 +836,28 @@ impl DeepParams {
                     .contains(&swa_window_eff),
             "swa_window outside 16..=1024"
         );
+        // item-4 (patch): the same normalize-before-validate pattern. Off-ssd
+        // collapses to 0; lawful ssd-patch requires L ≥ 3, even n ≥ 4, and
+        // patch/swa mutual exclusion (both flags re-rate layers — L0/L9).
+        let patch_eff = if ssd { patch_every } else { 0 };
+        debug_assert!(
+            patch_eff == 0
+                || (crate::model::PATCH_EVERY_MIN..=crate::model::PATCH_EVERY_MAX)
+                    .contains(&patch_eff),
+            "patch_every outside 1..=64"
+        );
+        debug_assert!(
+            patch_eff == 0 || layers >= 3,
+            "patch needs layers ≥ 3 (byte stem 0, patched 1..=L−2, byte decoder L−1)"
+        );
+        debug_assert!(
+            patch_eff == 0 || (nh % 2 == 0 && nh >= 4),
+            "patch needs even n ≥ 4 (q = n/4 has no lawful odd n)"
+        );
+        debug_assert!(
+            !(patch_eff != 0 && swa_every_eff != 0),
+            "patch and swa are mutually exclusive (both re-rate layers; L9)"
+        );
         let embed_rung = if mixed_rungs { Rung::R0 } else { rung };
         let mid_rung = if mixed_rungs { Rung::R1 } else { rung };
         let (embed_sigma, embed_anchor) = seed_for_rung(embed_rung);
@@ -653,7 +866,9 @@ impl DeepParams {
         let mut blocks = Vec::with_capacity(layers);
         for l in 0..layers {
             if ssd {
-                if is_swa(swa_every, l) {
+                if is_patched_pos(patch_eff, l, layers) {
+                    blocks.push(DeepLayer::new_patched_ssd(nh, slab, dstate, mid_rung, rng));
+                } else if is_swa(swa_every, l) {
                     blocks.push(DeepLayer::new_swa(nh, slab, mid_rung, rng));
                 } else {
                     blocks.push(DeepLayer::new_ssd(nh, slab, dstate, mid_rung, rng));
@@ -686,6 +901,9 @@ impl DeepParams {
             // validated above).
             swa_every: swa_every_eff,
             swa_window: swa_window_eff,
+            // item-4 (patch): the store IS the normalized patch switch —
+            // off-ssd collapses to 0 (the swa precedent).
+            patch_every: patch_eff,
             embed,
             blocks,
             out_norm_g: vec![crate::matter::f16_code(1.0); nh],
@@ -696,12 +914,13 @@ impl DeepParams {
 
     pub fn param_count(&self) -> u64 {
         if self.ssd {
-            deep_param_count_ssd_sw(
+            crate::model::deep_patch_param_count_ssd(
                 self.nh,
                 self.layers,
                 self.dstate,
                 self.swa_every,
                 self.swa_window,
+                self.patch_every,
             )
         } else if self.scan {
             deep_param_count_scan(self.nh, self.layers)
@@ -765,12 +984,46 @@ impl Params {
         swa_window: usize,
         rng: &mut SplitMix64,
     ) -> Self {
+        // item-4 (patch): the old swa signature delegates with patch OFF.
+        Self::new_deep_patch_ex(
+            nh,
+            slab,
+            layers,
+            rung,
+            mixed_rungs,
+            scan,
+            ssd,
+            dstate,
+            swa_every,
+            swa_window,
+            0,
+            rng,
+        )
+    }
+
+    /// item-4 (patch): the FULL Params constructor threading all three
+    /// switches through to DeepParams::new_patch_ex.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_deep_patch_ex(
+        nh: usize,
+        slab: usize,
+        layers: usize,
+        rung: Rung,
+        mixed_rungs: bool,
+        scan: bool,
+        ssd: bool,
+        dstate: usize,
+        swa_every: usize,
+        swa_window: usize,
+        patch_every: usize,
+        rng: &mut SplitMix64,
+    ) -> Self {
         Self {
             nh,
             slab,
             layers,
             mixed_rungs,
-            deep: DeepParams::new_swa_ex(
+            deep: DeepParams::new_patch_ex(
                 nh,
                 slab,
                 layers,
@@ -781,6 +1034,7 @@ impl Params {
                 dstate,
                 swa_every,
                 swa_window,
+                patch_every,
                 rng,
             ),
         }

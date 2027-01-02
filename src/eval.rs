@@ -378,8 +378,312 @@ pub fn deep_forward_pos(
     (new_states, logits)
 }
 
+// =======================================================================
+// item-4 (patch, memo4 law v4 — wave 2 owns THIS FILE: the HOST MIRROR).
+// The GPU wave must reproduce every f32 op of `deep_forward_patch_pos`
+// bit-for-bit (the host-as-oracle protocol, L10/L11).
+//
+// THE WALK IS THE POOLING UNIVERSE (L10 — the SWA walk-local precedent):
+// a PatchWalk carries every transient seam quantity of ONE contiguous walk
+// of bytes, counted WALK-LOCALLY from 0 (a fresh walk's byte 0 = group 1,
+// member 1). The walk's byte k belongs to group m_k = floor(k / P) + 1 with
+// cnt_k = (k mod P) + 1. A fresh walk (eval slice start / gen prompt start)
+// realigns every group boundary and resets every accumulator. NOTHING here
+// is savefile or model state — the pooled/seam rows are TRANSIENT (the
+// final-flush law: a walk that ends mid-group is simply dropped; the next
+// step's walks are fresh, so no flush computation is ever needed).
+//
+// Per walk byte j, the EXACT op order (the GPU copies this verbatim):
+//   1. BYTE STEM (layer 0, byte-rate, today's machinery VERBATIM):
+//        stream = embed_col(x_t); (s2, y) = ssd_block_step(blk0, embed_col,
+//        states[0]); stream += y — new_states[0] = s2. The output residual
+//        row is stream0_j: it is BOTH pooled at the seam-in AND re-entered
+//        byte-rate at the seam-out (the U-Net skip).
+//   2. SEAM-IN accumulation: u_in_sum += stream0_j (f32, ascending byte
+//      order); u_in_cnt += 1.
+//   3. GROUP COMPLETION (when u_in_cnt == P — byte j is its group's LAST
+//      member). The patch-rate machinery fires ONCE (the L3.2 token-count
+//      knob: ONE ssd segment per group at patched layers; frozen between
+//      completions):
+//        u_in(m) = u_in_sum · (1.0 / P as f32)   — the L1 pinned mean form
+//          (f32 sum, then the reciprocal MULTIPLY; NEVER a division),
+//        block1(j) = u_out(m−1) = the PRE-step u_out_prev (the last patched
+//          layer's output residual row of group m−1; the ZERO arm when
+//          m = 1) — the L1 v4 causality law: the byte NEVER reads its own
+//          group's u_out (block 2 carries the byte's own group, prefix-only),
+//        per patched layer l = 1..=L−2 (in ascending order):
+//            x_l = (l == 1 ? u_in(m) : patched_rows[l−1])  (the patch-rate
+//              residual stream; NO re-pooling at deeper patched layers),
+//            t = W_patch·x_l  (n×q, q = n/4; Σ_r ascending),
+//            h = x_l + t      (the core residual FIRST — h is the ssd INPUT),
+//            (s2, y) = ssd_block_step(blk_l, h, states[l])  — ONE call,
+//            patched_rows[l] = h + y  (the layer's patch-rate output row),
+//            new_states[l] = s2,
+//        u_out_prev := patched_rows[L−2]  (= u_out(m): served as block 1 to
+//          the NEXT group's bytes).
+//   4. SEAM-OUT (every byte, into the byte decoder layer L−1, byte-rate):
+//        u_curr(j) = u_in_sum · (1.0 / cnt as f32)  — the prefix mean over
+//          the byte's OWN group, bytes ≤ j ONLY (at a completion byte this
+//          is exactly the sealed u_in(m); NEVER a partial future mean),
+//        in_j = [ block1 | u_curr(j) ]  (2n words),
+//        x̂_j = D·in_j + d_0   — D (n×2n), d_0 (n fp16 codes, zero-init):
+//          the SEAM-OUT tensors are the LAST PATCHED layer's patch block
+//          (p.blocks[L−2]): wave-1 slot law puts 0×0 placeholders on the
+//          byte stem/decoder, so the seam source is layer L−2,
+//        z_j = W_d·x̂_j  (n×n),
+//        decoder_input_j = stream0_j + z_j  (the byte-side skip),
+//        (s2, y) = ssd_block_step(blk_{L−1}, decoder_input_j, states[L−1]),
+//        new_states[L−1] = s2; the head's residual stream is the decoder
+//          layer's OWN input row + y = (stream0_j + z_j) + y — the layer's
+//          residual add lands on its input row (the z seam survives into
+//          the logits). (The byte decoder layer and the head advance PER
+//          BYTE — only the patched layers are group-rate.)
+//   5. HEAD (byte-rate, per byte ALWAYS — pooled logits are FORBIDDEN):
+//        normed = rmsnorm(stream, out_norm_g), logits = w_out·normed + b_out
+//        — today's head code verbatim.
+//   6. If j completed its group: u_in_sum ← 0, u_in_cnt ← 0 — AFTER byte j's
+//      seam-out consumed the sealed row (group m+1's accumulation starts at
+//      byte j+1).
+// Positions (pos) flow exactly as today (SWA semantics untouched; a patched
+// build has swa_every == 0 by construction — L0 — so the ssd rows never read
+// pos). Patch-off models: deep_forward_patch_pos DELEGATES to
+// deep_forward_pos (the bit-law: the patch-off path IS the unchanged fn).
+pub struct PatchWalk {
+    /// The effective patch period P (0 = this walk is a byte-rate delegate).
+    pub patch_every: usize,
+    /// A patched layer exists (ssd spine, P ≠ 0, L ≥ 3 — the landed predicate).
+    pub has_patch: bool,
+    /// The patched layer positions (1..=L−2), ascending.
+    pub patch_layers: Vec<usize>,
+    /// Running f32 sum of stream0 rows of the CURRENT group (the seam-in
+    /// accumulator; also the seam-out u_curr numerator).
+    pub u_in_sum: Vec<f32>,
+    /// Members of the current group accumulated so far (reaches P at a
+    /// completion byte's seam time, then resets after the byte is served).
+    pub u_in_cnt: u32,
+    /// The LAST COMPLETED group's pooled seam-in row u_in(m) (diagnostics
+    /// knob for tests/the GPU wave — the seam math consumes u_in(m) the
+    /// moment it is sealed; this copy is not read by the mirror itself).
+    pub u_in_last: Vec<f32>,
+    /// Per patched layer (ascending): the CURRENT patch-rate output residual
+    /// row (the m-indexed u_out stream of the batched GPU view; transient).
+    pub patched_rows: Vec<Vec<f32>>,
+    /// The LAST patched layer's output residual row of the last COMPLETE
+    /// group — u_out(m−1) for the bytes currently being served (None ⇒ the
+    /// zero arm, before any completion).
+    pub u_out_prev: Option<Vec<f32>>,
+    /// Walk-local byte counter (the pooling universe's clock; diagnostics).
+    pub bytes_walked: u64,
+}
+
+/// A fresh walk: a NEW pooling universe (L10). Every transient row starts at
+/// its zero/None arm; the recurrent states are the caller's usual
+/// deep_zero_states rows (no new state law).
+pub fn patch_walk_new(p: &DeepParams) -> PatchWalk {
+    let patch_layers: Vec<usize> = (0..p.layers)
+        .filter(|&l| crate::model::deep_is_patched_layer(p, l))
+        .collect();
+    let n = p.nh;
+    let n_pl = patch_layers.len();
+    PatchWalk {
+        patch_every: if n_pl == 0 { 0 } else { p.patch_every },
+        has_patch: n_pl != 0,
+        patch_layers,
+        u_in_sum: vec![0.0f32; n],
+        u_in_cnt: 0,
+        u_in_last: vec![0.0f32; n],
+        patched_rows: vec![vec![0.0f32; n]; n_pl],
+        u_out_prev: None,
+        bytes_walked: 0,
+    }
+}
+
+/// item-4 (patch): the patch-aware host mirror — ONE byte step of a walk
+/// that carries its own pooling universe (see the PatchWalk law block).
+/// Patch-off models delegate to deep_forward_pos (bitwise the pre-item-4
+/// path); patch-on models run the L10/L2/L1/L3 op order documented above.
+pub fn deep_forward_patch_pos(
+    p: &DeepParams,
+    states: &[Vec<f32>],
+    x_t: u8,
+    pos: u64,
+    walk: &mut PatchWalk,
+) -> (Vec<Vec<f32>>, Vec<f32>) {
+    if !walk.has_patch {
+        return deep_forward_pos(p, states, x_t, pos);
+    }
+    let n = p.nh;
+    let big_p = walk.patch_every;
+
+    // (1) BYTE STEM — layer 0, byte rate, today's ssd machinery VERBATIM.
+    let mut stream: Vec<f32> = (0..n)
+        .map(|i| p.embed.dequant(i, x_t as usize))
+        .collect();
+    let mut new_states: Vec<Vec<f32>> = Vec::with_capacity(p.layers);
+    {
+        let (s2, y) = ssd_block_step(&p.blocks[0], &stream, &states[0]);
+        for i in 0..n {
+            stream[i] += y[i];
+        }
+        new_states.push(s2);
+    }
+    // stream == stream0_j from here on.
+
+    // (2) SEAM-IN accumulation (f32 sum, ascending byte order).
+    for i in 0..n {
+        walk.u_in_sum[i] += stream[i];
+    }
+    walk.u_in_cnt += 1;
+
+    // (3) GROUP COMPLETION: the patch-rate machinery fires at the byte that
+    // COMPLETES the group (u_in_cnt == P) — frozen otherwise.
+    let completes = walk.u_in_cnt as usize == big_p;
+    let block1_j: Vec<f32>;
+    if completes {
+        // the L1 pinned mean: f32 sum × reciprocal-MULTIPLY (never a divide)
+        let inv = 1.0f32 / big_p as f32;
+        let u_in_m: Vec<f32> = walk.u_in_sum.iter().map(|&s| s * inv).collect();
+        // block1 for THIS byte = the PRE-step u_out_prev = u_out(m−1): the
+        // byte's own group rows do not exist yet for the seam (the L1 v4
+        // causality law); the zero arm when m = 1.
+        block1_j = match &walk.u_out_prev {
+            Some(r) => r.clone(),
+            None => vec![0.0f32; n],
+        };
+        // ONE patch step per patched layer, ascending (the L3.2 token-count
+        // knob: the S/ring rows advance ONE segment per group completion).
+        for (pi, &l) in walk.patch_layers.iter().enumerate() {
+            let blk = &p.blocks[l];
+            let x_l: Vec<f32> = if pi == 0 {
+                u_in_m.clone()
+            } else {
+                walk.patched_rows[pi - 1].clone()
+            };
+            let q = blk.w_patch.cols;
+            let mut t = vec![0.0f32; n];
+            for i in 0..n {
+                let mut acc = 0.0f32;
+                for r in 0..q {
+                    acc += blk.w_patch.dequant(i, r) * x_l[r];
+                }
+                t[i] = acc;
+            }
+            // the core residual FIRST — h is the ssd machinery's INPUT row;
+            // the layer's output row is h + y (the patch-rate stream).
+            let mut h = vec![0.0f32; n];
+            for i in 0..n {
+                h[i] = x_l[i] + t[i];
+            }
+            let (s2, y) = ssd_block_step(blk, &h, &states[l]);
+            let row = h
+                .iter()
+                .zip(y.iter())
+                .map(|(&a, &b)| a + b)
+                .collect::<Vec<f32>>();
+            walk.patched_rows[pi] = row;
+            new_states.push(s2);
+        }
+        // u_out(m) is served as block 1 to the NEXT group's bytes.
+        let last = walk.patched_rows.len() - 1;
+        walk.u_out_prev = Some(walk.patched_rows[last].clone());
+        walk.u_in_last = u_in_m;
+    } else {
+        // frozen between completions: the patched layers' state rows DO NOT
+        // move (one segment = one layer step per group completion).
+        block1_j = Vec::new();
+        for &l in &walk.patch_layers {
+            new_states.push(states[l].clone());
+        }
+    }
+
+    // (4) SEAM-OUT + BYTE DECODER (layer L−1) — PER BYTE, byte rate.
+    let block1: Vec<f32> = if completes {
+        block1_j
+    } else {
+        match &walk.u_out_prev {
+            Some(r) => r.clone(),
+            None => vec![0.0f32; n],
+        }
+    };
+    // u_curr(j): the prefix mean over the byte's OWN group, bytes ≤ j ONLY —
+    // at a completion byte this is exactly the sealed u_in(m).
+    let u_curr_j: Vec<f32> = if completes {
+        walk.u_in_last.clone()
+    } else {
+        let inv_cnt = 1.0f32 / walk.u_in_cnt as f32;
+        walk.u_in_sum.iter().map(|&s| s * inv_cnt).collect()
+    };
+    let mut in_j = vec![0.0f32; 2 * n];
+    in_j[..n].copy_from_slice(&block1);
+    in_j[n..].copy_from_slice(&u_curr_j);
+    // The SEAM-OUT tensors (D n×2n, W_d n×n, d_0 fp16 codes) ride the LAST
+    // PATCHED layer's patch block (p.blocks[L−2]) — the byte decoder's own
+    // patch slots are 0×0 lane-neutral placeholders (the wave-1 slot law).
+    let seam_l = walk.patch_layers[walk.patch_layers.len() - 1];
+    let seb = &p.blocks[seam_l];
+    let mut xh = vec![0.0f32; n];
+    for i in 0..n {
+        let mut acc = crate::u::f16_to_f32(seb.patch_d0[i]);
+        for r in 0..2 * n {
+            acc += seb.patch_d.dequant(i, r) * in_j[r];
+        }
+        xh[i] = acc;
+    }
+    let mut z = vec![0.0f32; n];
+    for i in 0..n {
+        let mut acc = 0.0f32;
+        for r in 0..n {
+            acc += seb.patch_w_d.dequant(i, r) * xh[r];
+        }
+        z[i] = acc;
+    }
+    let mut din = vec![0.0f32; n];
+    for i in 0..n {
+        din[i] = stream[i] + z[i];
+    }
+    let dec_l = p.layers - 1;
+    let (s2, y) = ssd_block_step(&p.blocks[dec_l], &din, &states[dec_l]);
+    // the decoder layer's residual add lands ON ITS OWN INPUT ROW: the
+    // residual stream the head reads is (stream0 + z) + y — byte 2's probe
+    // lesson (the z seam must survive into the logits; adding y onto the
+    // bare stream0 row would silently drop the seam).
+    for i in 0..n {
+        din[i] += y[i];
+    }
+    new_states.push(s2);
+
+    // (5) HEAD — byte rate, per byte ALWAYS (today's head code verbatim).
+    let normed = rmsnorm(&din, &p.out_norm_g, DEEP_RMS_EPS);
+    let mut logits = vec![0.0f32; 256];
+    for r in 0..256 {
+        let mut s = crate::u::f16_to_f32(p.b_out[r]);
+        for j in 0..n {
+            s += p.w_out.dequant(r, j) * normed[j];
+        }
+        logits[r] = s;
+    }
+
+    walk.bytes_walked += 1;
+    // (6) the completed group's accumulator resets AFTER byte j's seam-out
+    // consumed the sealed row (group m+1's accumulation starts at byte j+1).
+    if completes {
+        for v in walk.u_in_sum.iter_mut() {
+            *v = 0.0;
+        }
+        walk.u_in_cnt = 0;
+    }
+    (new_states, logits)
+}
+
 pub fn deep_next_state(p: &DeepParams, states: &[Vec<f32>], x_t: u8) -> Vec<Vec<f32>> {
-    deep_forward(p, states, x_t).0
+    // item-4 (patch): the state-only convenience threads a THROWN-AWAY walk
+    // (the signature is unchanged for the old callers). With patch off this
+    // is bitwise deep_forward(...).0 (the walk delegates); with patch on the
+    // walk-local seam machinery runs on a fresh universe — callers that need
+    // CONTINUOUS pooled-patch semantics must thread a persistent PatchWalk
+    // through deep_forward_patch_pos (gen/eval do exactly that).
+    let mut walk = patch_walk_new(p);
+    deep_forward_patch_pos(p, states, x_t, 0, &mut walk).0
 }
 
 pub fn ce_from_logits(logits: &[f32], y: u8) -> f32 {
@@ -412,9 +716,16 @@ pub fn deep_eval_slice_tick(
     // semantics: positions walk-local from 0 with states starting from zeros
     // — self-consistent; states_in carry the ring but the SLICE walk restarts
     // its position counter at the walk-local 0, mirroring warm-booted eval).
+    // item-4 (patch, L10): the slice walk is a SELF-CONTAINED pooling
+    // universe — the PatchWalk (walk-local group/pooling state) is FRESH at
+    // every slice start (a slice restart realigns the patch groups over the
+    // slice's own byte counter from 0; the transient seam rows are not
+    // model state — nothing to carry across slices, the final-flush law).
+    let mut walk = patch_walk_new(p);
     for (k_off, k) in (start..end).enumerate() {
         let y = held_out.get(k + 1).copied().unwrap_or(held_out[k]);
-        let (s2, logits) = deep_forward_pos(p, &states, held_out[k], k_off as u64);
+        let (s2, logits) =
+            deep_forward_patch_pos(p, &states, held_out[k], k_off as u64, &mut walk);
         let ce = ce_from_logits(&logits, y);
         states = s2;
         if k >= burn {

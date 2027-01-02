@@ -6,7 +6,7 @@ use crate::model::{AdamMoments, DeepParams, Exec, Params, Q8AdamMoments, ADAM_Q8
 use crate::state_matter::StateMatter;
 use crate::u::ChaCha8;
 
-pub const DEEP_STORAGE_BUFFERS: u32 = 29;
+pub const DEEP_STORAGE_BUFFERS: u32 = 30;
 // LAW (uni budget). 88 words = 0..45 named shared/ssd scalars + 46..66 the
 // ssd workspace chain (21 live ssd words: M/G/A/a_t/B/C/X/dD/scratch/S/dY/
 // rdb/rdc/rdp/dza + ds-traj + rdx + dzss + dnm + din + dxc) + 67 = the
@@ -19,10 +19,13 @@ pub const DEEP_STORAGE_BUFFERS: u32 = 29;
 // the item-2 law. The per-head wave
 // re-uses rdp for the per-(t,l,i) da-stage and added dza; the trailing slots
 // shifted by +1 vs the scalar-gate spine. The static b_ssd buffer is RETIRED:
-// slot 4 (b_ssd_a) is a real packed tensor, so the uniform sits at binding 29
-// again. Growing further means bumping THIS
+// slot 4 (b_ssd_a) is a real packed tensor. Wave 4 (item 4, patch): the
+// uniform grew to 91 words — 87..90 the patch scalars/region chain
+// (patch_every/patch_q/patch_ws/patch_ws_words, the L7 law; the
+// reciprocal ladder rides the patch region's SPARE tier inside ssd_ws, no
+// new uniform words). Growing further means bumping THIS
 // and the uniform min_binding_size (which derives from UNI_WORDS·4) together.
-const UNI_WORDS: usize = 88;
+const UNI_WORDS: usize = 91;
 const CUR_WORDS: usize = 16;
 const STEP_WORDS: usize = 8;
 
@@ -33,7 +36,7 @@ pub struct DeepPipelines {
 }
 
 impl DeepPipelines {
-    pub const ENTRY_POINTS: [&'static str; 100] = [
+    pub const ENTRY_POINTS: [&'static str; 109] = [
         "k_init_fwd",
         "k_init_bwd",
         "k_set_step",
@@ -135,6 +138,22 @@ impl DeepPipelines {
         "k_swa_bwd_dx",
         "k_swa_ring_shadow",
         "k_swa_ring_commit",
+        // item-4 (memo4 law v4, wave 4): the seven patch kernels appended
+        // after the swa tail. On patch-OFF builds these pipelines are
+        // CREATED but never DISPATCHED (the entry-point count is a
+        // build-constant vector law); on patch builds the driver's dispatch
+        // chains call the two seams + the per-tier core pair (the two-pair
+        // law: the t-arm/h-arm split of the core's cross-lane h-write; the
+        // tier/phase law in step_chunk_ssd's patch section).
+        "k_patch_skip",
+        "k_patch_pool",
+        "k_patch_core",
+        "k_patch_core_h",
+        "k_patch_stage_out",
+        "k_patch_up",
+        "k_patch_bwd_up",
+        "k_patch_bwd_core",
+        "k_patch_bwd_pool",
     ];
 
     pub fn new(gpu: &Gpu) -> DeepPipelines {
@@ -316,6 +335,9 @@ pub struct DeepGpuEngine {
     /// item-3 (wave C): the SWA interleave period of this build (the engine
     /// mirrors it for the template-derived fns; 0 = swa off).
     pub swa_every: usize,
+    /// item-4 (wave 4): the patch period P of this build (the engine mirrors
+    /// it for the patch dispatch chain + the rate table; 0 = patch off).
+    pub patch_every: usize,
     pub e_state_ema: f32,
     pub wb_writes: u64,
     pub wb_changes: u64,
@@ -369,6 +391,42 @@ pub fn swa_ws_words(c: usize, l: usize, n: usize, w: usize, h_kv: usize, d: usiz
     let hkvd = h_kv * d;
     let cl = c * l;
     cl * (4 * n + 4 * hkvd + 2 * h_q * w + 3 * h_q) + 2 * w * hkvd + 32
+}
+
+/// item-4 (wave 4) PATCH WORKSPACE LAW — the ONE shared helper used by BOTH
+/// the engine's ssd_ws allocation and the driver's pregate (the round-3
+/// rotated-uni lesson: never two copies of the formula). `patch_every = 0`
+/// collapses to 0 (patch-off builds allocate no patch region — the exact
+/// pre-item-4 budget). The regions (base = the SWA region's END — appended
+/// after swa; on off-swa builds that is the ssd chain's end):
+///   R0   skip copy of stream0 (c·n) — k_patch_skip
+///   R1   D-input rows (2·c·n): the per-byte 2n seam words (first half the
+///        gather row, second half the pooled-row copy); BACKWARD: bwd_up
+///        re-stages the SAME 2n row (the dIn words — the u_curr-Jacobian
+///        fan's read source)
+///   R2   x̂ rows (c·n) — the D-projection output; BACKWARD: dx̂ re-staged
+///        (the mirror's [dx̂ → x̂] reuse; dW_d's x̂ reads ride the re-derived
+///        forward bit form in the cell-grad lanes)
+///   R3   pooled seam-in rows (G·n) — k_patch_pool
+///   R4   seam dU patch-row grad rows (G·n) — k_patch_bwd_core (layer 1's
+///        d-x rows land where the seam-in fan reads them)
+/// SP   the SPARE c·n (the law's 6·c·n form): the RECIPROCAL LADDER (c
+///        u32-bit f32 words, 1/cnt for cnt 1..=P at entry cnt−1; the pool/
+///        bwd_pool kernels' `patch_lad` bit-casts it)
+///   R5   backward dIn staging 2·c·n (v5: the fresh tier bwd_up redirects
+///        its dIn words to; the seam-grad cells read the forward in_f).
+/// G = c / P (integer floor, the law's G; 0 when P = 0).
+///   R3   pooled seam-in rows (G·n) — k_patch_pool
+///   R4   seam dU patch-row grad rows (G·n).
+///   R5   backward dIn STAGING (c·2n) — the fresh tier bwd_up's dIn words
+///        are REDIRECTED to (the v5 FORWARD-VALUE STAGING law: the forward
+///        2n in_f rows in R1 stay INTACT for the seam-grad cells).
+pub fn patch_ws_words(c: usize, n: usize, patch_every: usize) -> usize {
+    if patch_every == 0 {
+        return 0;
+    }
+    let g = c / patch_every;
+    5 * c * n + 2 * g * n + 2 * c * n
 }
 
 fn state_words_of(words: usize, state: StateMatter) -> usize {
@@ -600,6 +658,26 @@ impl DeepGpuEngine {
             u[84] = u[83] + clhkvd;                     // p (clhq·W)
             u[85] = u[84] + clhq_w;                     // dsa (clhq·W)
             u[86] = u[85] + clhq_w;                     // rsum + stat pair
+            // === item-4 (wave 4, patch): uni words 87..90 — the patch
+            // scalars + region chain. Words 0..86 are UNTOUCHED (the swa
+            // words keep their semantics; patch and swa are mutually
+            // exclusive builds (L0) — a patch build rides a zeroed swa
+            // chain; a swa build rides a zeroed patch chain). The region
+            // base is APPENDED AFTER the swa region (on an off-swa build
+            // the base IS the ssd chain's end = u[66] + c·L·n).
+            let patch_base = if self.swa_every != 0 {
+                // the swa chain's end: the rsum region + its (mx,z) tail
+                u[86] + clhq
+            } else {
+                u[66] + c * l * n
+            };
+            // the region word count: the shared helper is the single source
+            // of truth (the engine + the pregate share it — the round-3
+            // rotated-uni lesson); the ws alloc feeds u[90] EXACTLY.
+            u[87] = self.patch_every as u32;
+            u[88] = crate::model::deep_patch_q(self.n) as u32;
+            u[89] = patch_base;
+            u[90] = patch_ws_words(chunk_now, self.n, self.patch_every) as u32;
         }
         u
     }
@@ -795,6 +873,30 @@ impl DeepGpuEngine {
         let b_scan0 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan0");
         let b_scan1 = gpu.words_buffer(&vec![0u32; scan_words], "d.scan1");
         let b_aux = gpu.words_buffer(&vec![0u32; aux_words], "d.aux");
+        // item-4 (wave 4): the per-layer RATE table — one u32 word per layer
+        // (byte rate = the full chunk; patched rate = chunk / P floor) +
+        // a TRAILING full-chunk word (index L; the rate_of(L+1) post-walk
+        // reads at the loop's LAST layer + the post-bwd_norm gnorm walks
+        // at byte layers read c). BUILD-CONSTANT values: the wgsl rate_of
+        // law reads never race a host write (the upload happens in new(),
+        // never per pass).
+        let b_rates = gpu.words_buffer(
+            &{
+                let mut r = vec![0u32; layers + 1];
+                for (l, word) in r.iter_mut().enumerate() {
+                    *word = if deep.patch_every != 0
+                        && crate::model::deep_is_patched_layer(deep, l)
+                    {
+                        chunk / deep.patch_every
+                    } else {
+                        chunk
+                    } as u32;
+                }
+                r[layers] = chunk as u32;
+                r
+            },
+            "d.rates",
+        );
         let ssd_ws_words = if ssd {
             let p = dstate;
             let cc = chunk * chunk;
@@ -813,7 +915,11 @@ impl DeepGpuEngine {
             // k/v/hkvd each clhkvd, q/a/da/dq each cln, dk/dv each clhkvd,
             // p/dsa each clhq·W, rsum clhq + the (mx,z) tail clhq). Off-swa
             // builds the SWA term is 0 (W = 0).
+            // item-4 (wave 4): + patch_ws_words(chunk, n, patch_every) —
+            // the SHARED helper (the pregate's exact formula; the region
+            // base is the SWA region's end, appended after it).
             let swa_ws = swa_ws_words(chunk, layers, n, swa.0, swa.1, swa.2, g.2);
+            let patch_ws = patch_ws_words(chunk, n, deep.patch_every);
             cc + chunk
                 + clp * 7
                 + cln * 6
@@ -822,6 +928,7 @@ impl DeepGpuEngine {
                 + (p * n + n + 3 * p + 2)
                 + chunk * layers * p * n * 2
                 + swa_ws
+                + patch_ws
         } else {
             1
         };
@@ -855,7 +962,10 @@ impl DeepGpuEngine {
             &b_scan0,
             &b_scan1,
             &b_aux,
+            // LAW (the binding ORDER = the WGSL declaration order): the
+            // uniform moved to 30 → rates sits at 29, ssd_ws STAYS at 28.
             &b_ssd_ws,
+            &b_rates,
         ];
         let bind_group_bg = pipes.bind_group(&gpu, &bufs, &b_uni);
         let bufs_swap: [&wgpu::Buffer; DEEP_STORAGE_BUFFERS as usize] = [
@@ -887,7 +997,9 @@ impl DeepGpuEngine {
             &b_scan1,
             &b_scan0,
             &b_aux,
+            // (the ssd/rates law above)
             &b_ssd_ws,
+            &b_rates,
         ];
         let bind_group_swap = pipes.bind_group(&gpu, &bufs_swap, &b_uni);
         let rng_key_buf = gpu.words_buffer(&vec![0u32; 16], "d.rng_session.key");
@@ -974,6 +1086,9 @@ impl DeepGpuEngine {
             // item-3 (wave C): the SWA build mirror (geometry the uni fill
             // and the SWA region sizing reuse).
             swa_every,
+            // item-4 (wave 4): the patch build mirror (the dispatch chain +
+            // the per-layer rate table's source; 0 = patch off).
+            patch_every: deep.patch_every,
             swa_g: swa,
             bind_group: bind_group_bg,
             bind_group_swap,
@@ -991,8 +1106,74 @@ impl DeepGpuEngine {
         // one f32 cast, model::swa_theta_ladder) into ssd_ws[swa_off_theta]
         // once; a resume (re-construction) re-uploads identically.
         ge.upload_swa_theta();
+        // item-4 (wave 4): the reciprocal ladder — the host computes
+        // 1/cnt for cnt = 1..=P as u32-bit f32s and writes them into the
+        // patch region's SPARE tier (R0's end — see patch_ws_words); the
+        // pool/bwd_pool kernels' `patch_lad(cnt)` bit-casts, never divides.
+        ge.upload_patch_recip();
         ge.prep_rng_window();
         ge
+    }
+
+    /// item-4 (wave 4; v5 base): upload the reciprocal ladder (the entries
+    /// cnt = 2..=P at word cnt − 2 — the exact host bits) into the patch
+    /// region's LADDER tier = (4·c + G)·n — the SAME word the WGSL
+    /// patch_lad/patch_xs/patch_b1 derive (the v5 layout: ladder → X-SAVE
+    /// (G·n) → R5 (2·c·n)). The WGSL `patch_lad` law: every 1/P and 1/cnt
+    /// factor is a bit-cast of THESE words — no division, no in-kernel
+    /// 1.0/x lowering divergence (the fma-contraction lesson's reciprocal
+    /// arm).
+    fn upload_patch_recip(&self) {
+        if self.patch_every == 0 || !self.ssd {
+            return;
+        }
+        let (chunk, n, ppe) = (self.chunk, self.n, self.patch_every);
+        let gfull = if ppe != 0 { chunk / ppe } else { 0 };
+        // the LADDER tier's base (v5): (4·c + G)·n inside the patch region —
+        // the SAME word the WGSL patch_lad/patch_xs/patch_b1 derive.
+        let spare_base = (4 * chunk + gfull) * n;
+        let mut words = vec![0u32; ppe.saturating_sub(1).max(1)];
+        for (idx, word) in words.iter_mut().enumerate() {
+            let cnt = idx + 2;
+            let recip: f32 = 1.0 / cnt as f32;
+            *word = recip.to_bits();
+        }
+        let _ = ppe;
+        let base_word: u32 = {
+            // uni[89] derivation WITHOUT instantiating the full uni row:
+            // the ssd chain's end (the same law uni_words uses) + swa_ws.
+            let n_u = n as u32;
+            let l = self.layers as u32;
+            let c_u = chunk as u32;
+            let p_u = self.dstate as u32;
+            let cln_ssd = c_u * l * n_u;
+            let cc = c_u * c_u;
+            let clp = c_u * l * p_u;
+            let ln = l * n_u;
+            let scr = p_u * n_u + n_u + 3 * p_u + 2;
+            let dxc_end = cc
+                + c_u
+                + 7 * clp
+                + 6 * cln_ssd
+                + 2 * (c_u * l)
+                + ln
+                + scr
+                + 2 * (c_u * l * p_u * n_u);
+            let swa_ws = if self.swa_every != 0 {
+                let (sw, shkv, sd) = self.swa_g;
+                let hq = crate::model::swa_geom(self.n).2;
+                swa_ws_words(self.chunk, self.layers, self.n, sw, shkv, sd, hq)
+                    as u32
+            } else {
+                0u32
+            };
+            dxc_end + swa_ws
+        };
+        self.gpu.queue.write_buffer(
+            &self.b_ssd_ws,
+            ((base_word + spare_base as u32) * 4) as u64,
+            &bytewise(&words),
+        );
     }
 
     /// Upload the RoPE θ ladder into ssd_ws[swa_off_theta .. +d/2] (f32
@@ -1431,14 +1612,56 @@ impl DeepGpuEngine {
             // bookkeeping stays strictly inside the ssd else-branch.
             let (swa_w, _swa_hkv, _swa_d) = self.swa_g;
             let swa_on = swa_w != 0;
+            // item-4 (wave 4): the PATCH dispatch geometry — G (tier count)
+            // and the tier/phase law: a patched tier runs patch core BEFORE
+            // the 6-kernel ssd chain (the G-row dispatches; the tier/phase
+            // law) and the pool runs ONCE after layer 0's chain.
+            let patch_on = self.patch_every != 0;
+            let g_u = if patch_on { c / self.patch_every } else { 0 } as u32;
+            let is_patched = |l: usize| -> bool {
+                patch_on && crate::model::deep_is_patched_layer(&self.template, l)
+            };
             for l in 0..self.layers {
                 let is_swa = swa_on && l % self.swa_every == self.swa_every - 1;
+                let per_t = if patch_on && is_patched(l) { g_u } else { c_u };
+                // item-4 (wave 4): the SEAM-OUT pre-dispatch — k_patch_up
+                // lands BEFORE the decoder layer's k_scan_norm (the seam's
+                // stream0+z rows ARE the decoder layer's input rows: the
+                // U-Net law — the layer's own ssd step consumes them and its
+                // residual add lands on its own input row, exactly the
+                // mirror's (stream0+z)+y). The sources (stream0 = R0, the
+                // pooled rows = R3, u_out = the last patched layer's
+                // off_a_cell rows) are all sealed by now.
+                if patch_on && l + 1 == self.layers {
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_stage_out", g_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_up", c_u, 64);
+                }
+                // item-4 (wave 4, PATCHED layer tier phase): the core's
+                // TWO-PAIR (the t-arm then the h-arm, the race-free split)
+                // BEFORE k_scan_norm (the h rows ARE the chain's u rows —
+                // the L3 law: the ssd machinery consumes h as its normed
+                // row's source) and BEFORE the 6-kernel ssd chain (the
+                // G-row dispatches — the L3 token-count knob: one ssd
+                // segment per tier; the kernels' rate_of(cur[10]) reads the
+                // b_rates word the loop's bump dispatch advanced).
+                if is_patched(l) {
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_core", g_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_core_h", g_u * n, 64);
+                }
                 // k_scan_norm stages the layer's normed x AND (any ssd-spine
                 // layer — the spine switch, incl. SWA layers) syncs cur[4] =
-                // uni T₀; the swa kernels read the same mirror.
-                self.pipes.dispatch(&mut pass, bg0, "k_scan_norm", c_u, 64);
+                // uni T₀; the swa kernels read the same mirror. On a PATCHED
+                // layer the norm lanes ride the TIER's rate (the pooled
+                // patch rows are the layer's off_a_in rows).
+                self.pipes
+                    .dispatch(&mut pass, bg0, "k_scan_norm", per_t, 64);
                 if is_swa {
-                    // SWA layer chain (§swa-5 forward).
+                    // SWA layer chain (§swa-5 forward). (Never on a patch
+                    // build: the mutual-exclusion law L0.)
                     let (swa_hkv, swa_d) = (self.swa_g.1, self.swa_g.2);
                     let swa_hq = crate::model::swa_geom(self.n).2 as u32;
                     let swa_d_u = swa_d as u32;
@@ -1463,10 +1686,51 @@ impl DeepGpuEngine {
                     self.pipes.dispatch(&mut pass, bg0, "k_swa_out", c_u * n, 64);
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
+                } else if is_patched(l) {
+                    // (the core pair ran BEFORE k_scan_norm above — the
+                    // h rows ARE the chain's u rows; the G-row ssd chain
+                    // follows: the L3 token-count knob — one ssd segment
+                    // per tier.)
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_conv", g_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_bc", g_u * p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_x", g_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_proj_a", g_u * p, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_scan_init", g_u, 64);
+                    let mut swapped = false;
+                    for _ in 0..steps {
+                        self.pipes.dispatch(&mut pass, bg0, "k_scan_set_d", 1, 1);
+                        let bg_cur = if swapped { bg1 } else { bg0 };
+                        self.pipes
+                            .dispatch(&mut pass, bg_cur, "k_ssd_scan_step", g_u, 64);
+                        swapped = !swapped;
+                    }
+                    let bg_cur = if swapped { bg1 } else { bg0 };
+                    self.pipes
+                        .dispatch(&mut pass, bg_cur, "k_ssd_scan_emit", g_u, 64);
+                    // shared Gram G[t,s] — stays cross-head (rate-paired
+                    // writes in the kernel; the lanes ride g_u·g_u).
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_g", g_u * g_u, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_state_traj", pn, 64);
+                    self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", g_u * n, 64);
+                    // (the commit-timing law: NO commit in the forward —
+                    // the tier's chunk-end S is committed inside the
+                    // tier's backward, below.)
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_ssd_layer_next", 1, 1);
                 } else {
                     // item-2 conv (x̃ staging) must precede every projection/gate
                     // read of it; k_scan_norm also synced cur[4] (= uni T₀) for
-                    // this layer's ring read.
+                    // this layer's ring read. (The byte stem l = 0 AND the byte
+                    // decoder l = L−1 both ride this arm — the L2/L3 rate law;
+                    // the decoder's input rows were assembled by k_patch_up
+                    // above on a patch build.)
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_ssd_conv", c_u * n, 64);
                     self.pipes
@@ -1498,6 +1762,18 @@ impl DeepGpuEngine {
                     // k_ssd_y recomputes the per-head running products by
                     // multiplication (no M staging — the recompute-per-head law)
                     self.pipes.dispatch(&mut pass, bg0, "k_ssd_y", c_u * n, 64);
+                    // item-4 (wave 4): the patch build's SEAM-IN — after
+                    // layer 0's chain (stream0's residual add is done) and
+                    // BEFORE the first patched layer enters (L3). The stem's
+                    // k_ssd_y already wrote the layer-1 input rows (the
+                    // stream0 copies at acts[off_a_in(t, 1)]); the pool reads
+                    // the stream0 copies R0 twin + writes the pooled rows.
+                    if patch_on && l == 0 {
+                        self.pipes
+                            .dispatch(&mut pass, bg0, "k_patch_skip", c_u * n, 64);
+                        self.pipes
+                            .dispatch(&mut pass, bg0, "k_patch_pool", g_u * n, 64);
+                    }
                     // LAW (commit timing, item 2): NO commit here — h_state's S
                     // (S₀) is read by this chunk's BACKWARD (k_ssd_bwd_rowsums's
                     // t=0 s_prev) and the chunk-end S + ring roll are committed
@@ -1542,6 +1818,11 @@ impl DeepGpuEngine {
             for li in 0..self.layers {
                 let l = self.layers - 1 - li;
                 let is_swa = swa_on && l % self.swa_every == self.swa_every - 1;
+                // item-4 (wave 4): the per-layer RATE for the backward
+                // dispatches (patched = G-tier rows, byte = the full chunk).
+                let per_t = if is_patched(l) { g_u } else { c_u };
+                let per_t_p = per_t * p;
+                let per_t_n = per_t * n;
                 if is_swa {
                     let (swa_w, swa_hkv, swa_d) = self.swa_g;
                     let hkvd = swa_hkv * swa_d;
@@ -1593,6 +1874,10 @@ impl DeepGpuEngine {
                         .dispatch(&mut pass, bg0, "k_swa_grad_wv", hkvd_u * n, 64);
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_swa_bwd_dx", c_u * n, 64);
+                    // item-4 (wave 4, site 11): the bwd_norm dispatch rides
+                    // the LAYER's rate (the kernel's gate reads it). (SWA
+                    // layer rate: the full chunk — patch and swa are
+                    // mutually exclusive, L0.)
                     self.pipes
                         .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", c_u * 64, 64);
                     self.pipes
@@ -1608,11 +1893,11 @@ impl DeepGpuEngine {
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_ds_traj", pn, 64);
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_rowsums", c_u * p, 64);
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_rowsums", per_t_p, 64);
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", c_u * n, 64);
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dval", per_t_n, 64);
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", c_u * p, 64);
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_bc", per_t_p, 64);
                 // LAW (dW_a/dbias dispatch order). k_ssd_grad_dwa writes the
                 // g[·a] rows and k_ssd_grad_dba writes the g[slot-4] biases;
                 // both MUST run after k_ssd_bwd_gwbc (which overwrote the
@@ -1630,19 +1915,45 @@ impl DeepGpuEngine {
                     .dispatch(&mut pass, bg0, "k_ssd_grad_dba", p, 64);
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_proj_x", n * n + n, 64);
+                // item-4 (wave 4, site 10): the bwd_dx lanes ride the
+                // LAYER's rate (the +n tail keeps its pre-wave budget).
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", c_u * n + n, 64);
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_dx", per_t_n + n, 64);
                 // item-2 conv backward (chunk-truncated BPTT — d_hstate is
                 // zeroed every chunk step, ds_traj's carry starts at 0, so
                 // NO future dX̃ carry exists and the conv backward is purely
                 // within-chunk): k_ssd_bwd_conv maps dX̃ (dxc) → dx_normed
                 // (rds staging), then k_ssd_bwd_norm consumes ds. Insert
                 // point per the item-2 law: BETWEEN contributor staging
-                // (bwd_dx) and the norm consumer.
+                // (bwd_dx) and the norm consumer. The c_u·n LANES are
+                // UNCHANGED (the kernel's inner loop bound carries the rate
+                // law — site bwd_conv).
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_conv", c_u * n, 64);
+                // item-4 (v5): k_patch_bwd_core runs AFTER k_ssd_bwd_norm
+                // (the stale-din fix: its ds rows are bwd_norm's SELECT INPUT
+                // ssd_dy_at(m, l) — the raw ssd-chain dY rows,
+                // dispatch-invariant, never the din rows the norm writes).
                 self.pipes
-                    .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", c_u * 64, 64);
+                    .dispatch(&mut pass, bg0, "k_ssd_bwd_norm", per_t * 64, 64);
+                // item-4 (v5, PATCHED TIER's backward twin): k_patch_bwd_core
+                // (dW_patch cells + the d-x rows) rides per-t rows at the
+                // TIER's rate; dispatched AFTER bwd_norm (the source law
+                // above) and BEFORE bwd_gnorm (the gnorm copy's R4 add reads
+                // the staged d-u rows this kernel wrote).
+                if is_patched(l) {
+                    // THE BWD CORE (per patched layer): dW_patch cells
+                    // (n·q lanes) + the d-x rows (G·n lanes — the FULL-tier
+                    // budget for the region stride; the kernel gates on
+                    // rate_of(cur[10])).
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_patch_bwd_core",
+                        n * (self.n as u32 / self.patch_every as u32) + g_u * n,
+                        64,
+                    );
+                }
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_bwd_gnorm", 2 * n, 64);
                 self.pipes
@@ -1659,9 +1970,44 @@ impl DeepGpuEngine {
                 // layer-next counter (reads dxc + the raw normed x cache).
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_grad_wconv", 4u32 * n, 64);
+                // item-4 (v5): the SEAM-OUT STAGING + BACKWARD after the
+                // decoder's full backward chain (li == 0): B1 = the
+                // SEALED pre-decoder up-rows (stage_out BEFORE the decoder
+                // chain clobbers them via k_patch_up's z-writes), then the
+                // per-byte bwd_up (dz → dx̂ → dIn staging; the decoder's
+                // dy rows persist through the whole backward). The seam-grad
+                // cell arms (dW_d/dD/dd_0) + the stream0 fan ride
+                // k_patch_bwd_pool's lane map at the l == 1 run.
+                if patch_on && l + 1 == self.layers {
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_stage_out", g_u * n, 64);
+                    self.pipes
+                        .dispatch(&mut pass, bg0, "k_patch_bwd_up", c_u, 64);
+                }
+                // item-4 (v5): the l == 1 run — bwd_up's staging complete +
+                // layer 1's dy rows = bwd_norm's v5 select input (raw dy rows
+                // at the TIER's rate) — the pool fan + the seam grad cells +
+                // the layer-0 seed. No later kernel re-writes those regions.
+                if patch_on && l == 1 {
+                    self.pipes.dispatch(
+                        &mut pass,
+                        bg0,
+                        "k_patch_bwd_pool",
+                        c_u * n + 3u32 * n * n + n,
+                        64,
+                    );
+                }
                 self.pipes
                     .dispatch(&mut pass, bg0, "k_ssd_layer_bwd_next", 1, 1);
             }
+            // item-4 (wave 4): the backward chain ends with the loop's LAST
+            // run (layer 0) — the bwd_pool dispatch inside the l == 1 run
+            // already re-seeded ssd_dy_at(t, 0) from the R4/R1 dU rows
+            // BEFORE layer 0's chain ran (the arm above: l == 1's dispatch
+            // precedes the layer-next that lowers cur[10] to 0).
+            // (the seam-OUT backward is dispatched INSIDE the loop — the
+            // li == 0 arm below; the patched layers' bwd_core d-x rows and
+            // the bwd_pool fan consume its staged dU.)
             if self.adam_format == AdamFormat::Int8 {
                 self.pipes
                     .dispatch_blocks(&mut pass, bg0, "k_adam_q8", self.q8_nblocks as u32);

@@ -65,6 +65,7 @@ pub(crate) fn deep_pregate(
     dstate: usize,
     swa_every: usize,
     swa_window: usize,
+    patch_every: usize,
     max_buffer_size: u64,
 ) -> Result<(), TrainFail> {
     if nh == 0 || nh as u64 > crate::savefile::MAX_LAWFUL_NH {
@@ -126,8 +127,61 @@ pub(crate) fn deep_pregate(
                 .to_string(),
         ));
     }
+    // item-4 (patch): the patch geometry gate — mirrors the SWA gate's
+    // structure (range, spine, mutual exclusion, layer/width rules, chunk).
+    // The P ∤ chunk tail is ALWAYS lawful (the zero-arm group law) — the only
+    // chunk rule is the ≥ P floor.
+    if patch_every != 0 {
+        if !(crate::model::PATCH_EVERY_MIN..=crate::model::PATCH_EVERY_MAX).contains(&patch_every)
+        {
+            return Err(TrainFail::Usage(format!(
+                "train: --patch-every {patch_every} is outside the lawful range {}..={} (the patch token length P in bytes; presence of the flag turns patching on)",
+                crate::model::PATCH_EVERY_MIN,
+                crate::model::PATCH_EVERY_MAX
+            )));
+        }
+        if !ssd {
+            return Err(TrainFail::Usage(
+                "train: --patch-every: ignored off the ssd spine — add --ssd (the flag pools patched layers on the ssd stack; sections 26/27 carry no patch law)"
+                    .to_string(),
+            ));
+        }
+        if swa_every != 0 {
+            return Err(TrainFail::Usage(
+                "train: --patch-every: refused with --swa-every (the SWA interleave and the patch pooling both re-rate layers; this build supports at most one rate modifier)"
+                    .to_string(),
+            ));
+        }
+        if layers < 3 {
+            return Err(TrainFail::Usage(format!(
+                "train: --patch-every: needs --layers ≥ 3 (byte stem 0, patched 1..=L−2, byte decoder L−1); got --layers {layers}"
+            )));
+        }
+        if nh % 2 != 0 || nh < 4 {
+            return Err(TrainFail::Usage(format!(
+                "train: --patch-every with --hidden {nh}: patched layers need an even hidden width of at least 4 (patch q = n/4 has no lawful odd n)"
+            )));
+        }
+        if chunk < patch_every {
+            return Err(TrainFail::Usage(format!(
+                "train: --patch-every: --chunk must be ≥ P (a chunk shorter than the patch length has no patch tokens); --chunk {chunk} vs --patch-every {patch_every}"
+            )));
+        }
+        // item-4 (wave 4): the staging refusal is REMOVED here (the wave-1 →
+        // wave-4 contract) — the engine grew the patch workspace (the SHARED
+        // helper below: patch_ws_words — ONE formula for both the engine and
+        // this gate) and the patch kernels; the budget check rides the SAME
+        // u32-ceiling/max_buffer_size check the SWA gate uses, below.
+    }
     let pc = if ssd {
-        crate::model::deep_param_count_ssd_sw(nh, layers, dstate, swa_every, swa_window)
+        crate::model::deep_patch_param_count_ssd(
+            nh,
+            layers,
+            dstate,
+            swa_every,
+            swa_window,
+            patch_every,
+        )
     } else if scan {
         deep_param_count_scan(nh, layers)
     } else {
@@ -311,6 +365,30 @@ pub(crate) fn deep_pregate(
                 )));
             }
         }
+        // item-4 (wave 4): the PATCH workspace law — the SHARED helper
+        // (patch_ws_words: ONE formula for both the engine's ssd_ws
+        // allocation and this gate — the round-3 rotated-uni lesson) is part
+        // of the ssd_ws budget; patch and swa are mutually exclusive (L0),
+        // so the two term checks never co-fire. The same u32-ceiling /
+        // max_buffer_size message shape, naming the patch term.
+        if patch_every != 0 {
+            let patch_ws =
+                crate::gpu::deep_engine::patch_ws_words(chunk, nh, patch_every) as u64;
+            let total_ws = ws_words.saturating_add(patch_ws);
+            if total_ws >= (1u64 << 32) {
+                return Err(TrainFail::Usage(format!(
+                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --patch-every {patch_every} exceeds the u32 ssd-workspace ceiling: the patch term (patch_ws_words = 6·{chunk}·{nh} + 2·G·{nh}, G = {chunk}/{patch_every} = {g} → {patch_ws} words) blows the budget to {total_ws} words ≥ 2^32 (lower --chunk, --layers, --hidden, --dstate)",
+                    g = chunk / patch_every
+                )));
+            }
+            let total_bytes = total_ws.saturating_mul(4);
+            if total_bytes > max_buffer_size {
+                return Err(TrainFail::Usage(format!(
+                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --patch-every {patch_every} exceeds the device's lawful widths: ssd workspace {ws_bytes} B + patch term {patch_ws_b} B = {total_bytes} B > max_buffer_size {max_buffer_size} B (lower --chunk, --layers, --hidden, --dstate)",
+                    patch_ws_b = patch_ws.saturating_mul(4)
+                )));
+            }
+        }
     }
     if slab == 0 {
         return Err(TrainFail::Usage(
@@ -474,6 +552,16 @@ pub fn train_stream_gpu_deep(
                 r_params.deep.swa_window
             )));
         }
+        // item-4 (patch): the patch switch is recorded in section 28's EIGHT-
+        // word header; resume must repeat the original --patch-every (the
+        // patched-layer geometry is stored in the tensors themselves).
+        let want_patch = if deep.patch_every > 0 { deep.patch_every } else { 0 };
+        if r_params.deep.patch_every != want_patch {
+            return Err(TrainFail::Load(format!(
+                "resume: sidecar/savefile mismatch: --patch-every {want_patch} vs savefile patch-every {} (section 28 records the patch period)",
+                r_params.deep.patch_every
+            )));
+        }
         if ckpt.nh != r_params.nh || ckpt.slab != r_params.slab {
             return Err(TrainFail::Load(format!(
                 "resume: sidecar/savefile mismatch: sidecar (nh {}, slab {}) vs savefile (nh {}, slab {})",
@@ -585,6 +673,7 @@ pub fn train_stream_gpu_deep(
             },
             r_params.deep.swa_every,
             r_params.deep.swa_window,
+            r_params.deep.patch_every,
             gpu.device.limits().max_buffer_size,
         )?;
         let updates0 = match ckpt.chunk {
@@ -638,10 +727,11 @@ pub fn train_stream_gpu_deep(
             deep.dstate,
             deep.swa_every,
             deep.swa_window,
+            deep.patch_every,
             gpu.device.limits().max_buffer_size,
         )?;
         let mut sm = SplitMix64::new(seed);
-        let params = Params::new_deep_swa_ex(
+        let params = Params::new_deep_patch_ex(
             nh,
             slab,
             layers,
@@ -652,6 +742,7 @@ pub fn train_stream_gpu_deep(
             deep.dstate,
             deep.swa_every,
             deep.swa_window,
+            deep.patch_every,
             &mut sm,
         );
         let mut exec = Exec::new(nh, 14);

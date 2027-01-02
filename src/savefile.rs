@@ -368,6 +368,11 @@ fn read_deep_payload(
             w_swa_k: crate::matter::WTensor::new(0, 0, slab, mid_rung),
             w_swa_v: crate::matter::WTensor::new(0, 0, slab, mid_rung),
             w_swa_o: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            // item-4 (patch): recurrent spine never patches (L0:ssd-only).
+            w_patch: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            patch_d: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            patch_w_d: crate::matter::WTensor::new(0, 0, slab, mid_rung),
+            patch_d0: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -397,6 +402,9 @@ fn read_deep_payload(
         dstate: 0,
         swa_every: 0,
         swa_window: 0,
+        // item-4 (patch): recurrent spine never patches (the header carries
+        // no patch word; the store is the normalized 0).
+        patch_every: 0,
         embed,
         blocks,
         out_norm_g,
@@ -525,6 +533,11 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
             w_swa_k: crate::matter::WTensor::new(0, 0, slab, rec_rung),
             w_swa_v: crate::matter::WTensor::new(0, 0, slab, rec_rung),
             w_swa_o: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            // item-4 (patch): the scan spine never patches (L0: ssd-only).
+            w_patch: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            patch_d: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            patch_w_d: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+            patch_d0: Vec::new(),
         });
         h_layers.push(h);
         h_q_layers.push(hq);
@@ -554,6 +567,9 @@ fn read_scan_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveEr
         dstate: 0,
         swa_every: 0,
         swa_window: 0,
+        // item-4 (patch): scan spine never patches (the header carries no
+        // patch word; the store is the normalized 0).
+        patch_every: 0,
         embed,
         blocks,
         out_norm_g,
@@ -568,10 +584,13 @@ pub(crate) fn swa_layer(d: &crate::model::DeepParams, l: usize) -> bool {
     crate::model::deep_is_swa_layer(d, l)
 }
 
-/// The variable per-layer tensor-stream length at layer l (wave C order law):
-/// ssd layers 9 tensors (…w_conv) + h/hq; swa layers 4 swa tensors (q/k/v/o)
-/// + b + norm_g + h/hq. Both carry NO d_skip/b_ssd_a on swa (empty), and swa
-/// pushes NO w_conv.
+/// The variable per-layer tensor-stream length at layer l (wave C order law;
+/// item-4 amend): ssd layers 9 tensors (…w_conv) + h/hq; swa layers 4 swa
+/// tensors (q/k/v/o) + b + norm_g + h/hq; PATCHED layers (interior of a
+/// patch-on build — never swa layers, the exclusivity law) carry the ssd row
+/// VERBATIM plus the slot-9..12 patch block (w_patch n×q + D n×2n + W_d n×n
+/// R0 tensors and the d_0 1×n fp16 vector). Both carry NO d_skip/b_ssd_a on
+/// swa (empty), and swa pushes NO w_conv.
 fn s28_layer_len(d: &crate::model::DeepParams, l: usize) -> u64 {
     let blk = &d.blocks[l];
     if swa_layer(d, l) {
@@ -582,6 +601,14 @@ fn s28_layer_len(d: &crate::model::DeepParams, l: usize) -> u64 {
             + 8 + 2 * blk.b.len() as u64
             + 8 + 2 * blk.norm_g.len() as u64
     } else {
+        let patch_block = if crate::model::deep_is_patched_layer(d, l) {
+            tensor_blob_len(&blk.w_patch)
+                + tensor_blob_len(&blk.patch_d)
+                + tensor_blob_len(&blk.patch_w_d)
+                + 8 + 2 * blk.patch_d0.len() as u64
+        } else {
+            0
+        };
         tensor_blob_len(&blk.w_ssd_b)
             + tensor_blob_len(&blk.w_ssd_c)
             + tensor_blob_len(&blk.w_ssd_x)
@@ -591,6 +618,7 @@ fn s28_layer_len(d: &crate::model::DeepParams, l: usize) -> u64 {
             + 8 + 2 * blk.norm_g.len() as u64
             + 8 + 2 * blk.d_skip.len() as u64
             + tensor_blob_len(&blk.w_conv)
+            + patch_block
     }
 }
 
@@ -614,7 +642,9 @@ fn ssd_payload_len(d: &crate::model::DeepParams, exec: &Exec) -> u64 {
     // [layers][mixed][nh][slab][dstate][swa_every][swa_window]; the per-layer
     // stream is variable by the predicate (ssd tensor order verbatim; swa
     // q/k/v/o + b + norm_g) and the h/hq lengths are PER-LAYER rows.
-    let mut len = 7 * 8;
+    // item-4 (patch format break): the header grew to EIGHT u64 words —
+    // [..][swa_every][swa_window][patch_every] (patch last, Law L8).
+    let mut len = 8 * 8;
     len += tensor_blob_len(&d.embed);
     for l in 0..d.blocks.len() {
         len += s28_layer_len(d, l);
@@ -638,6 +668,9 @@ fn put_ssd_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) {
     // item-3 (wave C format break): the header records the SWA interleave.
     put_u64(o, d.swa_every as u64);
     put_u64(o, d.swa_window as u64);
+    // item-4 (patch format break, L8): the header gained the patch u64 word —
+    // written LAST. (0) = off ⇔ the swa-era 7-word header exactly + 0.
+    put_u64(o, d.patch_every as u64);
     put_tensor(o, &d.embed);
     for (l, blk) in d.blocks.iter().enumerate() {
         let row = s28_layer_state_words(d, l);
@@ -659,6 +692,15 @@ fn put_ssd_payload(o: &mut Vec<u8>, d: &crate::model::DeepParams, exec: &Exec) {
             put_u16_vec(o, &blk.norm_g);
             put_u16_vec(o, &blk.d_skip);
             put_tensor(o, &blk.w_conv);
+            // item-4 (patch, L5 slot law): the slot-9..12 patch block rides
+            // the wire AFTER the ssd block on a patched layer (the exact read
+            // order mirrors this); nothing follows on non-patched layers.
+            if crate::model::deep_is_patched_layer(d, l) {
+                put_tensor(o, &blk.w_patch);
+                put_tensor(o, &blk.patch_d);
+                put_tensor(o, &blk.patch_w_d);
+                put_u16_vec(o, &blk.patch_d0);
+            }
         }
         let mut h = exec
             .h_layers
@@ -693,7 +735,13 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     // format-break protocol; NO special-casing of old files).
     let swa_every_u = rd_u64c(b, o + 40)?;
     let swa_window_u = rd_u64c(b, o + 48)?;
-    o += 56;
+    // item-4 (patch format break, L8): the header is EIGHT u64 words — patch
+    // reads at o+56 and o advances by 64. Old 7-word payloads (swa-era) hit
+    // the rd_u64c bounds check here (Truncated) or, with the extra word
+    // present-but-garbage, the range/pairing law below — either way a clean
+    // SaveError (exit 3).
+    let patch_u = rd_u64c(b, o + 56)?;
+    o += 64;
     if layers == 0 || layers > 64 || nh == 0 || slab == 0 || nh as u64 > MAX_LAWFUL_NH {
         return Err(SaveError::RangeViolation);
     }
@@ -716,12 +764,41 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     }
     let swa_every = swa_every_u as usize;
     let swa_window = swa_window_u as usize;
+    // item-4 (patch header law, L8): patch_every ∈ {0} ∪ {1..=64}; patch on
+    // REQUIRES the ssd spine (this reader IS the ssd payload), layers ≥ 3
+    // (byte stem 0, patched 1..=L−2, byte decoder L−1) and even n ≥ 4
+    // (q = n/4 has no lawful odd n).
+    let patch_ok = patch_u == 0
+        || (crate::model::PATCH_EVERY_MIN as u64..=crate::model::PATCH_EVERY_MAX as u64)
+            .contains(&patch_u);
+    if !patch_ok {
+        return Err(SaveError::RangeViolation);
+    }
+    if patch_u != 0 && (layers < 3 || nh % 2 != 0 || nh < 4) {
+        return Err(SaveError::RangeViolation);
+    }
+    // item-4 (L0, the mutual-exclusion law): patch and swa both re-rate
+    // layers — the header must never record both nonzero (the CLI/constructor
+    // make this unreachable; a tampered payload refuses here).
+    if patch_u != 0 && swa_every_u != 0 {
+        return Err(SaveError::RangeViolation);
+    }
+    let patch_every = patch_u as usize;
     let nh_u = nh as u64;
     // Odd-n with SWA on is unlawful (swa_geom needs an even d of at least 8).
     if swa_every != 0 && (nh % 2 != 0 || nh < 8) {
         return Err(SaveError::RangeViolation);
     }
     let _ = nh_u;
+    // item-4: the per-layer stream law — PATCHED layers (interior 1..=L−2 of
+    // a patch-on build; the ssd-spine positional twin of model::
+    // is_patched_pos — this reader IS the ssd spine) stream the ssd tensors
+    // VERBATIM plus the slot-9..12 patch block; byte stem 0 /
+    // byte decoder L−1 stream verbatim today; swa layers the swa stream.
+    // patch/swa exclusivity (L0) means the two slot families never co-fire.
+    let patched_layer = |l: usize| -> bool {
+        patch_u != 0 && crate::model::is_patched_pos(patch_every, l, layers)
+    };
     let embed = read_tensor(b, &mut o, nh, VOCAB, slab)?;
     if embed.rows != nh || embed.cols != VOCAB {
         return Err(SaveError::RangeViolation);
@@ -733,6 +810,15 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
     // and the tensor stream order.
     for l in 0..layers {
         let is_swa = swa_every != 0 && l % swa_every == swa_every - 1;
+        let is_patch = patched_layer(l);
+        // The slot-9..12 patch carriers (declared BEFORE the stream branches;
+        // a patched layer fills them from the wire, every other layer keeps
+        // 0×0 placeholders). patch and swa are mutually exclusive (L0), so
+        // the swa arm and the patch block never co-fire on one layer.
+        let mut patch_w_nq = crate::matter::WTensor::new(0, 0, slab, Rung::R0);
+        let mut patch_d_n2n = crate::matter::WTensor::new(0, 0, slab, Rung::R0);
+        let mut patch_w_d_nn = crate::matter::WTensor::new(0, 0, slab, Rung::R0);
+        let mut patch_d0_n = Vec::new();
         let row = if is_swa {
             let (dd, h_kv, _h_q) = crate::model::swa_geom(nh);
             2 * swa_window * h_kv * dd
@@ -785,6 +871,12 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
                 w_swa_k,
                 w_swa_v,
                 w_swa_o,
+                // item-4 (patch): swa and patch are exclusive (L0) — swa
+                // layers carry 0×0 patch placeholders.
+                w_patch: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                patch_d: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                patch_w_d: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                patch_d0: Vec::new(),
             });
             h_layers.push(h);
             h_q_layers.push(hq);
@@ -806,6 +898,29 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
             let w_conv = read_tensor(b, &mut o, nh, 4, slab)?;
             if w_conv.rung != Rung::R0 {
                 return Err(SaveError::RangeViolation);
+            }
+            // item-4 (patch, L5 slot law): on a PATCHED layer the wire's
+            // slot-9..12 patch block follows the ssd block (the exact writer
+            // order); on non-patched non-swa layers NOTHING follows (0×0
+            // placeholders are lane-neutral, zero wire words).
+            if is_patch {
+                let q = crate::model::deep_patch_q(nh);
+                let w_patch = read_tensor(b, &mut o, nh, q, slab)?;
+                let patch_d = read_tensor(b, &mut o, nh, 2 * nh, slab)?;
+                let patch_w_d = read_tensor(b, &mut o, nh, nh, slab)?;
+                for t in [&w_patch, &patch_d, &patch_w_d] {
+                    if t.rung != Rung::R0 {
+                        return Err(SaveError::RangeViolation);
+                    }
+                }
+                let patch_d0 = read_u16_vec(b, &mut o)?;
+                if patch_d0.len() != nh {
+                    return Err(SaveError::RangeViolation);
+                }
+                patch_w_nq = w_patch;
+                patch_d_n2n = patch_d;
+                patch_w_d_nn = patch_w_d;
+                patch_d0_n = patch_d0;
             }
             if b_ssd_a.len() != dstate {
                 return Err(SaveError::RangeViolation);
@@ -837,6 +952,14 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
                 w_swa_k: crate::matter::WTensor::new(0, 0, slab, rec_rung),
                 w_swa_v: crate::matter::WTensor::new(0, 0, slab, rec_rung),
                 w_swa_o: crate::matter::WTensor::new(0, 0, slab, rec_rung),
+                // item-4 (patch): the slot-9..12 carriers read above — the
+                // real (n×q, n×2n, n×n, 1×n) tensors on a patched layer, the
+                // 0×0/empty placeholders on the byte stem/byte decoder (the
+                // swa-off placeholder law verbatim).
+                w_patch: patch_w_nq,
+                patch_d: patch_d_n2n,
+                patch_w_d: patch_w_d_nn,
+                patch_d0: patch_d0_n,
             });
             h_layers.push(h);
             h_q_layers.push(hq);
@@ -867,6 +990,8 @@ fn read_ssd_payload(b: &[u8], state: StateMatter) -> Result<DeepPayload, SaveErr
         dstate,
         swa_every,
         swa_window,
+        // item-4 (patch): the header's patch word IS the stored switch.
+        patch_every,
         embed,
         blocks,
         out_norm_g,

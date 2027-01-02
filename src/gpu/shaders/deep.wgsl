@@ -102,6 +102,18 @@ struct Uni {
     swa_off_p: u32,      // 84: p (softmax probs, c·L·h_q·W)
     swa_off_dsa: u32,    // 85: dsA (c·L·h_q·W)
     swa_off_rsum: u32,   // 86: rsum + (mx, z) stat pair in its tail (c·L·h_q)
+    // === item-4 (memo4 law v4, wave 4) — uni words 87..90, the patch
+    // scalars. Words 0..86 keep their semantics EXACTLY (a patch build is
+    // never an SWA build and vice versa — L0 — but the swa WORDS stay
+    // allocated/zeroed; nothing upstream shuffles the chain). `patch_ws` is
+    // the patch region's base word INSIDE ssd_ws (the appended-after-swa
+    // rule: on an off-swa build it is the ssd chain's end) and
+    // `patch_ws_words` is the shared Rust helper's exact word count (ONE
+    // helper feeds BOTH the engine allocation and the pregate).
+    patch_every: u32, // 87: the patch period P (0 = patch off)
+    patch_q: u32,     // 88: the patch-token width q = n/4 (build constant)
+    patch_ws: u32,    // 89: patch region base word (inside ssd_ws)
+    patch_ws_words: u32, // 90: the patch region's word count (the helper)
 }
 
 @group(0) @binding(0)  var<storage, read_write> codes: array<u32>;
@@ -133,10 +145,143 @@ struct Uni {
 @group(0) @binding(26) var<storage, read_write> scan_dst: array<f32>;
 @group(0) @binding(27) var<storage, read_write> aux: array<f32>;
 @group(0) @binding(28) var<storage, read_write> ssd_ws: array<f32>;
-@group(0) @binding(29) var<uniform> uni: Uni;
+// item-4 (wave 4): the per-layer RATE table (one u32 word per layer, host
+// constants written once at engine construction): byte layers carry uni.chunk,
+// patched layers carry the patch rate G = chunk/P. Every per-t ssd kernel's
+// token-index law reads `rate_of(l)` (12 read sites in the 10 pre-existing
+// ssd kernels; patch-off builds store chunk everywhere → bit-identical
+// dispatch math). The uniform moved to binding 30.
+@group(0) @binding(29) var<storage, read_write> rates: array<u32>;
+@group(0) @binding(30) var<uniform> uni: Uni;
 const VOCAB: u32 = 256u;
 fn lid(gid: vec3<u32>) -> u32 {
     return gid.x + gid.y * 4194240u;
+}
+// LAW (rate_of, L3): the layer's token rate is a BUILD constant (c and P are
+// fixed per engine) — the driver must never write `rates` during a pass.
+// rates[l] = layer l's token count for THIS build (uni.chunk on byte layers,
+// the patch rate G on patched layers); rates[uni.layers] carries the FULL-tier
+// patch rate G = chunk/P (the region-map constant, 0 on patch-off builds).
+fn rate_of(l: u32) -> u32 {
+    return rates[l];
+}
+fn patch_rate_full() -> u32 {
+    return uni.chunk / uni.patch_every;
+}
+fn k_patch_gfull() -> u32 {
+    return uni.chunk / uni.patch_every;
+}
+// ======== item-4 (patch) — slot-9..12 accessors + patch region helpers =====
+// Slot map on a PATCHED layer (stride-13, L5): [9]=w_patch (n×q) [10]=D
+// (n×2n) [11]=W_d (n×n) [12]=d_0 (1×n, R0 fp16 wire). `patch_d0_row` reads
+// the 1·n d_0 row's fp16 codes through the R0 dequant arm (the host's
+// crate::u::f16_to_f32 exactly).
+fn patch_patch_tid(l: u32) -> u32 { return layer_tid(l, 9u); }
+fn patch_d_tid(l: u32) -> u32 { return layer_tid(l, 10u); }
+fn patch_wd_tid(l: u32) -> u32 { return layer_tid(l, 11u); }
+fn patch_d0_tid(l: u32) -> u32 { return layer_tid(l, 12u); }
+fn patch_w_patch_at(l: u32, i: u32, r: u32) -> u32 {
+    let wp = patch_patch_tid(l);
+    return du(wp, D_SCRATCH_OFF) + i * uni.patch_q + r;
+}
+fn patch_d_at(l: u32, i: u32, j: u32) -> u32 {
+    let td = patch_d_tid(l);
+    return du(td, D_SCRATCH_OFF) + i * 2u * uni.n + j;
+}
+fn patch_w_d_at(l: u32, i: u32, j: u32) -> u32 {
+    let twd = patch_wd_tid(l);
+    return du(twd, D_SCRATCH_OFF) + i * uni.n + j;
+}
+fn patch_d0_row(l: u32, j: u32) -> f32 {
+    let t0 = patch_d0_tid(l);
+    let cols = du(t0, D_COLS);
+    return dequant_one(t0, 0u, min(j, cols - 1u));
+}
+// The per-byte GROUP map (the L1 walk-local group law over the CHUNK's byte
+// counter, the GPU's pooling universe = the chunk walk): byte j sits at
+// m_j = j / P + 1 with cnt_j = (j mod P) + 1; its SEAM-IN tier is
+// s_j = j / P (the completed groups before byte j's group seal). Integer /
+// and % by the build-constant P (uni[87] ≥ 1 on every dispatched build; the
+// patch kernels are never dispatched on patch-off builds).
+    // The per-byte GROUP map (the L1 walk-local group law over the CHUNK's byte
+    // counter, the GPU's pooling universe = the chunk walk): byte j sits at
+    // m_j = j / P + 1 with cnt_j = (j mod P) + 1; its SEAM-IN tier is
+    // s_j = j / P (the completed groups before byte j's group seal). Integer /
+    // and % by the build-constant P (uni[87] ≥ 1 on every dispatched build; the
+    // patch kernels are never dispatched on patch-off builds).
+fn patch_tier(j: u32) -> u32 { return j / uni.patch_every; }
+fn patch_grp(j: u32) -> u32 { return j / uni.patch_every + 1u; }
+fn patch_cnt(j: u32) -> u32 { return j % uni.patch_every + 1u; }
+// The patch staging region (ssd_ws, APPENDED after the swa region). The
+// helper's word count (uni[90]) and the base (uni[89]) are engine-build
+// constants — the shared Rust helper `patch_ws_words` is the single source
+// of truth (the helper's total covers the ladder + 5·c·n + 2·G·n; see
+// deep_engine.rs). Region map (base = uni.patch_ws, the LAW V's map):
+//   R0 = +0           skip copy of stream0 (c·n) — k_patch_skip; the
+//                     seam-in/seam-out reads and the dU walk's s0 reads.
+//   R1 = +c·n         D-input rows [2·c·n]: per byte j the 2n row at
+//                     R1 + j·2n (FIRST half = block1, SECOND half = block2
+//                     forward; dIn backward). BACKWARD: bwd_up overwrites
+//                     the 2n row with the Dᵀ-dIn staging (the dD cells'
+//                     read source).
+//   R2 = +3·c·n       x̂ rows (c·n) — forward: the D-projection output;
+//                     BACKWARD (the reuse law): dx̂.
+//   R3 = +4·c·n       pooled seam-in rows u_in — k_patch_pool (G_full·n).
+//   R4 = +(4·c+G)·n   seam dU patch-row grad rows (G_full·n).
+// (item-4 v5: the accessors are BARE word offsets — the wave-4 helper fns
+// ALREADY carried their region base, and several call sites added the
+// base AGAIN (the R0 double-add; the R2/R3/R4 double-adds); the v5 call
+// sites use the BARE fns everywhere.)
+fn patch_r1_bare(a: u32) -> u32 { return uni.chunk * uni.n + a; }                     // 2·c·n
+fn patch_r2_bare(a: u32) -> u32 { return 3u * uni.chunk * uni.n + a; }                // c·n
+fn patch_r3_bare(a: u32) -> u32 {
+    return 4u * uni.chunk * uni.n + a;                                                // G·n
+}
+fn patch_r4_bare(a: u32) -> u32 {
+    let gfull = patch_rate_full();
+    return (4u * uni.chunk + gfull) * uni.n + a;                                      // G·n
+}
+fn patch_r2_back(a: u32) -> u32 {
+    // R5 (v5): the BACKWARD dIn staging (2·c·n, after the SPARE ladder
+    // tier) — the fresh home of bwd_up's dIn words (the forward 2n in_f
+    // rows in R1 stay INTACT for the seam-grad cells).
+    return (5u * uni.chunk + 2u * patch_rate_full()) * uni.n + a;
+}
+// THE SPARE (the ladder tier, RIGHT after R4): the RECIPROCAL LADDER
+// (entries cnt = 2..=P at word cnt − 2: every 1/P and 1/cnt factor is a
+// precomputed u32-bit f32, bit-cast by the kernels' patch_lad; cnt = 1 is
+// the EXACT-IDENTITY arm) — then the X-SAVE tier (the per-THIS-tier patch-
+// rate x rows staged by k_patch_core, G·n) — then R5 (the BACKWARD dIn
+// staging, 2·c·n; patch_r2_back). Total == the helper
+// (5·c + 2·G + 2·c)·n = (7·c + 2·G)·n.
+fn patch_lad(cnt: u32) -> f32 {
+    // THE LADDER LAYOUT: entries cnt = 2..=P (the word cnt − 2); cnt = 1
+    // is the EXACT-IDENTITY arm (1/1 = 1.0 exactly — the mirror's 1/cnt
+    // multiply at cnt = 1 is the bitwise-equal sum × 1.0; the degenerate
+    // P == 1 build's cnt ≡ 1 rides the same arm).
+    if cnt <= 1u {
+        return 1.0;
+    }
+    let base = uni.patch_ws + (4u * uni.chunk + patch_rate_full()) * uni.n;
+    return bitcast<f32>(ssd_ws[base + cnt - 2u]);
+}
+fn patch_xs(a: u32) -> u32 {
+    // the per-tier X-SAVE (the patch-rate x rows the t-arm stages; the
+    // bwd_core's dW_patch reads them — the exact forward values, never a
+    // (h − t) re-derivation). THE LADDER is first (P−1 words), the X-SAVE
+    // rows follow (G·n), then R5 (the bwd/dIn staging — patch_r2_back).
+    let base = uni.patch_ws + (4u * uni.chunk + patch_rate_full()) * uni.n;
+    return base + uni.patch_every - 1u + a;
+}
+fn patch_b1(a: u32) -> u32 {
+    // the SEAM-OUT block1 STAGING (G·n words): the LAST patched layer's
+    // OUTPUT residual rows (u_out(m)) copied there by k_patch_stage_out
+    // AFTER the last tier's chain — a SEALED source (the k_patch_up z-add
+    // on the (t, L−1) rows can never clobber a byte's block1 read: the
+    // gather reads this STAGING region, disjoint from the z-add's writes).
+    // Layout: after the LADDER (P − 1) + the X-SAVE tier (G·n).
+    let base = uni.patch_ws + (4u * uni.chunk + patch_rate_full()) * uni.n;
+    return base + uni.patch_every - 1u + patch_rate_full() * uni.n + a;
 }
 const D_CODE_OFF: u32 = 0u;
 const D_ALPHA_OFF: u32 = 1u;
@@ -1867,8 +2012,12 @@ fn k_ssd_scan_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     // shared-scan pair: it feeds ONLY k_ssd_y's carry term (the h_state row-0
     // read). M, G and the per-head products are computed independently from
     // the per-head a_t cache; this kernel does not touch the workspace.
+    // item-4 (wave 4): the prefix product spans the LAYER's rate (uni.chunk on
+    // byte layers, the patch rate G on patched layers — one segment per
+    // group completion; the token-count knob L3).
     let t = lid(gid);
-    if t >= uni.chunk { return; }
+    let rt = rate_of(cur[10]);
+    if t >= rt { return; }
     let l = cur[10];
     scan_src[2u * t] = ssd_ws[ssd_a_at(t, l, 0u)];
     scan_src[2u * t + 1u] = 0.0;
@@ -1880,7 +2029,8 @@ fn k_ssd_scan_init(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn k_ssd_scan_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
-    if t >= uni.chunk { return; }
+    let rt = rate_of(cur[10]);
+    if t >= rt { return; }
     let d = cur[15];
     let idx = 2u * t;
     let a = scan_src[idx];
@@ -1900,23 +2050,34 @@ fn k_ssd_scan_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn k_ssd_scan_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = lid(gid);
-    if t >= uni.chunk { return; }
+    let l = cur[10];
+    let rt = rate_of(l);
+    if t >= rt { return; }
+    // item-4 (wave 4 FIX): the A_t staging is a per-DISPATCH c-word scratch
+    // (uni[48], the pre-wave law) — a tier's ≤ c prefix-product entries fit
+    // the region in place (rt ≤ c always); the per-layer-slice base the
+    // wave's first cut wrote COLLIDED with the a_t/B caches on mixed stacks
+    // (the SWA mirror test's 2.9e-4 l0 state dev — the staging wrote past
+    // the c-word scratch into the (t·L+l)-strided head caches).
     ssd_ws[uni.ssd_off_aa + t] = scan_src[2u * t];
 }
 
 @compute @workgroup_size(64)
 fn k_ssd_g(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
-    if lane >= uni.chunk * uni.chunk { return; }
-    let t = lane / uni.chunk;
-    let s = lane % uni.chunk;
-    if s > t { return; }
     let l = cur[10];
+    let rt = rate_of(l);
+    if lane >= rt * rt { return; }
+    let t = lane / rt;
+    let s = lane % rt;
+    if s > t { return; }
     var d: f32 = 0.0;
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
         d = d + ssd_ws[ssd_c_at(t, l, i)] * ssd_ws[ssd_b_at(s, l, i)];
     }
-    ssd_ws[uni.ssd_off_g + t * uni.chunk + s] = d;
+    // item-4 (wave 4): informational region, written RATE-PAIRED
+    // (t·rt + s; off-patch builds store the legacy t·chunk + s bits).
+    ssd_ws[uni.ssd_off_g + t * rt + s] = d;
 }
 
 @compute @workgroup_size(64)
@@ -1929,8 +2090,12 @@ fn k_ssd_state_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[10];
     // item-2 state row law: the S region of the [S, ring] row — stride is
     // p·n + 3·n, not p·n.
+    // item-4 (wave 4): the recurrence advances over the LAYER's rate (one
+    // segment per group completion at a patched layer; the k-1 chunk-slot
+    // law keeps every layer's committed word bit-identical).
     var s: f32 = h_state[ssd_h_at(l, i, j)];
-    for (var t: u32 = 0u; t < uni.chunk; t++) {
+    let rt = rate_of(l);
+    for (var t: u32 = 0u; t < rt; t++) {
         s = ssd_ws[ssd_a_at(t, l, i)] * s
             + ssd_ws[ssd_b_at(t, l, i)] * ssd_ws[ssd_x_at(t, l, j)];
         ssd_ws[ssd_s_at(t + 1u, l, i, j)] = s;
@@ -1965,10 +2130,11 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     // shared Gram staging survives (k_ssd_g, u[47]) as an informational
     // region only.
     let lane = lid(gid);
-    if lane >= uni.chunk * uni.n { return; }
+    let l = cur[10];
+    let rt = rate_of(l);
+    if lane >= rt * uni.n { return; }
     let t = lane / uni.n;
     let j = lane % uni.n;
-    let l = cur[10];
     var y: f32 = 0.0;
     for (var i: u32 = 0u; i < uni.ssd_p; i++) {
         var prod: f32 = 1.0;
@@ -1992,6 +2158,12 @@ fn k_ssd_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let ds = layer_tid(l, 7u);
     y = y + w[du(ds, D_SCRATCH_OFF) + j] * ssd_ws[ssd_x_at(t, l, j)];
+    // (the residual law UNCHANGED by item 4 on the ssd kernel: the up =
+    // (t, l+1) law is byte-and-patch ALIKE — at a patched layer the tier's
+    // residual (h+y) rides the up-row (t, l+1); the NEXT tier's core reads
+    // it and adds its core t IN PLACE there (the two-pair law); the byte
+    // decoder's (stream0+z)+y rides the same up-form — the wave-2 mirror's
+    // byte-2 probe law verbatim.)
     let up = acts[uni.off_a_in + act_off(t, l, j)] + y;
     acts[uni.off_a_cell + act_off(t, l, j)] = y;
     if l + 1u < uni.layers {
@@ -2013,13 +2185,18 @@ fn k_ssd_commit_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (the ring region below is rolled by k_ssd_ring_commit, which runs
     // right after this dispatch); the ring content comes from this chunk's
     // committed tokens via the k+T<3 roll formula.
+    // item-4 (wave 4, the commit-timing law): the commit reads the chunk-END
+    // S of the LAYER's rate (t = rate_of(l) − 1 on a patched layer — the
+    // segment that the backward's k-1 law then reads; off-patch this IS
+    // k_ssd_s_at(chunk−1+1) = chunk, the pre-wave bits).
     let lane = lid(gid);
     let pn = uni.ssd_p * uni.n;
     if lane >= pn { return; }
     let i = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
-    h_state[ssd_h_at(l, i, j)] = ssd_ws[ssd_s_at(uni.chunk, l, i, j)];
+    let rt = rate_of(l);
+    h_state[ssd_h_at(l, i, j)] = ssd_ws[ssd_s_at(rt, l, i, j)];
 }
 
 
@@ -2092,7 +2269,10 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
     // truncated-BPTT initial carry is 0 by the k_zero law).
     var carry: f32 = d_hstate[ssd_h_at(l, i, j)];
     var dD: f32 = ssd_ws[uni.ssd_off_dd + l * uni.n + j];
-    var t = uni.chunk;
+    // item-4 (wave 4): the backward walk descends the LAYER's rate (the
+    // k-1 chunk-slot law; off-patch rt == uni.chunk, the pre-wave bits).
+    let rt = rate_of(l);
+    var t = rt;
     loop {
         if t == 0u { break; }
         t = t - 1u;
@@ -2110,10 +2290,11 @@ fn k_ssd_bwd_ds_traj(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn k_ssd_bwd_rowsums(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
-    if lane >= uni.chunk * uni.ssd_p { return; }
+    let l = cur[10];
+    let rt = rate_of(l);
+    if lane >= rt * uni.ssd_p { return; }
     let t = lane / uni.ssd_p;
     let i = lane % uni.ssd_p;
-    let l = cur[10];
     let pn = uni.ssd_p * uni.n;
     var da_row: f32 = 0.0;
     var db: f32 = 0.0;
@@ -2182,8 +2363,11 @@ fn k_ssd_grad_dwa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[10];
     let ta = layer_tid(l, 3u);
     let ba = du(ta, D_SCRATCH_OFF) + i * uni.n;
+    // item-4 (wave 4): the per-lane descending walk spans the LAYER's rate
+    // (the k-1 chunk-slot law; off-patch rt == uni.chunk — pre-wave bits).
+    var rt2: u32 = rate_of(l);
     var acc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
+    var t2: u32 = rt2;
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -2208,8 +2392,9 @@ fn k_ssd_grad_dba(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = cur[10];
     let tba = layer_tid(l, 4u);
     let bbase = du(tba, D_SCRATCH_OFF) + i;
+    // item-4 (wave 4): the walk spans the LAYER's rate (the k-1 law).
     var acc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
+    var t2: u32 = rate_of(l);
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -2231,7 +2416,8 @@ fn k_ssd_bwd_gwbc(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bc = du(tc, D_SCRATCH_OFF) + i * uni.n;
     var accb: f32 = 0.0;
     var accc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
+    // item-4 (wave 4): the walk spans the LAYER's rate (the k-1 law).
+    var t2: u32 = rate_of(l);
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -2261,7 +2447,7 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = lane % uni.n;
         let bx = du(tx, D_SCRATCH_OFF) + r * uni.n + c;
         var acc: f32 = 0.0;
-        var t2: u32 = uni.chunk;
+        var t2: u32 = rate_of(l);
         loop {
             if t2 == 0u { break; }
             t2 = t2 - 1u;
@@ -2275,7 +2461,7 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = lane - uni.n * uni.n;
     let bb = du(bt, D_SCRATCH_OFF) + j;
     var acc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
+    var t2: u32 = rate_of(l);
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -2287,8 +2473,10 @@ fn k_ssd_bwd_proj_x(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
-    let cn = uni.chunk * uni.n;
     let l = cur[10];
+    // item-4 (wave 4, site 10): the per-(t, k) dX̃ walk runs at the LAYER's
+    // rate (off-patch rt == uni.chunk — the pre-wave lane bits).
+    let cn = rate_of(l) * uni.n;
     if lane < cn {
         let t = lane / uni.n;
         let k = lane % uni.n;
@@ -2330,7 +2518,10 @@ fn k_ssd_bwd_dx(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.x / 64u;
     let lane = gid.x % 64u;
-    if t >= uni.chunk { return; }
+    // item-4 (wave 4, site 11): the per-t rows this kernel walks run at the
+    // LAYER's rate (the driver dispatches rate_of(cur[10])·64 lanes —
+    // off-patch identical lane budgets).
+    if t >= rate_of(cur[10]) { return; }
     let l = cur[10];
     let inv = acts2[uni.off_a_inv + t * uni.layers + l];
     // norm_g moved to slot 6 on the stride-8 per-head map
@@ -2365,6 +2556,11 @@ fn k_ssd_bwd_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = acts[uni.off_a_in + act_off(t, l, j)];
         let dn = ssd_ws[ssd_dnormed_at(t, l, j)];
         let dx = inv * w[ng_base + j] * dn - inv3 * x / f32(uni.n) * ssum;
+        // item-4 (v5, stale-din fix): the select input is the RAW dy row (the
+        // ssd chain's dY stash) — NOT the ssd_din row, which still carries
+        // LAST CHUNK's gradients at every backward pass (k_zero scrubs h_state
+        // and the g[·] accumulator rows, never the per-(t,l) chain regions).
+        // off-patch builds are unaffected (the ssd chain's own select law).
         let dy = select(dacts[d_stream_at(l, j)], ssd_ws[ssd_dy_at(t, l, j)], uni.ssd_p != 0u);
         ssd_ws[ssd_din_at(t, l, j)] = dx + dy;
         j = j + 64u;
@@ -2376,13 +2572,20 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lane = lid(gid);
     if lane >= 2u * uni.n { return; }
     let l = cur[10];
+    // item-4 (wave 4, site 12): the three walks run at the NEXT-UP layer's
+    // rate: the (pre-bwd_norm) dD walk descends rate_of(l) itself; the two
+    // post-bwd_norm walks read k_ssd_din_at rows whose dispatch was
+    // rate_of(l) wide (the per-t d_in staging is EMPTY beyond the layer's
+    // rate — off-patch both are uni.chunk, the pre-wave bits).
+    let rt_pre = rate_of(l);
+    let rt_post = rate_of(l + 1u);
     if lane < uni.n {
         let j = lane;
         // norm_g moved to slot 6 on the stride-8 per-head map
         let ng = layer_tid(l, 6u);
         let ng_base = du(ng, D_SCRATCH_OFF) + j;
         var acc: f32 = 0.0;
-        var t2: u32 = uni.chunk;
+        var t2: u32 = rt_pre;
         loop {
             if t2 == 0u { break; }
             t2 = t2 - 1u;
@@ -2398,7 +2601,36 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let j = lane - uni.n;
     if l > 0u {
-        var t2: u32 = uni.chunk;
+        // item-4 (v5, THE UPPER COPY FIX): the copy law is per-KIND:
+        //   previous layer BYTE — copy as ALWAYS (the pre-wave bits — the
+        //   upper chain's source rows are that layer's up-rows verbatim).
+        //   previous layer PATCHED (never dispatched on a patch-off build —
+        //   rate_of(l−1) < uni.chunk ⟺ a pooled tier below) — the patch-tier
+        //   D-MAP: the copied rows are d(dy_src) at patch rate and pick up
+        //   the seam's pool-backward ×(1/P): d(dy_src(m)) = din(m) + R4(m)·
+        //   (1/P) — gnorm reads R4 (bwd_core's d-x row staging; the bwd_core
+        //   for layer l ran in the SAME run BEFORE this kernel — the engine's
+        //   v5 order), so ONE copy kernel carries the pool gradient.
+        var prev_ssd = uni.ssd_p != 0u;
+        if prev_ssd {
+            let rt_prev = rate_of(l - 1u);
+            prev_ssd = prev_ssd && rt_prev < uni.chunk;
+        }
+        if prev_ssd {
+            var t2: u32 = rt_post;
+            loop {
+                if t2 == 0u { break; }
+                t2 = t2 - 1u;
+                let pbase = uni.patch_ws
+                    + (4u * uni.chunk + patch_rate_full()) * uni.n
+                    + t2 * uni.n;
+                ssd_ws[ssd_dy_at(t2, l - 1u, j)]
+                    = ssd_ws[ssd_din_at(t2, l, j)]
+                    + ssd_ws[pbase + j] * patch_lad(uni.patch_every);
+            }
+            return;
+        }
+        var t2: u32 = rt_post;
         loop {
             if t2 == 0u { break; }
             t2 = t2 - 1u;
@@ -2408,7 +2640,7 @@ fn k_ssd_bwd_gnorm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let emb = misc[0];
     let base = du(emb, D_SCRATCH_OFF) + j * VOCAB;
-    var t2: u32 = uni.chunk;
+    var t2: u32 = rt_post;
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -2477,12 +2709,15 @@ fn k_ssd_ring_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     // rolls (r0,r1,r2) ← (r1,r2,x_t); composing T of those gives the
     // formula above). Below-global-0 zeros are automatic: h_state's ring
     // starts all-zero at construction and only ever appends real x's.
+    // item-4 (wave 4, L3.4): T is the LAYER's rate (the ring's chunk-local
+    // law: the conv ring rolls the TIER's rows at a pooled layer — rate-paired
+    // writes; off-patch T == uni.chunk, the pre-wave bits).
     let lane = lid(gid);
     if lane >= 3u * uni.n { return; }
     let k = lane / uni.n;
     let j = lane % uni.n;
     let l = cur[10];
-    let T = uni.chunk;
+    let T = rate_of(l);
     var nv: f32;
     if k + T < 3u {
         nv = h_state[ssd_ring_at(l, k + T, j)];
@@ -2510,8 +2745,12 @@ fn k_ssd_bwd_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tc = layer_tid(l, 8u);
     let cbase = du(tc, D_SCRATCH_OFF) + j * 4u;
     var acc: f32 = 0.0;
+    // item-4 (wave 4): at a POOLED layer the beyond-rate dX̃ rows read as 0
+    // (their normed-x acts rows are byte-rate, never conv sources); the
+    // walk bound climbs to the full c on byte layers.
+    let top = rate_of(l + 1u);
     for (var r: u32 = 0u; r < 4u; r++) {
-        if t + r < uni.chunk {
+        if t + r < top {
             acc = acc + w[cbase + r] * ssd_ws[ssd_xc_dxt_at(t + r, l, j)];
         }
     }
@@ -2535,7 +2774,9 @@ fn k_ssd_grad_wconv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tc = layer_tid(l, 8u);
     let cbase = du(tc, D_SCRATCH_OFF) + j * 4u;
     var acc: f32 = 0.0;
-    var t2: u32 = uni.chunk;
+    // item-4 (wave 4): the walk spans the LAYER's rate (beyond it the dX̃
+    // rows are beyond-rate, the truncated-BPTT law).
+    var t2: u32 = rate_of(l);
     loop {
         if t2 == 0u { break; }
         t2 = t2 - 1u;
@@ -3278,3 +3519,477 @@ fn k_swa_ring_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 // ====================== end of deep.wgsl (wave C, swa) =====================
 // ------------------------ end of deep.wgsl (wave B) ------------------------
+// =================== item-4 (patch) — wave-4 GPU kernels ===================
+// The seven patch kernels (L7): the two seams (pool-in k_patch_pool /
+// pool-out k_patch_up and their backward twins) + the per-tier core pair
+// (k_patch_core / k_patch_core_h — the race-free two-pair law). The op
+// order is the HOST MIRROR's (eval::deep_forward_patch_pos / the eval.rs
+// law block, wave 2) VERBATIM, bit-for-bit; sums ascend byte/tier order
+// exactly as the mirror's f32 accumulation; the seeded patch tensors ride
+// slots 9..12.
+// Reciprocal law: EVERY 1/P and 1/cnt factor is the HOST-UPLOADED ladder
+// word (the SPARE region — see patch_lad), a precomputed u32-bit f32 —
+// never a division, never an in-kernel 1.0/x lowering divergence.
+// TIER PHASES: a patched tier s ∈ [0, G) runs core(t) → core_h → the
+// 6-kernel ssd chain → the next core's dispatch sets the next rate
+// (b_rates reads rate_of(cur[10])); the HOST lane budgets are the FULL
+// tier constants while the kernels gate on rate_of(cur[10]).
+@compute @workgroup_size(64)
+fn k_patch_skip(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    if lane >= uni.chunk * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    // (the stream0 law): the stem's output residual row = the stem k_ssd_y's
+    // UP-WRITE (stream0 = embed + y0 = the layer-1 input rows) — NOT the
+    // layer-0 off_a_cell rows (thos are the stem's own Y rows; the
+    // residual-add law).
+    // item-4 (v5, R0-base fix): patch_r0_lane ALREADY carries the c·n base
+    // (uni.patch_ws + c·n) — the wave-4 code double-added the base: reads
+    // and writes landed at patch_ws + c·n + c·n + t·n + i (R1/D-input
+    // garbage). THE FIX: the R0 lanes are bare word offsets — patch_ws +
+    // t·n + i.
+    ssd_ws[uni.patch_ws + lane] = acts[uni.off_a_in + act_off(t, 1u, i)];
+}
+
+// --- k_patch_pool: G lanes (one lane per (m, n)) — the SEAM-IN pool ---------
+// Host op (the mirror's step 3): u_in(m) = (Σ ascending byte j of tier s)
+// stream0_j × (1.0 / P) — the f32 sum THEN the reciprocal MULTIPLY. At a
+// group seal, u_in(m) is also the byte m·P−1's block2 (the mirror's
+// "at a completion byte this is exactly the sealed u_in(m)" — the SAME
+// (sum, ×recip(P)) pair, bitwise).
+@compute @workgroup_size(64)
+fn k_patch_pool(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // lane = m·n + j; m = 0..G−1 (the FULL-tier patch rows)
+    let lane = lid(gid);
+    let gfull = k_patch_gfull();
+    if lane >= gfull * uni.n { return; }
+    let m = lane / uni.n;
+    let j = lane % uni.n;
+    let p = uni.patch_every;
+    // sum: ASCENDING byte order — byte t of tier s is byte (m·P + t)
+    // (the mirror's u_in_sum accumulation order); the reciprocal is the
+    // HOST-UPLOADED ladder entry (no division anywhere).
+    // item-4 (v5, R0-base fix): patch_r0_lane already carries the c·n base —
+    // the wave-4 call added (m·P + b)·n + j ON TOP of the lane fn's own
+    // offset, landing in R1 (D-input garbage). THE FIX: bare byte word
+    // (m·P + b)·n + j (the R0 lane map — the k_patch_skip convention).
+    var s: f32 = 0.0;
+    for (var b: u32 = 0u; b < p; b++) {
+        s = s + ssd_ws[uni.patch_ws + (m * p + b) * uni.n + j];
+    }
+    let recip_p = patch_lad(p);
+    // output: the R3 pooled rows; PLUS the SEAM-TWIN write into the tier-0
+    // patch-rate act words (the L3 law's x-pointer: layer 1's patch-rate
+    // residual stream IS the pooled rows — the off_a_in(m, 1) row words are
+    // OVERWRITTEN from the stream0 copies (the stem's k_ssd_y up-write); the
+    // stream0 copies live in R0 (the skip).
+    // item-4 (v5, R3-base fix): same double-add class on the R3 write — the
+    // bare offset (G·n base carried by the lane fn; bare = m·n + j).
+    ssd_ws[patch_r3_bare(m * uni.n + j)] = s * recip_p;
+    acts[uni.off_a_in + act_off(m, 1u, j)] = s * recip_p;
+}
+
+// --- k_patch_core: per patched layer (the T-ARM, G·n lanes) ---------------
+// THE TWO-PAIR LAW (the h-write race's lawful split — see the engine's
+// dispatch chain): the core's TWO arms are TWO dispatches —
+//   (1) k_patch_core (the T-ARM): t = (W_patch·x)[i] over q cols, written to
+//       the SPARE X-SAVE staging (per tier) — the x-reads (off_a_in(m, l))
+//       are READ-ONLY in this dispatch (nothing writes them) → no
+//       cross-lane write/read race; the bwd_core's dW_patch reads the
+//       staged x rows (the exact forward inputs).
+//   (2) k_patch_core_h (the H-ARM): h = off_a_in(m, l) + XSAVE(m)[i], written
+//       in place at off_a_in(m, l) — the dispatch's ONLY writes are the
+//       lane's own (m, i) slot → no race (the reads are of the lane's own
+//       row word + XSAVE).
+// THE X-POINTER (the residual-stream law): layer l's patch-rate INPUT rows
+// (the pooled seam rows at l == 1; the previous tier's k_ssd_y up-rows at
+// l ≥ 2) live at acts[off_a_in + act_off(m, l)] — the h-add goes IN PLACE
+// at the SAME (m, l) row (the residual-add law: the add lands ON ITS OWN
+// INPUT ROW — the byte-2 probe lesson; the next tier's k_ssd_y up-write
+// advances the stream to (m, l+1)). The two-pair split keeps the race
+// absent (the t-arm's x-reads run in a COMPLETE dispatch before the
+// h-arm's own-lane in-place write).
+@compute @workgroup_size(64)
+fn k_patch_core(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    let rt = rate_of(cur[10]);
+    if lane >= rt * uni.n { return; }
+    let m = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[10];
+    var acc: f32 = 0.0;
+    for (var r: u32 = 0u; r < uni.patch_q; r++) {
+        acc = acc + w[patch_w_patch_at(l, i, r)]
+            * acts[uni.off_a_in + act_off(m, l, r)];
+    }
+    ssd_ws[patch_xs(m * uni.n + i)] = acc;
+}
+
+// --- k_patch_core_h: per patched layer (the H-ARM, G·n lanes) -------------
+// h = off_a_in(m, l) + XSAVE(m)[i] (the L3 core residual FIRST — h is the
+// ssd chain's input row); written IN PLACE to off_a_in(m, l). RACE-FREE
+// (the only writes are the lane's own (m, i) word; the reads are the same
+// word (the lane's own row) + XSAVE (read-only); the t-arm's x-reads ran
+// in a separate serialized dispatch). Dispatched IMMEDIATELY after
+// k_patch_core (the two-pair law).
+@compute @workgroup_size(64)
+fn k_patch_core_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    let rt = rate_of(cur[10]);
+    if lane >= rt * uni.n { return; }
+    let m = lane / uni.n;
+    let i = lane % uni.n;
+    let l = cur[10];
+    let x = acts[uni.off_a_in + act_off(m, l, i)];
+    let t = ssd_ws[patch_xs(m * uni.n + i)];
+    acts[uni.off_a_in + act_off(m, l, i)] = x + t;
+}
+
+// --- k_patch_up: c lanes — the SEAM-OUT (one fused lane per byte) ----------
+// Host op order VERBATIM per byte j:
+//   block1 = u_out(tier − 1) (the CAUSALITY law): the ZERO arm when
+//             tier == 0 (u_0 ≡ 0, the L1 zero arm — never a stored row);
+//             else the LAST PATCHED layer's OUTPUT residual row of the
+//             PREVIOUS COMPLETE group — acts[off_a_in(t, L−1)] (the patched
+//             chain's k_ssd_y up-write: the residual stream the seam reads;
+//             the SAME row word this kernel then adds z to — the same-lane
+//             read-then-write, race-free). NEVER the byte's own group's row
+//             (the L1 v4 law).
+//   block2 = R1's second half — the pooled-row copy (the seal-byte law:
+//             at the seal byte this IS the sealed u_in(m) — the SAME
+//             (sum, ×1/P) bits; the staging rows' R0 reads ride the bits).
+//   x̂[i]   = d_0[i] + Σ_r D[i][r]·in[r]  (ascending r; R2 word stored),
+//   z[i]   = Σ_r W_d[i][r]·x̂[r]        (ascending r),
+//   d_in[j][i] = acts[off_a_in(j, L−1)] + z[i]  (the decoder's kept row +
+//             the seam: the wave-2 mirror's "the residual add lands ON ITS
+//             OWN INPUT ROW" — the y-add rides this row via the chain's own
+//             residual add).
+@compute @workgroup_size(64)
+fn k_patch_up(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let j = lid(gid);
+    if j >= uni.chunk { return; }
+    let n = uni.n;
+    let tier = patch_tier(j);
+    let seam_l = uni.layers - 2u;
+    // block1 (the CAUSALITY LAW, v4): u_out(tier − 1) from the B1 STAGING
+    // (the k_patch_stage_out copy of the last patched layer's residual rows
+    // — SEALED before the seam runs; the ZERO arm at tier 0).
+    let in1 = uni.patch_ws + uni.chunk * n + j * 2u * n;
+    for (var i = 0u; i < n; i++) {
+        var b1: f32 = 0.0;
+        if tier != 0u {
+            b1 = ssd_ws[patch_b1((tier - 1u) * n + i)];
+        }
+        ssd_ws[in1 + i] = b1;
+    }
+    // block2 = u_curr(j) = the running prefix mean over the byte's OWN group
+    // (bytes ≤ j ONLY): the EXACT pinned form (the ascending sum × the
+    // reciprocal bit) — Σ_{b = 0..cnt−1} R0[(tier·P + b)·n + i] × (1/cnt).
+    // (At the seal byte cnt == P this IS the pooled row — the SAME
+    // (sum, ×1/P) bits, the mirror's "at a completion byte this is exactly
+    // the sealed u_in(m)".)
+    let in1b = in1 + n;
+    let cnt = (j - tier * uni.patch_every) + 1u;
+    let lad = patch_lad(cnt);
+    for (var i = 0u; i < n; i++) {
+        var s2: f32 = 0.0;
+        for (var b: u32 = 0u; b < cnt; b++) {
+            s2 = s2 + ssd_ws[uni.patch_ws + (tier * uni.patch_every + b) * n + i];
+        }
+        ssd_ws[in1b + i] = s2 * lad;
+    }
+    // x̂ = D·in + d_0 (the R0 fp16 d_0 read exactly; ascending r).
+    for (var i: u32 = 0u; i < n; i++) {
+        var xh: f32 = patch_d0_row(seam_l, i);
+        for (var r: u32 = 0u; r < 2u * n; r++) {
+            xh = xh + w[patch_d_at(seam_l, i, r)] * ssd_ws[in1 + r];
+        }
+        ssd_ws[patch_r2_bare(j * n + i)] = xh;
+    }
+    // z = W_d·x̂ (ascending r) + the SKIP: d_in = stream0_j (the R0 skip —
+    // the decoder's (j, L−1) input rows are never pre-seated by another
+    // kernel; the R0 copy IS the stream0 value the U-Net skip re-enters)
+    // + z. WRITE the decoder's off_a_in row (the chain's input rows are
+    // byte-rate — the u rows the chain's machinery consumes at the
+    // decoder's k_scan_norm).
+    for (var i: u32 = 0u; i < n; i++) {
+        var zacc: f32 = 0.0;
+        for (var r: u32 = 0u; r < n; r++) {
+            zacc = zacc + w[patch_w_d_at(seam_l, i, r)]
+                * ssd_ws[patch_r2_bare(j * n + r)];
+        }
+        let kept = ssd_ws[uni.patch_ws + j * n + i];
+        acts[uni.off_a_in + act_off(j, uni.layers - 1u, i)] = kept + zacc;
+    }
+}
+
+// --- k_patch_stage_out: G lanes — the u_out STAGING copy -------------------
+// The last patched layer's OUTPUT residual rows (the k_ssd_y UP-ROWS at
+// (t, L−1)) copied INTO the B1 staging (a SEALED source: the seam's byte
+// rows (t, L−1) are later OVERWRITTEN by the z-add (the stream0+z values);
+// the block1 gather must read the PRE-seam rows). Race-free by the
+// dispatch boundary (the staging copy runs BEFORE the seam's z-adds).
+@compute @workgroup_size(64)
+fn k_patch_stage_out(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    let gfull = k_patch_gfull();
+    if lane >= gfull * uni.n { return; }
+    let t = lane / uni.n;
+    let i = lane % uni.n;
+    ssd_ws[patch_b1(lane)] =
+        acts[uni.off_a_in + act_off(t, uni.layers - 1u, i)];
+}
+
+// --- k_patch_bwd_up: c lanes — the SEAM-OUT BACKWARD -----------------------
+// Host op order VERBATIM per byte j (the decoder chain's backward has
+// produced the decoder's dY on its per-t input-row region ssd_din_at):
+//   dz[i] = ssd_ws[ssd_din_at(j, L−1, i)]   (the decoder's dY = the
+//             mirror's dz; the chain's dx term already rides it),
+//   dx̂[i] = Σ_r W_d[r][i]·dz[r]             (W_d's TRANSPOSE, ascending r),
+//             staged in R2 (overwriting the forward x̂ — the mirror's
+//             [dx̂ → x̂] backward-reuse law; dW_d's x̂ reads ride the
+//             SECOND-half [in words] staging in the kernel pairs).
+//   dIn[r] = Σ_i D[i][r]·dx̂[i]             (D's TRANSPOSE, the 2n word),
+//             staged in R1's SECOND half (dIn; the per-byte dD/dW_d/d_d0
+//             grads ride the per-(i, r) lanes below — the k_swa_grad_wq
+//             per-lane Σ_j pattern, byte j = this lane's byte).
+// NOTE (the byte j lane's dW_d cell): one lane (j, i) adds its OWN byte's
+// contribution; the final gradient needs the cell's Σ over ALL bytes —
+// the k_swa_grad_wq pattern walks j INSIDE the lane. HERE the byte j lane
+// stages per-byte cells (R1/R4 rows) — the per-(i, r) grad lanes walk
+// Σ_j in k_patch_bwd_pool? NO — the (i, r)-cell lanes CANNOT walk Σ_j
+// there (the bwd_pool kernel's lane map is c·n). LAW: the seam grads are
+// written by PER-BYTE lanes into g DIRECTLY (one = per byte — the
+// k_ssd_bwd_grads per-T pattern: k_decode's g rows are per-lane assigned,
+// the grad-accumulator kernels walk Σ per (row, col) lane). The seam
+// grads are Σ_j — so the (i, r) CELL lanes walk Σ_j in a SECOND seam
+// kernel (k_patch_bwd_up's arm (b), the per-(i, r) pairs: k_patch_bwd_pool
+// is the SEAM-IN fan + the (i, r) seam-grad arms). The engine dispatches
+// k_patch_bwd_pool AFTER k_patch_bwd_up (the byte-lane staging of R1's
+// dIn rows is COMPLETE when the (i, r) lanes read them).
+@compute @workgroup_size(64)
+fn k_patch_bwd_up(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // PER-BYTE lane j: dz → dx̂ (R2) → dIn (R1 SECOND HALF 2n row) — the
+    // dU stage the bwd_pool fan consumes. (The (i, r) cell-grad arms are
+    // k_patch_bwd_pool's SECOND arm — see there.)
+    let j = lid(gid);
+    if j >= uni.chunk { return; }
+    let n = uni.n;
+    let seam_l = uni.layers - 2u;
+    let l_dec = uni.layers - 1u;
+    // dx̂ = W_dᵀ·dz (ascending r; overwriting the forward x̂ in R2).
+    for (var i: u32 = 0u; i < n; i++) {
+        var dxh_i: f32 = 0.0;
+        for (var r: u32 = 0u; r < n; r++) {
+            dxh_i = dxh_i + w[patch_w_d_at(seam_l, r, i)]
+                * ssd_ws[ssd_din_at(j, l_dec, r)];
+        }
+        ssd_ws[patch_r2_bare(j * n + i)] = dxh_i;
+    }
+    // dIn = Dᵀ·dx̂ (the 2n word, ascending r) — item-4 (v5, the R5
+    // REDIRECT): the fresh BACKWARD staging tier patch_r2_back (2·c·n) —
+    // the forward 2n in_f rows in R1 stay INTACT (the seam-grad cells
+    // and the fan arms read the FORWARD values; the wave-4 code
+    // OVERWROTE them in R1 and derived block2 garbage in the dW_d cells).
+    let in1 = uni.patch_ws + (5u * uni.chunk + 2u * patch_rate_full()) * uni.n
+        + j * 2u * n;
+    for (var r: u32 = 0u; r < 2u * n; r++) {
+        var dacc: f32 = 0.0;
+        for (var i: u32 = 0u; i < n; i++) {
+            dacc = dacc + w[patch_d_at(seam_l, i, r)]
+                * ssd_ws[patch_r2_bare(j * n + i)];
+        }
+        ssd_ws[in1 + r] = dacc;
+    }
+}
+
+// --- k_patch_bwd_core: per patched layer — dW_patch + d-x rows -------------
+// Host op order VERBATIM per patched layer l (the v5 SOURCE LAW: this kernel
+// runs AFTER k_ssd_bwd_norm — the engine's v5 order — and its ds rows are
+// the RAW ssd_dy rows (ssd_dy_at(m, l)) — bwd_norm's select INPUT: the d(h)
+// rows WITHOUT the conv-dx term (the conv maps x̃, a DIFFERENT tensor; its
+// dX̃ chain carries NO patch-core gradient — the wave-4 code read the
+// ssd_din rows (dy + conv-dx = LAST-CHUNK STALE at dispatch time: bwd_norm
+// runs after the old insertion point) — BOTH defects fixed here).
+//   dW_patch[i][r] = Σ_m ds[m][i]·x_row(m)[r]   (n·q cell lanes walking
+//             Σ_m ASCENDING — the k_swa_grad_wq per-lane walk pattern; the
+//             x rows = the SPARE XSAVE rows of THIS tier (the exact
+//             forward patch-rate inputs — the k_patch_core t-arm's staging;
+//             no (h − t) re-derivation, no read of the overwritten offs)),
+//   d_x(m)[i] = ds[m][i] + Σ_r W_patch[r][i]·ds[m][r]  (per (m, i) lanes;
+//             the residual straight-through FIRST (the ds add), then the
+//             transposed core (ascending r)) — staged into R4 (the d-U rows)
+//             and routed to the NEXT tier's dy rows by k_ssd_bwd_gnorm's
+//             copy-with-R4-add (the v5 R4 fan law: patch-rate d-u rows NEVER
+//             re-pool mid-chain — the mirror law).
+@compute @workgroup_size(64)
+fn k_patch_bwd_core(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    let rt = rate_of(cur[10]);
+    let l = cur[10];
+    // arm (a): lanes 0..n·q — the dW_patch cells.
+    if lane < uni.n * uni.patch_q {
+        let i = lane / uni.patch_q;
+        let r = lane % uni.patch_q;
+        let wp = patch_patch_tid(l);
+        let bw = du(wp, D_SCRATCH_OFF) + i * uni.patch_q + r;
+        var acc: f32 = 0.0;
+        for (var m: u32 = 0u; m < rt; m++) {
+            acc = acc + ssd_ws[ssd_dy_at(m, l, i)]
+                * ssd_ws[patch_xs(m * uni.n + r)];
+        }
+        g[bw] = acc;
+        return;
+    }
+    // arm (b): lanes n·q..n·q+G·n — the d-x rows (the straight-through +
+    // transposed core; ascending r) — staged into R4 (the d-U rows: layer 1's
+    // rows are the bwd_pool fan's read; the deeper tiers' rows are routed to
+    // the next tier's dy stash by the gnorm copy's R4 add).
+    let lane2 = lane - uni.n * uni.patch_q;
+    if lane2 >= rt * uni.n { return; }
+    let m = lane2 / uni.n;
+    let i = lane2 % uni.n;
+    var dxi: f32 = ssd_ws[ssd_dy_at(m, l, i)];
+    for (var r: u32 = 0u; r < uni.patch_q; r++) {
+        dxi = dxi + w[patch_w_patch_at(l, r, i)]
+            * ssd_ws[ssd_dy_at(m, l, r)];
+    }
+    ssd_ws[patch_r4_bare(m * uni.n + i)] = dxi;
+}
+
+// --- k_patch_bwd_pool: the seam-in backward — c·n fan lanes + seam grads ---
+// Host op order VERBATIM (the L4 seam-in backward), TWO ARM FAMILIES in one
+// dispatch by the lane map:
+//   lanes 0..c·n — THE FANS (per element (i, j)):
+//     (a) tier arm (dU(u_in(t)) rows = R4 — layer 1's d-x rows):
+//             += R4[(i/P)·n + j] · recip_P   (the ×(1.0/P) MULTIPLY, the
+//             mirror's seam-in fan; ASCENDING member order within each
+//             accumulator term — lane (i, j) is exactly ONE (row, element)
+//             pair, no reassociation anywhere),
+//     (b) decode arm: += R1_second[(2n−n+r)][j] · recip_cnt[(j mod P) + 1]
+//             (the mirror's u_curr Jacobian, cnt = the prefix count),
+//     and (c) the DUAL WRITE: the seed path ssd_ws[ssd_dy_at(i, 0, j)] =
+//             acc (layer 0's backward chain reads EXACTLY this — the select
+//             law; aux's copy is read (i) by k_ssd_seed_dy (dead rows —
+//             harmless) and (ii) as the DECODER's seed (kept intact for
+//             test-1b's R4 readback) — the mirror's d(stream0) rows have
+//             NO other GPU reader (layer 0's conv x̃ rows are the conv's own
+//             normed-x staging, NOT the stream0 rows)).
+//   lanes c·n .. c·n+n² — the dW_d seam cells (i, r): Σ_j-over-bytes walk
+//         (dz = ssd_din_at(j, L−1, i); x̂ = the FORWARD x̂ recomputed exactly:
+//         d_0 + D·[block1 | reblock2], reblock2 = block1's (sum, ×1/P) bits
+//         − s0[j] — all read-only regions at this point).
+//   lanes c·n+n² .. c·n+3n² — the dD seam cells (i, r): Σ_j dx̂_F·in_f.
+//   lanes c·n+3n² .. c·n+3n²+n — the d_d0 lanes (i): Σ_j dx̂_F[j][i].
+@compute @workgroup_size(64)
+fn k_patch_bwd_pool(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lane = lid(gid);
+    let n = uni.n;
+    let cn = uni.chunk * n;
+    if lane < cn {
+        let i = lane / n;
+        let j = lane % n;
+        let cnt = patch_cnt(i);
+        var acc: f32 = 0.0;
+        // item-4 (v5, R4-base fix): bare offset — the wave-4 code
+        // double-added the R4 base (reads landed past R4).
+        acc = acc + ssd_ws[patch_r4_bare((i / uni.patch_every) * n + j)]
+            * patch_lad(uni.patch_every);
+        // (b) THE U_CURR JACOBIAN (v5, the member-walk fix): d(u_curr(j))/d
+        // s0(i) = (i in j's group AND i ≤ j) ? 1/cnt(j) : 0 — a walk over the
+        // group's members ≤ j, NOT a diagonal. dIn's second half (the 2n
+        // dIn stage, row j) carries the u_curr-row gradient of EVERY byte j'
+        // ≥ i in the group; each accumulates with its own 1/cnt(j').
+        var dacc: f32 = 0.0;
+        for (var b: u32 = 0u; b < cnt; b++) {
+            let i2 = (i / uni.patch_every) * uni.patch_every + b;
+            dacc = dacc
+                + ssd_ws[uni.patch_ws + uni.chunk * n + i2 * 2u * n + n + j]
+                    * patch_lad(cnt - b);
+        }
+        acc = acc + dacc;
+        // (c) the DUAL WRITE: layer 0's backward seed (the select reads
+        // ssd_dy_at) + the decoder-seed aux row (the R4 readback source:
+        // the mirror's d(stream0) rows carry BOTH the seam-in fan and the
+        // seam-out decode arm).
+        ssd_ws[ssd_dy_at(i, 0u, j)] = acc;
+        aux[i * n + j] = acc;
+        return;
+    }
+    let seam_l = uni.layers - 2u;
+    let l_dec = uni.layers - 1u;
+    // The seam cell grades: per cell (i, r) lanes walking the Σ_j byte
+    // loop (the k_swa_grad_wq pattern; the forward rows are recomputed
+    // EXACTLY in the host op order — the R0 skip (s0), the R1 first-half
+    // block1, the re-derived block2).
+    let lane2 = lane - cn;
+    if lane2 < uni.n * uni.n {
+        // dW_d[i][r] = Σ_j dz[j][i]·x̂_F[j][r]
+        let i = lane2 / uni.n;
+        let r = lane2 % uni.n;
+        let twd = patch_wd_tid(seam_l);
+        let bw = du(twd, D_SCRATCH_OFF) + i * n + r;
+        var acc: f32 = 0.0;
+        for (var j: u32 = 0u; j < uni.chunk; j++) {
+            let dz = ssd_ws[ssd_din_at(j, l_dec, i)];
+            // x̂_F[j][r] = d_0[r] + Σ_r' D[r][r']·in_f[r'] (the exact
+            // forward op order; in_f = [block1 | block2]).
+            // item-4 (v5, FORWARD-VALUE STAGING fix): both blocks are READ
+            // (bwd_up OVERWROTE dIn on top of the 2n stage in-place — the
+            // wave-4 code derived block2 by an ALGEBRAIC REWRITE
+            // (R1[j][n+r]·(1/P) − R0[j][r]), which equals full-mean − self,
+            // NOT the prefix mean, and read the OVERWRITTEN stage anyway).
+            // The bwd-up's dIn write is REDIRECTED to a fresh R2 tier
+            // (patch_r2_back): the forward in_f rows STAY INTACT in R1 —
+            // the exact forward values read directly.
+            var xh: f32 = patch_d0_row(seam_l, r);
+            for (var r2: u32 = 0u; r2 < 2u * n; r2++) {
+                let inv = ssd_ws[uni.patch_ws + uni.chunk * n + j * 2u * n + r2];
+                xh = xh + w[patch_d_at(seam_l, r, r2)] * inv;
+            }
+            acc = acc + dz * xh;
+        }
+        g[bw] = acc;
+        return;
+    }
+    let lane3 = lane2 - uni.n * uni.n;
+    if lane3 < 2u * uni.n * uni.n {
+        // dD[r][r2] = Σ_j dx̂_F[j][r]·in_f[j][r2]  (dx̂_F = W_dᵀ·dz — the
+        // v5 STAGED value: patch_r2_back's dx̂ rows — the R2 forward x̂ was
+        // OVERWRITTEN at this point (bwd_up's reuse).
+        let i = lane3 / (2u * n);
+        let r2 = lane3 % (2u * n);
+        let td = patch_d_tid(seam_l);
+        let bd = du(td, D_SCRATCH_OFF) + i * 2u * n + r2;
+        var acc: f32 = 0.0;
+        for (var j: u32 = 0u; j < uni.chunk; j++) {
+            var dxh: f32 = 0.0;
+            for (var r: u32 = 0u; r < n; r++) {
+                dxh = dxh + w[patch_w_d_at(seam_l, r, i)]
+                    * ssd_ws[patch_r2_back(j * n + r)];
+            }
+            let inv = ssd_ws[uni.patch_ws + uni.chunk * n + j * 2u * n + r2];
+            acc = acc + dxh * inv;
+        }
+        g[bd] = acc;
+        return;
+    }
+    let i = lane3 - 2u * uni.n * uni.n;
+    if i >= uni.n { return; }
+    // d_d0[i] = Σ_j dx̂_F[j][i] (the v5 STAGED dx̂ — patch_r2_back)
+    let td0 = patch_d0_tid(seam_l);
+    let b0 = du(td0, D_SCRATCH_OFF) + i;
+    var acc: f32 = 0.0;
+    for (var j: u32 = 0u; j < uni.chunk; j++) {
+        var dxh: f32 = 0.0;
+        for (var r: u32 = 0u; r < n; r++) {
+            dxh = dxh + w[patch_w_d_at(seam_l, r, i)]
+                * ssd_ws[patch_r2_back(j * n + r)];
+        }
+        acc = acc + dxh;
+    }
+    g[b0] = acc;
+}
+// ================== item-4 (patch) — end of the wave-4 kernels =============
+// --------------------------- end of deep.wgsl ------------------------------
