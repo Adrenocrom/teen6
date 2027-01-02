@@ -551,6 +551,22 @@ fn cmd_train(argv: &Argv) -> Result<i32, i32> {
     if deep.swa_every == 0 {
         deep.swa_window = 0;
     }
+    // ROUND-5 GQA head-group law in BOTH flag orders: the geometry gate in
+    // the --hidden block reads deep.swa_every before --swa-every is parsed,
+    // so an order like --hidden 320 --swa-every 2 skips it; this arm
+    // re-checks the SAME law (h_q % h_kv != 0 via model::swa_geom — the
+    // first broken width is n = 320: d 64, h_kv 2, h_q 5) after all parses,
+    // reusing the block gate's message verbatim.
+    if deep.swa_every != 0 && cfg.hidden % 64 == 0 && cfg.hidden / 64 >= 4 {
+        let (dd, h_kv, h_q) = crate::model::swa_geom(cfg.hidden);
+        if h_q % h_kv != 0 {
+            eprintln!(
+                "--swa-every with --hidden {}: the derived GQA geometry (d {}, h_kv {}, h_q {}) has h_q % h_kv != 0 (head-group integrity: the query->key-head map kvh = h/(h_q/h_kv) of eval::swa_block_step and the WGSL kernels does not cover every query head); refuse — no lawful h_kv exists for h_q {} under the h_kv ≤ 2 law (swa_hkv_for)",
+                cfg.hidden, dd, h_kv, h_q, h_q
+            );
+            return Err(1);
+        }
+    }
     // item-4 (patch): the final consistency checks — placed AFTER all parses
     // (the law's "simplest is a final exclusivity/consistency check": both
     // orders of --layers/--patch-every, --hidden/--patch-every and

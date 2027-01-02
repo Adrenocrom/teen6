@@ -132,8 +132,9 @@ pub fn build_layout(p: &DeepParams) -> DeepLayout {
             // order) — on NON-swa layers of a mixed stack verbatim. On SWA
             // layers: [0..3] = 0×0 w_ssd_? placeholders, [4] = 0×0 b_ssd_a,
             // [5] = b (REAL), [6] = norm_g (REAL), [7] = 0×0 d_skip,
-            // [8] = 0×0 w_conv, [9..12] = the REAL zero-init R0
-            //   w_swa_q/k/v/o tensors.
+            // [8] = 0×0 w_conv, [9..12] = the REAL SEEDED R0
+            //   (seed_tensor_fresh — the zero-init readout lock was the wave-C
+            // defect) w_swa_q/k/v/o tensors.
             // 0×0 placeholders are LANE-NEUTRAL (push_tensor advances
             // codes/alpha/scratch by rows·cols = 0), so the lane universe
             // still EQUALS the deep_param_count_ssd_sw law (the resume-
@@ -633,7 +634,7 @@ pub fn pack_params(
                 );
             }
             if crate::model::deep_is_swa_layer(p, l) {
-                // SWA layer: pack the four zero-init R0 tensors into slots
+                // SWA layer: pack the four SEEDED R0 tensors into slots
                 // 9..12; slots 0..5 (0×0 placeholders) contribute nothing.
                 pack_tensor_into(&blk.w_swa_q, &layout.tensors[ids[9]], &mut codes, &mut alpha);
                 pack_tensor_into(&blk.w_swa_k, &layout.tensors[ids[10]], &mut codes, &mut alpha);

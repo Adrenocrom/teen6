@@ -1,3 +1,77 @@
+# teen6 code review — round 6 (2027-01-02, item-4 byte-patching completion wave)
+
+## Scope & method
+
+Completion of memo item 4 (byte-patching) after the session that stopped mid-step-4 and a
+work-tree cleanup (git commit "remove", 2027-01-01) that deleted the git-tracked test suite.
+Order of operations: (1) source-side verification of waves 1–4 — all 9 `k_patch_*` kernels
+defined AND registered (deep.wgsl ↔ deep_engine.rs:148–156), forward dispatch order
+seam-out (`k_patch_stage_out`→`k_patch_up`) → per-patched-tier core pair
+(`k_patch_core`/`k_patch_core_h`) → ssd chain, seam-in (`k_patch_skip`→`k_patch_pool`)
+after layer 0, backward twins at the mirrored sites; uniforms 87–90 filled;
+`patch_ws_words` shared by engine allocation, driver pregate and the uni fill; host mirror
+`deep_forward_patch_pos` reads w_patch/D/W_d/d_0; savefile/pack wire-up (stride 13) real;
+staging refusal "pending wave 4" fully removed. (2) Recovery of the deleted tracked suite
+from the last pushed mamba2 tip `0f9c95ef` via the GitHub blob API (5 files, 43 tests;
+local loose-object SHA-1 presence verified for every blob; transport repairs + two
+API-drift adaptations logged in the recovery report). (3) Rebuild of the UNRECOVERABLE
+(untracked) wave tests: item-4 patch kit + round-5 SWA pins, all numbers re-derived from
+source. (4) Repair of the two defects the new pins exposed.
+
+## Findings → closed
+
+- **D1 [MAJOR, repaired]** Round-5 GQA head-group refusal was unreachable: `--hidden` parses
+  before `--swa-every` (cli.rs fixed block order) and `deep_pregate` never carries the arm —
+  `--hidden 320 --swa-every 2 --ssd` trained to completion on h_q%h_kv = 5%2. Repair: 14-line
+  post-parse consistency arm in cli.rs (after the swa-window collapse), reusing the block
+  gate's message verbatim; fires exactly when swa on AND `swa_geom` yields h_q%h_kv ≠ 0.
+  Both flag orders verified by real CLI runs (ZZ probe): exit 1, byte-identical stderr in
+  both orders; trap-census of 14 lawful widths shows no newly-tripped geometry; real train
+  at lawful hidden 256 still exits 0. Note: cli.rs:391's comment promises the deep_pregate
+  covers this order — it does not; the comment remains aspirational (doc-nit, open).
+- **D2 [MINOR, repaired]** deep_driver.rs:380 refusal message misstated the patch workspace
+  term as `6·c·n + 2·G·n`; the shared helper law is `7·c·n + 2·G·n` (5cn fresh-dIn staging +
+  2gn + 2cn, pinned by `patch_ws_words_floor_and_zero_laws` at 8 shapes). One-character
+  message fix; arithmetic untouched.
+- **D3 [DOC, repaired]** deep_pack.rs still described the SWA tensors as "zero-init R0"
+  post-round-5 seeding repair (2 comment sites); now say SEEDED (seed_tensor_fresh).
+- **Recovery-era drift**: the stale `ssd_pack_layout_roundtrip_stride9` pin was re-pinned to
+  the stride-13 law (`ssd_pack_layout_roundtrip_stride13`) WITHOUT weakening anything — all
+  unpack-roundtrip asserts adapted, new arms pin plain-ssd slots 9..12 as 0×0 lane-neutral
+  placeholders and patched-layer slots 9..12 REAL with the patched-lane sum 2544 = 3·848.
+
+## Verification state (end of wave)
+
+- Suite: **56 passed / 0 failed / 0 ignored, twice consecutively** (laws 21, deep_host 9,
+  gpu_deep 8 on radv [patch GPU-vs-host mirror ≤1e-6 committed-S parity at η=1e-30; patched
+  train determinism bit-identical], cli_swa 6 incl. the un-ignored GQA defect pin,
+  gen_cli 5, gen_sampling 7). Build clean in dev + test profiles.
+- New pins of record: item-4 param law P_patch(16,5,4,P=2) = 13828 (+ delegate verbatim
+  law), patch_ws_words floor/zero laws, patch seeded-init draw law (832 = 3.25n² per
+  patched layer; patch-off stream bit-identity) + SWA twin (off−swa = 640·GOLDEN),
+  s28 8-word header law + patched roundtrip + refusals, patch CLI refusal table
+  (range/ssd/scan/swa/layers/even/chunk≥P all exit-1 with stable substrings), patched-train
+  smoke roundtrip (param 12416 = 10720 + 2·848 on the wire), host SWA backward
+  hand-derivation pin, SWA trained-vs-frozen GPU twin (frozen within ≤2 fp16 lattice steps,
+  trained >2, CE gap >1e-3). Item-4 went from zero coverage to 10+ dedicated pins.
+- Honest note on recovery provenance: the five tracked test files were materialized from
+  the blob API + plaintext cross-checks — semantics/expected-values are verified, the
+  written bytes are a faithful reconstruction (transport reflow), not a byte-exact restore.
+
+## Open items (for later rounds)
+
+- cli.rs doc-nit: the "--hidden block is re-checked by the deep_pregate" comment is not
+  implemented (D1 chose the CLI-layer arm); either implement the pregate arm or reword.
+- The untracked wave-1 test files of the lost session (cli_patch-era 64/64 suite, incl. the
+  original `patch_seeded_init_draw_law` template) were never committed and remain lost;
+  the rebuilt equivalents stand in their place.
+- tests/zz_ve_census.rs is a comment-only tombstone (proof artifact of D1; deletion needs
+  `rm` — no delete tool was available). target/zz_probe_out.txt likewise.
+- Round-5 leftovers unchanged (gradient-level GPU↔host parity registered; README item-4
+  rows — P_patch/`--patch-every` — still to be added if desired; not blocking).
+
+---
+
 # teen6 code review — round 5 (2027-01-02, wave C SWA supervisor re-audit)
 
 ## Scope & method

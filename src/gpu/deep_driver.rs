@@ -377,7 +377,7 @@ pub(crate) fn deep_pregate(
             let total_ws = ws_words.saturating_add(patch_ws);
             if total_ws >= (1u64 << 32) {
                 return Err(TrainFail::Usage(format!(
-                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --patch-every {patch_every} exceeds the u32 ssd-workspace ceiling: the patch term (patch_ws_words = 6·{chunk}·{nh} + 2·G·{nh}, G = {chunk}/{patch_every} = {g} → {patch_ws} words) blows the budget to {total_ws} words ≥ 2^32 (lower --chunk, --layers, --hidden, --dstate)",
+                    "train: --chunk {chunk} --layers {layers} --hidden {nh} --dstate {dstate} --patch-every {patch_every} exceeds the u32 ssd-workspace ceiling: the patch term (patch_ws_words = 7·{chunk}·{nh} + 2·G·{nh}, G = {chunk}/{patch_every} = {g} → {patch_ws} words) blows the budget to {total_ws} words ≥ 2^32 (lower --chunk, --layers, --hidden, --dstate)",
                     g = chunk / patch_every
                 )));
             }
